@@ -253,12 +253,7 @@ impl Heap {
         if table.buckets.is_empty() {
             return Ok(None);
         }
-        let hash = if matches!(key, Value::Null) {
-            0
-        } else {
-            self.hash(key)? & i32::MAX
-        };
-        self.slot_of(table, key, hash)
+        self.slot_of(table, key, self.key_hash(key)?.0)
     }
     /// The slot of `key`, whose hash is `hash`, in a table with buckets.
     #[inline]
@@ -282,18 +277,34 @@ impl Heap {
         if known == Value::Null {
             return Ok(key == Value::Null);
         }
-        if let (Some(known), Some(key)) = (known.plain_number(), key.plain_number()) {
-            return Ok(known == key);
+        match self.usual_equals(known, key) {
+            Some(equal) => Ok(equal),
+            None => self.py_equals(known, key, &mut -1),
         }
-        if let (Some(Object::Tuple(known)), Some(Object::Tuple(key))) =
-            (self.get(known), self.get(key))
-            && let ([a, b], [c, d]) = (&known[..], &key[..])
-            && let (Some(a), Some(b)) = (a.plain_number(), b.plain_number())
-            && let (Some(c), Some(d)) = (c.plain_number(), d.plain_number())
-        {
-            return Ok(a == c && b == d);
+    }
+    /// A key's hash as tables keep it, and its size if that is known.
+    #[inline]
+    fn key_hash(&self, key: Value) -> Result<(i32, Option<i32>)> {
+        if let Some((hash, size)) = self.measured(key) {
+            return Ok((hash & i32::MAX, Some(size)));
         }
-        self.py_equals(known, key, &mut -1)
+        Ok(if key == Value::Null {
+            (0, None)
+        } else {
+            (self.hash(key)? & i32::MAX, None)
+        })
+    }
+    /// Whether a dict or set has `key`, and the size of the key.
+    #[inline]
+    pub(crate) fn holds(&self, container: Value, key: Value) -> Result<(bool, i32)> {
+        let table = self.table(container)?;
+        if let Some((hash, size)) = self.measured(key) {
+            let found =
+                !table.buckets.is_empty() && self.slot_of(table, key, hash & i32::MAX)?.is_some();
+            return Ok((found, size));
+        }
+        let found = self.table_slot(container, key)?.is_some();
+        Ok((found, self.size(key)?))
     }
     /// `container[key]` read with one key, for the common successful cases:
     /// a present dict key, or an in-range number on a list or tuple. Returns
@@ -302,28 +313,12 @@ impl Heap {
     pub fn subscript(&self, container: Value, key: Value) -> Option<(Value, i32)> {
         match self.get(container)? {
             Object::Dict(table) => {
-                if key == Value::Null || table.buckets.is_empty() {
+                let (hash, size) = self.measured(key)?;
+                if table.buckets.is_empty() {
                     return None;
                 }
-                let plain = key.plain_number().is_some();
-                if !plain
-                    && matches!(
-                        self.get(key),
-                        Some(
-                            Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::Module(_)
-                        )
-                    )
-                {
-                    return None;
-                }
-                let hash = self.hash(key).ok()? & i32::MAX;
-                let slot = self.slot_of(table, key, hash).ok()??;
-                let size = if plain {
-                    1
-                } else {
-                    self.size(key).ok()?.max(1)
-                };
-                Some((table.entries[slot].as_ref()?.value, size))
+                let slot = self.slot_of(table, key, hash & i32::MAX).ok()??;
+                Some((table.entries[slot].as_ref()?.value, size.max(1)))
             }
             Object::List(values) | Object::Tuple(values) => {
                 let mut start = key.number()?;
@@ -349,42 +344,54 @@ impl Heap {
     }
     /// Existing PyObjectBox values change without invalidating dictionary iterators.
     pub fn dict_set(&mut self, dict: Value, key: Value, value: Value) -> Result<()> {
-        self.ensure_key(key)?;
-        if let Some(index) = self.table_slot(dict, key)? {
-            self.table_mut(dict)?.entries[index].as_mut().unwrap().value = value;
-            return Ok(());
-        }
-        self.dict_insert(dict, key, value)
+        self.put(dict, key, value, false)
     }
     /// Raw dictionary indexer used by dict literals/copies; overwrites invalidate.
     pub fn dict_insert(&mut self, dict: Value, key: Value, value: Value) -> Result<()> {
-        if matches!(key, Value::Null) {
+        self.put(dict, key, value, true)
+    }
+    /// Sets a key of a dict. A new one always invalidates iterators.
+    fn put(&mut self, dict: Value, key: Value, value: Value, invalidate: bool) -> Result<()> {
+        if key == Value::Null {
             return Err(ValueError::new("ArgumentNullException"));
         }
-        self.ensure_key(key)?;
-        self.table_mut(dict)?.version = self.table(dict)?.version.wrapping_add(1);
-        if let Some(index) = self.table_slot(dict, key)? {
-            self.table_mut(dict)?.entries[index].as_mut().unwrap().value = value;
+        let (hash, usual) = self.key_hash(key)?;
+        if usual.is_none() {
+            self.ensure_key(key)?;
+        }
+        let table = self.table(dict)?;
+        let slot = if table.buckets.is_empty() {
+            None
         } else {
-            let hash = self.hash(key)? & i32::MAX;
-            self.table_mut(dict)?.insert_new(key, value, hash);
+            self.slot_of(table, key, hash)?
+        };
+        let table = self.table_mut(dict)?;
+        if invalidate || slot.is_none() {
+            table.version = table.version.wrapping_add(1);
+        }
+        match slot {
+            Some(index) => table.entries[index].as_mut().unwrap().value = value,
+            None => table.insert_new(key, value, hash),
         }
         Ok(())
     }
     pub fn set_insert(&mut self, set: Value, key: Value) -> Result<bool> {
-        self.ensure_key(key)?;
-        if self.table_slot(set, key)?.is_some() {
-            return Ok(false);
+        Ok(self.set_put(set, key)?.0)
+    }
+    /// Puts a key in a set. Returns whether it is new, and its size if known.
+    fn set_put(&mut self, set: Value, key: Value) -> Result<(bool, Option<i32>)> {
+        let (hash, size) = self.key_hash(key)?;
+        if size.is_none() {
+            self.ensure_key(key)?;
         }
-        let hash = if matches!(key, Value::Null) {
-            0
-        } else {
-            self.hash(key)? & i32::MAX
-        };
+        let table = self.table(set)?;
+        if !table.buckets.is_empty() && self.slot_of(table, key, hash)?.is_some() {
+            return Ok((false, size));
+        }
         let table = self.table_mut(set)?;
         table.insert_new(key, Value::None, hash);
         table.version = table.version.wrapping_add(1);
-        Ok(true)
+        Ok((true, size))
     }
     pub fn table_remove(&mut self, table: Value, key: Value) -> Result<Option<Value>> {
         Ok(self
@@ -653,10 +660,13 @@ impl Heap {
         if !matches!(self.get(set), Some(Object::Set(_))) || matches!(item, Value::Null) {
             return Err(ValueError::new("error_wrong_args"));
         }
-        self.set_insert(set, item)?;
+        let steps = match self.set_put(set, item)?.1 {
+            Some(size) => size,
+            None => self.size(item)?,
+        };
         Ok(Costed {
             value: Value::None,
-            steps: self.size(item)?,
+            steps,
         })
     }
     pub fn remove(&mut self, container: Value, item: Value) -> Result<Costed> {

@@ -1719,9 +1719,85 @@ impl Heap {
         table.insert(key, hashes);
         Ok(())
     }
+    #[inline(always)]
     fn resource_hash_override(&self, value: Value) -> Option<ResourceHashes> {
+        self.resource_hashes.as_ref()?;
+        self.bound_hashes(value)
+    }
+    #[cold]
+    fn bound_hashes(&self, value: Value) -> Option<ResourceHashes> {
         let table = self.resource_hashes.as_ref()?;
         table.get(&ResourceHashKey::of(value)?).copied()
+    }
+    /// The hash and the size of a usual key: a plain value, a text, or a
+    /// tuple of usual keys. Both are what `hash` and `size` say.
+    #[inline]
+    pub(crate) fn measured(&self, key: Value) -> Option<(i32, i32)> {
+        match key.plain_number() {
+            Some(number) => Some((number_hash(number), 1)),
+            None => self.measured_any(key),
+        }
+    }
+    fn measured_any(&self, key: Value) -> Option<(i32, i32)> {
+        if self.resource_hashes.is_some() {
+            return None;
+        }
+        Some(match key.kind() {
+            Is::Number(number) => (number_hash(number), 1),
+            Is::Resource { category, index } => (((u32::from(category) << 24) ^ index) as i32, 1),
+            Is::Direction(direction) => (i32::from(direction), 1),
+            Is::Object(_) => match self.get(key)? {
+                Object::Tuple(elements) => {
+                    let (mut hash, mut size) = (1430287_i32, 0_i32);
+                    for child in elements {
+                        let (own, count) = match child.plain_number() {
+                            Some(number) => (number_hash(number), 1),
+                            // Tuples hash a ground by its identity.
+                            None if matches!(child.kind(), Is::Ground { .. }) => return None,
+                            None => self.measured_any(*child)?,
+                        };
+                        hash = hash.wrapping_mul(7302013) ^ own;
+                        size = size.checked_add(count)?;
+                    }
+                    (hash, size)
+                }
+                Object::Text(units) => (string_hash(units), 1.max(units.len() as i32 / 8)),
+                _ => return None,
+            },
+            Is::Null | Is::Unassigned => return None,
+            Is::None | Is::Bool(_) | Is::Char(_) | Is::Ground { .. } => {
+                (self.hash_any(key).ok()?, 1)
+            }
+        })
+    }
+    /// Whether two usual keys are equal to `py_equals`, which decides where
+    /// this does not.
+    #[inline]
+    fn usual_equals(&self, left: Value, right: Value) -> Option<bool> {
+        if let (Some(left), Some(right)) = (left.plain_number(), right.plain_number()) {
+            return Some(left == right);
+        }
+        if let Some(equal) = left.plain_equals(right) {
+            return Some(equal);
+        }
+        self.tuples_equal(left, right)
+    }
+    fn tuples_equal(&self, left: Value, right: Value) -> Option<bool> {
+        let Object::Tuple(left) = self.get(left)? else {
+            return None;
+        };
+        let Object::Tuple(right) = self.get(right)? else {
+            return None;
+        };
+        if left.len() != right.len() {
+            return Some(false);
+        }
+        for (left, right) in left.iter().zip(right) {
+            if !self.usual_equals(*left, *right)? {
+                return Some(false);
+            }
+        }
+        Some(true)
     }
     #[inline]
     pub fn hash(&self, value: Value) -> Result<i32> {

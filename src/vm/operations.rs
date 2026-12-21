@@ -53,9 +53,7 @@ impl Vm {
             Operator::In | Operator::NotIn => {
                 let found =
                     if matches!(self.heap.get(right), Some(Object::Dict(_) | Object::Set(_))) {
-                        let mut ignored = -1;
-                        let found = self.heap.contains(right, left, &mut ignored)?;
-                        let cost = self.heap.size(left)?;
+                        let (found, cost) = self.heap.holds(right, left)?;
                         if chain {
                             *steps = steps.wrapping_add(cost);
                         } else {
