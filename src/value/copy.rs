@@ -138,13 +138,15 @@ impl Heap {
             }
         }
         let index = if failure.is_none() {
-            self.store(source).index.clone()
+            std::rc::Rc::clone(&self.store(source).index)
         } else {
-            fields
-                .iter()
-                .enumerate()
-                .map(|(position, binding)| (binding.symbol, position))
-                .collect()
+            std::rc::Rc::new(
+                fields
+                    .iter()
+                    .enumerate()
+                    .map(|(position, binding)| (binding.symbol, position))
+                    .collect(),
+            )
         };
         let store = self.stores[target.0 as usize]
             .as_mut()
@@ -177,7 +179,12 @@ impl Heap {
         ) {
             return Ok(value);
         }
-        if self.sharing.is_some() && self.share(id) {
+        if self.sharing.is_some()
+            && match self.share_fast(id) {
+                Some(frozen) => frozen,
+                None => self.share(id),
+            }
+        {
             return Ok(value);
         }
         let slot = self.objects[id.0 as usize].as_ref().expect("live value");
@@ -237,7 +244,10 @@ impl Heap {
                 live: usize,
             },
             Module(Module),
-            Function(Function),
+            Function {
+                function: Function,
+                lexical_scope: Option<u32>,
+            },
         }
         let kind = match object {
             Object::Sequence(_) => return Err(ValueError::new("NotImplementedException")),
@@ -255,16 +265,28 @@ impl Heap {
                 live: table.count,
             },
             Object::Module(module) => Kind::Module(module.clone()),
-            Object::Function(function) => Kind::Function(Function {
-                lexical_scope: None,
-                ..function.clone()
-            }),
+            Object::Function(function) => Kind::Function {
+                lexical_scope: function.lexical_scope,
+                function: Function {
+                    lexical_scope: None,
+                    ..function.clone()
+                },
+            },
             _ => unreachable!(),
         };
         // Copying writes only to new objects and stores, so the source is
         // read in place.
         match kind {
             Kind::Elements { tuple, count } => {
+                if count == 0 {
+                    let target = self.alloc(if tuple {
+                        Object::Tuple(vec![])
+                    } else {
+                        Object::List(vec![])
+                    });
+                    copies.objects.insert(id, target.object().unwrap());
+                    return Ok(target);
+                }
                 let target = self.alloc(if tuple {
                     Object::Tuple(vec![])
                 } else {
@@ -359,11 +381,12 @@ impl Heap {
                 if table.entries.len() != live {
                     table.rebucket(Table::grown_capacity(table.entries.len()));
                 }
-                *self.get_mut(target).unwrap() = if set {
-                    Object::Set(table)
-                } else {
-                    Object::Dict(table)
-                };
+                self.objects[target.object().unwrap().0 as usize] =
+                    Some(HeapObject::Owned(if set {
+                        Object::Set(table)
+                    } else {
+                        Object::Dict(table)
+                    }));
                 result.map(|()| target)
             }
             Kind::Module(module) => {
@@ -382,17 +405,15 @@ impl Heap {
                 }
                 Ok(target)
             }
-            Kind::Function(placeholder) => {
+            Kind::Function {
+                function: placeholder,
+                lexical_scope,
+            } => {
+                let implementation = placeholder.implementation.clone();
+                let method_object = placeholder.method_object;
                 let target = self.alloc(Object::Function(placeholder));
-                copies.objects.insert(id, target.object().unwrap());
-                let Some(Object::Function(source)) = self.get(Value::Object(id)) else {
-                    unreachable!()
-                };
-                let (implementation, lexical_scope, method_object) = (
-                    source.implementation.clone(),
-                    source.lexical_scope,
-                    source.method_object,
-                );
+                let target_id = target.object().unwrap();
+                copies.objects.insert(id, target_id);
                 let implementation = scopes.copy_implementation(implementation, copies)?;
                 let lexical_scope = match lexical_scope {
                     Some(scope) => Some(if let Some(scope) = copies.scopes.get(&scope) {
@@ -406,12 +427,15 @@ impl Heap {
                     Some(receiver) => Some(self.deep_copy_with(receiver, copies, scopes)?),
                     None => None,
                 };
-                let Some(Object::Function(function)) = self.get_mut(target) else {
+                if let Some(HeapObject::Owned(Object::Function(function))) =
+                    self.objects[target_id.0 as usize].as_mut()
+                {
+                    function.implementation = implementation;
+                    function.lexical_scope = lexical_scope;
+                    function.method_object = method_object;
+                } else {
                     unreachable!()
-                };
-                function.implementation = implementation;
-                function.lexical_scope = lexical_scope;
-                function.method_object = method_object;
+                }
                 Ok(target)
             }
         }

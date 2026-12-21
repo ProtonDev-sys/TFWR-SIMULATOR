@@ -106,7 +106,7 @@ impl MonoRandom {
             }
             return;
         }
-        const BLOCK: usize = 512;
+        const BLOCK: usize = 4096;
         let mut history = [0_i32; 55 + BLOCK + 32];
         for chunk in output.chunks_mut(BLOCK) {
             let count = chunk.len();
@@ -152,7 +152,7 @@ impl MonoRandom {
             }
             return;
         }
-        const BLOCK: usize = 512;
+        const BLOCK: usize = 4096;
         let mut history = [0_i32; 55 + BLOCK + 32];
         while count > 0 {
             let chunk = count.min(BLOCK);

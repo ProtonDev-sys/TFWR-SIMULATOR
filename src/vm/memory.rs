@@ -119,6 +119,8 @@ struct ScopeCopies<'a> {
     free_codes: &'a mut Vec<u32>,
     code_revision: &'a mut u64,
     code_copies: &'a mut FxHashMap<u32, u32>,
+    last_code: (u32, u32),
+    last_scope: (u32, u32),
 }
 
 fn copy_code(codes: &mut Vec<Code>, free_codes: &mut Vec<u32>, module: u32) -> u32 {
@@ -146,12 +148,16 @@ impl ScopeCloner for ScopeCopies<'_> {
         let Implementation::Script { module, node } = implementation else {
             return Ok(implementation);
         };
-        let target = if let Some(target) = self.code_copies.get(&module) {
+        let target = if self.last_code.0 == module {
+            self.last_code.1
+        } else if let Some(target) = self.code_copies.get(&module) {
+            self.last_code = (module, *target);
             *target
         } else {
             let target = copy_code(self.codes, self.free_codes, module);
             *self.code_revision += 1;
             self.code_copies.insert(module, target);
+            self.last_code = (module, target);
             target
         };
         Ok(Implementation::Script {
@@ -160,7 +166,11 @@ impl ScopeCloner for ScopeCopies<'_> {
         })
     }
     fn copy_scope(&mut self, id: u32, heap: &mut Heap, copies: &mut CloneMap) -> Result<u32> {
+        if self.last_scope.0 == id {
+            return Ok(self.last_scope.1);
+        }
         if let Some(copy) = copies.scopes.get(&id) {
+            self.last_scope = (id, *copy);
             return Ok(*copy);
         }
         let source = self
@@ -187,6 +197,7 @@ impl ScopeCloner for ScopeCopies<'_> {
         };
         let target = allocate_scope(self.scopes, self.free, Scope { fields, ..copy });
         copies.scopes.insert(id, target);
+        self.last_scope = (id, target);
         let parent = source_parent
             .map(|parent| self.copy_scope(parent, heap, copies))
             .transpose()?;
@@ -261,6 +272,8 @@ impl Vm {
             free_codes: &mut self.free_codes,
             code_revision: &mut self.code_revision,
             code_copies: &mut self.code_copies,
+            last_code: (u32::MAX, 0),
+            last_scope: (u32::MAX, 0),
         };
         values
             .iter()

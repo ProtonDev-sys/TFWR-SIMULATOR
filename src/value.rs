@@ -166,7 +166,7 @@ pub struct Binding {
 #[derive(Clone, Debug, Default)]
 pub struct Namespace {
     pub fields: Vec<Binding>,
-    index: HashMap<u32, usize, std::hash::BuildHasherDefault<names::SymbolHasher>>,
+    index: std::rc::Rc<HashMap<u32, usize, std::hash::BuildHasherDefault<names::SymbolHasher>>>,
     pub version: u32,
 }
 
@@ -383,7 +383,7 @@ impl Heap {
         };
         for (name, value, is_static) in state.fields {
             let symbol = self.symbol(&name);
-            store.index.insert(symbol, store.fields.len());
+            std::rc::Rc::make_mut(&mut store.index).insert(symbol, store.fields.len());
             store.fields.push(Binding {
                 symbol,
                 value,
@@ -770,6 +770,20 @@ impl Heap {
     /// tuples, dicts and sets that were never written after construction are
     /// frozen; their elements must be values copies return unchanged or
     /// containers that can be frozen too.
+    /// Fast inline check for `deep_copy_with`: returns `Some(true)` if frozen,
+    /// `Some(false)` if known private, or `None` if `share()` must inspect it.
+    #[inline]
+    pub(crate) fn share_fast(&self, id: ObjId) -> Option<bool> {
+        let sharing = self.sharing.as_deref()?;
+        let mark = sharing.marks[id.0 as usize];
+        if mark & FROZEN != 0 {
+            Some(true)
+        } else if mark & PRIVATE != 0 {
+            Some(false)
+        } else {
+            None
+        }
+    }
     pub(crate) fn share(&mut self, id: ObjId) -> bool {
         let Some(sharing) = &self.sharing else {
             return false;
@@ -1035,7 +1049,7 @@ impl Heap {
             store.fields[index].is_static = is_static;
         } else {
             let index = store.fields.len();
-            store.index.insert(symbol, index);
+            std::rc::Rc::make_mut(&mut store.index).insert(symbol, index);
             store.fields.push(Binding {
                 symbol,
                 value,

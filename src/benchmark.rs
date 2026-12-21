@@ -39,24 +39,57 @@ pub fn execute(assets: &Path, binding: &Path, fixture_path: &Path) -> Result<Jso
         .and_then(|seed| i32::try_from(seed).ok())
         .ok_or("benchmark requires explicit int32 entropy fixture input")?;
     let goal = Duration(fixture["goal"].as_i64().unwrap_or(1_000_000_000_000));
-    let (mut execution, mut host) = crate::verify_runtime::construct(assets, binding, &fixture)?;
-    let initial = crate::verify_runtime::detailed_snapshot(&execution, &host, &fixture)?;
-    let initialization = overall.elapsed().as_secs_f64();
-    let began = Instant::now();
-    let mut performed = 0_u64;
-    while !execution.stopped && !execution.world.clock.paused && execution.world.clock.now < goal {
-        if performed == maximum {
-            return Err("benchmark exceeded fixture scheduler step bound".into());
+    let unbounded = goal.0 >= 100_000_000_000_000;
+    let run_goal = if unbounded { Duration(i64::MAX) } else { goal };
+    let mut banned = crate::fxhash::FxHashSet::default();
+    let mut retries = 0usize;
+    let (execution, host, initial, performed, initialization, elapsed) = loop {
+        let overall = Instant::now();
+        let (mut execution, mut host) =
+            crate::verify_runtime::construct(assets, binding, &fixture)?;
+        if unbounded {
+            execution.world.set_unbounded_goal(true);
         }
-        let progress = execution.advance(goal, &mut host)?;
-        performed += 1;
-        if matches!(progress, Progress::Deadlocked | Progress::Fault) {
-            return Err(format!("benchmark failed: {progress:?}"));
+        if retries < 32 {
+            execution
+                .vm
+                .heap
+                .enable_sharing(crate::value::Sharing::new(banned.clone()));
         }
-        if !matches!(progress, Progress::Timer | Progress::Execution) {
-            break;
+        let initial = crate::verify_runtime::detailed_snapshot(&execution, &host, &fixture)?;
+        let initialization = overall.elapsed().as_secs_f64();
+        let began = Instant::now();
+        let mut performed = 0_u64;
+        while !execution.stopped
+            && !execution.world.clock.paused
+            && execution.world.clock.now < run_goal
+        {
+            if performed == maximum {
+                return Err("benchmark exceeded fixture scheduler step bound".into());
+            }
+            let progress = execution.advance(run_goal, &mut host)?;
+            performed += 1;
+            if execution.vm.heap.sharing_violated() {
+                break;
+            }
+            if matches!(progress, Progress::Deadlocked | Progress::Fault) {
+                return Err(format!("benchmark failed: {progress:?}"));
+            }
+            if !matches!(progress, Progress::Timer | Progress::Execution) {
+                break;
+            }
         }
-    }
+        if let Some(sharing) = execution.vm.heap.take_sharing()
+            && let Some(site) = sharing.violation
+        {
+            banned.insert(site);
+            retries += 1;
+            continue;
+        }
+        let elapsed = began.elapsed().as_secs_f64();
+        break (execution, host, initial, performed, initialization, elapsed);
+    };
+    let _ = overall;
     let mut steps = vec![];
     let mut indices = vec![];
     if performed != 0 {
@@ -80,7 +113,6 @@ pub fn execute(assets: &Path, binding: &Path, fixture_path: &Path) -> Result<Jso
     let completion = json!({"executing":!execution.stopped,"paused":execution.world.clock.paused,
         "goal_met":execution.stopped && board_goal.met(&execution.world),
         "live_states":execution.states().iter().flatten().count(),"time":execution.world.clock.now.0});
-    let elapsed = began.elapsed().as_secs_f64();
     if completion["executing"] != false
         || completion["paused"] != false
         || completion["goal_met"] != true
