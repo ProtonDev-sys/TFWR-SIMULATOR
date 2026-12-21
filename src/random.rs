@@ -93,94 +93,41 @@ impl MonoRandom {
         Ok(((sample * width as f64) as i64 + min as i64) as i32)
     }
 
-    /// One draw per byte. Each draw subtracts the draws 34 and 55 before
-    /// it, so the stream is laid out as a line of draws: blocks of 32 depend
-    /// only on earlier blocks and are computed side by side. The last 55
-    /// draws then go back to the slots the per-draw path would have left.
+    /// One draw per byte.
     pub fn fill_bytes(&mut self, output: &mut [u8]) {
         // Short requests, such as 16-byte seeds, are cheaper one draw at a
-        // time than through the block buffer.
+        // time than through the vectors.
         if output.len() < 128 {
             for byte in output {
                 *byte = self.next_i32() as u8;
             }
             return;
         }
-        const BLOCK: usize = 4096;
-        let mut history = [0_i32; 55 + BLOCK + 32];
-        for chunk in output.chunks_mut(BLOCK) {
-            let count = chunk.len();
-            // Position (from slot 1) of the slot the next draw overwrites:
-            // it holds the draw from 55 draws ago, the oldest one.
-            let start = if self.next >= 55 { 0 } else { self.next };
-            let state = &mut self.values[1..];
-            history[..55 - start].copy_from_slice(&state[start..]);
-            history[55 - start..55].copy_from_slice(&state[..start]);
-            // Whole blocks of 32 past the end are computed too and ignored.
-            let mut index = 55;
-            while index < 55 + count {
-                let (past, current) = history.split_at_mut(index);
-                let older: &[i32; 32] = past[index - 55..index - 23].try_into().unwrap();
-                let pairs: &[i32; 32] = past[index - 34..index - 2].try_into().unwrap();
-                let current: &mut [i32; 32] = (&mut current[..32]).try_into().unwrap();
-                for lane in 0..32 {
-                    let value = older[lane].wrapping_sub(pairs[lane]);
-                    let value = value - i32::from(value == i32::MAX);
-                    current[lane] = value.wrapping_add((value >> 31) & i32::MAX);
-                }
-                index += 32;
-            }
-            for (byte, &value) in chunk.iter_mut().zip(&history[55..55 + count]) {
-                *byte = value as u8;
-            }
-            let end = (start + count) % 55;
-            let latest = &history[count..count + 55];
-            state[end..].copy_from_slice(&latest[..55 - end]);
-            state[..end].copy_from_slice(&latest[55 - end..]);
-            let advance = |slot: usize| (if slot == 0 { 54 } else { slot - 1 } + count) % 55 + 1;
-            self.next = advance(self.next);
-            self.next_pair = advance(self.next_pair);
-        }
+        // Position (from slot 1) of the slot the next draw overwrites: it
+        // holds the draw from 55 draws ago, the oldest one.
+        let start = if self.next >= 55 { 0 } else { self.next };
+        let state = &mut self.values[1..];
+        let mut last = [0; 55];
+        last[..55 - start].copy_from_slice(&state[start..]);
+        last[55 - start..].copy_from_slice(&state[..start]);
+        crate::simd::lagged_draws(&mut last, output);
+        // The last 55 draws go to the slots single draws would have left.
+        let count = output.len();
+        let end = (start + count) % 55;
+        state[end..].copy_from_slice(&last[..55 - end]);
+        state[..end].copy_from_slice(&last[55 - end..]);
+        let advance = |slot: usize| (if slot == 0 { 54 } else { slot - 1 } + count) % 55 + 1;
+        self.next = advance(self.next);
+        self.next_pair = advance(self.next_pair);
     }
 
-    /// Advance by `count` draws without returning them, using the same
-    /// 32-lane block schedule as `fill_bytes`.
+    /// Advances by `count` draws without returning them.
     pub fn skip_draws(&mut self, mut count: usize) {
-        if count < 128 {
-            for _ in 0..count {
-                self.next_i32();
-            }
-            return;
-        }
-        const BLOCK: usize = 4096;
-        let mut history = [0_i32; 55 + BLOCK + 32];
+        let mut ignored = [0; 4096];
         while count > 0 {
-            let chunk = count.min(BLOCK);
-            let start = if self.next >= 55 { 0 } else { self.next };
-            let state = &mut self.values[1..];
-            history[..55 - start].copy_from_slice(&state[start..]);
-            history[55 - start..55].copy_from_slice(&state[..start]);
-            let mut index = 55;
-            while index < 55 + chunk {
-                let (past, current) = history.split_at_mut(index);
-                let older: &[i32; 32] = past[index - 55..index - 23].try_into().unwrap();
-                let pairs: &[i32; 32] = past[index - 34..index - 2].try_into().unwrap();
-                let current: &mut [i32; 32] = (&mut current[..32]).try_into().unwrap();
-                for lane in 0..32 {
-                    let value = older[lane].wrapping_sub(pairs[lane]);
-                    let value = value - i32::from(value == i32::MAX);
-                    current[lane] = value.wrapping_add((value >> 31) & i32::MAX);
-                }
-                index += 32;
-            }
-            let end = (start + chunk) % 55;
-            let latest = &history[chunk..chunk + 55];
-            state[end..].copy_from_slice(&latest[..55 - end]);
-            state[..end].copy_from_slice(&latest[55 - end..]);
-            let advance = |slot: usize| (if slot == 0 { 54 } else { slot - 1 } + chunk) % 55 + 1;
-            self.next = advance(self.next);
-            self.next_pair = advance(self.next_pair);
-            count -= chunk;
+            let some = count.min(ignored.len());
+            self.fill_bytes(&mut ignored[..some]);
+            count -= some;
         }
     }
 

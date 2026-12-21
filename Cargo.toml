@@ -30,7 +30,7 @@ codegen-units = 1
 panic = "abort"
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [[example]]
 name = "pgo_build"

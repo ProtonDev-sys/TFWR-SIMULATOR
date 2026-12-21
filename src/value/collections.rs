@@ -30,6 +30,12 @@ fn prime(minimum: usize) -> usize {
     }
 }
 
+/// The bucket of a hash, which is not negative, among fewer than 2^32.
+#[inline(always)]
+pub(super) fn bucket_of(hash: i32, buckets: usize) -> usize {
+    (hash as u32 % buckets as u32) as usize
+}
+
 impl Table {
     pub(super) fn new(is_set: bool, capacity: usize) -> Self {
         Self {
@@ -69,7 +75,7 @@ impl Table {
         self.buckets = vec![None; capacity];
         for (index, entry) in self.entries.iter_mut().enumerate() {
             if let Some(entry) = entry {
-                let bucket = entry.hash as usize % capacity;
+                let bucket = bucket_of(entry.hash, capacity);
                 entry.next = self.buckets[bucket];
                 self.buckets[bucket] = Some(Slot::new(index));
             }
@@ -118,7 +124,7 @@ impl Table {
             if scalar_only && (!scalar(entry.key) || !value_copies) {
                 return false;
             }
-            let bucket = entry.hash as usize % capacity;
+            let bucket = bucket_of(entry.hash, capacity);
             let expected = match entry.next {
                 Some(slot) => slot.index() as u32,
                 None => u32::MAX,
@@ -136,7 +142,7 @@ impl Table {
     /// and the table has no free slots.
     pub(super) fn push_entry(&mut self, key: Value, value: Value, hash: i32) {
         let index = self.entries.len();
-        let bucket = hash as usize % self.buckets.len();
+        let bucket = bucket_of(hash, self.buckets.len());
         self.entries.push(Some(Entry {
             key,
             value,
@@ -158,7 +164,7 @@ impl Table {
             self.entries.push(None);
             self.entries.len() - 1
         };
-        let bucket = hash as usize % self.buckets.len();
+        let bucket = bucket_of(hash, self.buckets.len());
         self.entries[index] = Some(Entry {
             key,
             value,
@@ -170,7 +176,7 @@ impl Table {
     }
     fn remove_slot(&mut self, index: usize) -> Value {
         let entry = self.entries[index].take().unwrap();
-        let bucket = entry.hash as usize % self.buckets.len();
+        let bucket = bucket_of(entry.hash, self.buckets.len());
         let link = Some(Slot::new(index));
         if self.buckets[bucket] == link {
             self.buckets[bucket] = entry.next;
@@ -252,23 +258,42 @@ impl Heap {
         } else {
             self.hash(key)? & i32::MAX
         };
-        let mut slot = table.buckets[hash as usize % table.buckets.len()];
+        self.slot_of(table, key, hash)
+    }
+    /// The slot of `key`, whose hash is `hash`, in a table with buckets.
+    #[inline]
+    fn slot_of(&self, table: &Table, key: Value, hash: i32) -> Result<Option<usize>> {
+        let mut slot = table.buckets[bucket_of(hash, table.buckets.len())];
         while let Some(link) = slot {
             let index = link.index();
-            let entry = table.entries[index].as_ref().unwrap();
-            if entry.hash == hash {
-                let mut steps = -1;
-                if if matches!(entry.key, Value::Null) {
-                    matches!(key, Value::Null)
-                } else {
-                    self.py_equals(entry.key, key, &mut steps)?
-                } {
-                    return Ok(Some(index));
-                }
+            let Some(entry) = &table.entries[index] else {
+                unreachable!()
+            };
+            if entry.hash == hash && self.same_key(entry.key, key)? {
+                return Ok(Some(index));
             }
             slot = entry.next;
         }
         Ok(None)
+    }
+    /// Whether a table's key is equal to one with the same hash.
+    #[inline]
+    fn same_key(&self, known: Value, key: Value) -> Result<bool> {
+        if known == Value::Null {
+            return Ok(key == Value::Null);
+        }
+        if let (Some(known), Some(key)) = (known.plain_number(), key.plain_number()) {
+            return Ok(known == key);
+        }
+        if let (Some(Object::Tuple(known)), Some(Object::Tuple(key))) =
+            (self.get(known), self.get(key))
+            && let ([a, b], [c, d]) = (&known[..], &key[..])
+            && let (Some(a), Some(b)) = (a.plain_number(), b.plain_number())
+            && let (Some(c), Some(d)) = (c.plain_number(), d.plain_number())
+        {
+            return Ok(a == c && b == d);
+        }
+        self.py_equals(known, key, &mut -1)
     }
     /// `container[key]` read with one key, for the common successful cases:
     /// a present dict key, or an in-range number on a list or tuple. Returns
@@ -277,33 +302,28 @@ impl Heap {
     pub fn subscript(&self, container: Value, key: Value) -> Option<(Value, i32)> {
         match self.get(container)? {
             Object::Dict(table) => {
-                if matches!(key, Value::Null) || table.buckets.is_empty() {
+                if key == Value::Null || table.buckets.is_empty() {
                     return None;
                 }
-                if matches!(
-                    self.get(key),
-                    Some(Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::Module(_))
-                ) {
+                let plain = key.plain_number().is_some();
+                if !plain
+                    && matches!(
+                        self.get(key),
+                        Some(
+                            Object::List(_) | Object::Dict(_) | Object::Set(_) | Object::Module(_)
+                        )
+                    )
+                {
                     return None;
                 }
                 let hash = self.hash(key).ok()? & i32::MAX;
-                let mut slot = table.buckets[hash as usize % table.buckets.len()];
-                while let Some(link) = slot {
-                    let entry = table.entries[link.index()].as_ref().unwrap();
-                    if entry.hash == hash {
-                        let mut steps = -1;
-                        let equal = if matches!(entry.key, Value::Null) {
-                            false
-                        } else {
-                            self.py_equals(entry.key, key, &mut steps).ok()?
-                        };
-                        if equal {
-                            return Some((entry.value, 1.max(self.size(key).ok()?)));
-                        }
-                    }
-                    slot = entry.next;
-                }
-                None
+                let slot = self.slot_of(table, key, hash).ok()??;
+                let size = if plain {
+                    1
+                } else {
+                    self.size(key).ok()?.max(1)
+                };
+                Some((table.entries[slot].as_ref()?.value, size))
             }
             Object::List(values) | Object::Tuple(values) => {
                 let mut start = key.number()?;

@@ -24,6 +24,7 @@ pub mod random;
 pub mod run;
 pub mod runtime;
 pub mod script;
+mod simd;
 pub mod stock;
 pub mod streams;
 pub mod surface;

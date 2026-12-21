@@ -1512,7 +1512,12 @@ impl Heap {
                 return Ok(false);
             }
             for (left, right) in left.iter().zip(right) {
-                if !self.py_equals(*left, *right, steps)? {
+                if let (Some(left), Some(right)) = (left.plain_number(), right.plain_number()) {
+                    Self::charge_comparison(steps)?;
+                    if left != right {
+                        return Ok(false);
+                    }
+                } else if !self.py_equals(*left, *right, steps)? {
                     return Ok(false);
                 }
             }
@@ -1718,7 +1723,14 @@ impl Heap {
         let table = self.resource_hashes.as_ref()?;
         table.get(&ResourceHashKey::of(value)?).copied()
     }
+    #[inline]
     pub fn hash(&self, value: Value) -> Result<i32> {
+        match value.plain_number() {
+            Some(number) => Ok(number_hash(number)),
+            None => self.hash_any(value),
+        }
+    }
+    fn hash_any(&self, value: Value) -> Result<i32> {
         if let Some(hashes) = self.resource_hash_override(value) {
             return Ok(hashes.script);
         }
@@ -1741,6 +1753,10 @@ impl Heap {
                 Object::Tuple(elements) => {
                     let mut hash = 1430287_i32;
                     for child in elements {
+                        if let Some(number) = child.plain_number() {
+                            hash = hash.wrapping_mul(7302013) ^ number_hash(number);
+                            continue;
+                        }
                         self.ensure_key(*child)?;
                         hash = hash.wrapping_mul(7302013) ^ self.clr_hash(*child)?;
                     }
@@ -1798,6 +1814,10 @@ impl Heap {
             Some(Object::Text(units)) => return Ok(1.max(units.len() as i32 / 8)),
             Some(Object::List(values) | Object::Tuple(values)) => {
                 for value in values {
+                    if value.object().is_none() && *value != Value::Null {
+                        total = total.wrapping_add(1);
+                        continue;
+                    }
                     total = total
                         .checked_add(self.size(*value)?)
                         .ok_or_else(|| ValueError::new("OverflowException"))?;

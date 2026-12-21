@@ -1,3 +1,4 @@
+use super::collections::bucket_of;
 use super::*;
 use crate::fxhash::FxHashMap;
 
@@ -587,7 +588,7 @@ impl Heap {
                 self.hash(key)? & i32::MAX
             }
         };
-        let mut slot = table.buckets[hash as usize % table.buckets.len()];
+        let mut slot = table.buckets[bucket_of(hash, table.buckets.len())];
         while let Some(link) = slot {
             let index = link.index();
             let entry = table.entries[index].as_ref().unwrap();

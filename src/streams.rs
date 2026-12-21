@@ -236,32 +236,18 @@ impl BufferedCrypto {
             entropy,
         })
     }
-    #[inline]
-    fn mix_state(state: &mut u64) -> u64 {
-        *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut value = *state;
-        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        value ^ (value >> 31)
-    }
     pub fn salt_bytes(&mut self, bytes: &mut [u8]) {
         Self::salt_bytes_with(&mut self.salt_state, bytes);
     }
     fn salt_bytes_with(salt_state: &mut u64, bytes: &mut [u8]) {
         let (chunks, tail) = bytes.as_chunks_mut::<8>();
-        let mut state = *salt_state;
-        for chunk in chunks {
-            let mask = Self::mix_state(&mut state);
-            let word = u64::from_le_bytes(*chunk) ^ mask;
-            *chunk = word.to_le_bytes();
-        }
+        crate::simd::mix_words(salt_state, chunks);
         if !tail.is_empty() {
-            let mask = Self::mix_state(&mut state).to_le_bytes();
+            let mask = crate::simd::mix(salt_state).to_le_bytes();
             for (index, byte) in tail.iter_mut().enumerate() {
                 *byte ^= mask[index];
             }
         }
-        *salt_state = state;
     }
     #[inline]
     pub fn next_i32_x4(&mut self) -> Result<[i32; 4]> {
