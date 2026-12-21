@@ -7,9 +7,24 @@
 //! build runs a drone that is exactly at the target, where charges of zero
 //! operations also count as yields.
 use super::super::compile::Operator;
-use super::code::{CONSTANT, Collect, DYNAMIC, Op, SHADOWED, UNKNOWN};
+use super::code::{CONSTANT, Collect, DYNAMIC, Op, SHADOWED, UNKNOWN as NO_FLAG};
+use super::rounds::{GRANTED, drone_of, key, round_at};
+use super::schedule::Reply;
 use super::*;
 use crate::script::{floor_division, modulo, number_compare};
+
+/// How the interpreter left its loop.
+pub(super) enum Exit {
+    /// Every drone that ran is put away.
+    Idle,
+    /// Owed charges need settling first.
+    Settle(Box<Drone>),
+    /// The drone's request is next, but this build cannot run it.
+    Granted(Box<Drone>),
+    /// A request that involves the scheduler, in its round.
+    Request(Box<Drone>, Round),
+    Finished(Box<Drone>),
+}
 
 /// The callee of a builtin's name that no longer means the builtin.
 enum Named {
@@ -92,9 +107,9 @@ impl Engine {
         Ok((truth, steps))
     }
     #[inline(never)]
-    fn binary_any(&mut self, op: Operator, left: Value, right: Value) -> Fallible<(Value, f64)> {
+    fn binary_any(&mut self, op: Operator, left: Value, right: Value) -> Fallible<(Value, i64)> {
         let result = self.vm.binary_value(left, right, op, &self.host)?;
-        Ok((result.value, f64::from(result.steps)))
+        Ok((result.value, i64::from(result.steps)))
     }
     /// The value and steps of an augmented assignment.
     #[inline(always)]
@@ -154,7 +169,7 @@ impl Engine {
         module: u32,
         node: u32,
         values: Vec<Value>,
-    ) -> Fallible<(Value, f64)> {
+    ) -> Fallible<(Value, i64)> {
         let heap = &mut self.vm.heap;
         if let Some(sharing) = heap.sharing_mut() {
             sharing.set_site(module.wrapping_mul(0x9E37_79B1) ^ node.wrapping_add(1));
@@ -184,7 +199,7 @@ impl Engine {
             sharing.set_site(0);
         }
         heap.constructed(value);
-        Ok((value, steps as f64))
+        Ok((value, steps as i64))
     }
     #[inline(never)]
     fn define(&mut self, module: u32, scope: u32, name: &GlobalName, function: u32) -> Value {
@@ -209,7 +224,7 @@ impl Engine {
         name: &GlobalName,
         shadowed: bool,
         flag: Value,
-    ) -> Fallible<(Value, bool, Option<Value>, f64)> {
+    ) -> Fallible<(Value, bool, Option<Value>, i64)> {
         let binding = match self.vm.heap.get(object) {
             Some(Object::Module(module)) => {
                 match self.vm.heap.field(module.fields, name.symbol, &name.hint) {
@@ -227,7 +242,7 @@ impl Engine {
                 if !matches!(self.vm.heap.get(value), Some(Object::Function(_))) {
                     return abort("error_unknown_method");
                 }
-                return Ok((value, is_static, Some(object), 0.0));
+                return Ok((value, is_static, Some(object), 0));
             }
         };
         let Value::Bool(is_static) = flag else {
@@ -237,18 +252,22 @@ impl Engine {
             binding.0,
             is_static && binding.1,
             None,
-            f64::from(!is_static),
+            i64::from(!is_static),
         ))
     }
 
-    /// Runs `drone` until its charges reach the target, it makes a request
-    /// that cannot run inline, or it ends. `others` is the smallest counter
-    /// of the other drones, or negative infinity to forbid inline requests.
+    /// Runs drones in turn, starting with `drone`, until one needs more than
+    /// this loop does. `limit` is the first request of the other drones,
+    /// which this one's must not pass.
+    ///
+    /// A request whose turn has not come leaves the drone in front of the
+    /// instruction. When it is next, the instruction runs again.
     pub(super) fn interpret<const EDGE: bool>(
         &mut self,
-        drone: &mut Drone,
-        others: f64,
+        mut drone: Box<Drone>,
+        mut limit: Key,
     ) -> Fallible<Exit> {
+        let start = self.start;
         let target = self.target;
         let mut registers = std::mem::take(&mut drone.registers);
         let mut ops = drone.ops;
@@ -283,13 +302,45 @@ impl Engine {
                     window[$register as usize] = value;
                 }};
             }
+            // Leaves the loop with the drone: `leave!(Settle)`.
             macro_rules! leave {
-                ($exit:expr) => {{
+                ($exit:ident $(, $more:expr)?) => {{
                     drone.frame.pc = pc as u32;
                     drone.ops = ops;
                     drone.yields = yields;
                     drone.registers = registers;
-                    return Ok($exit);
+                    return Ok(Exit::$exit(drone $(, $more)?));
+                }};
+            }
+            // Goes on with the drone whose request `limit` is. This one is
+            // put away by `$put`.
+            macro_rules! switch {
+                ($put:expr) => {{
+                    drone.frame.pc = pc as u32;
+                    drone.ops = ops;
+                    drone.registers = registers;
+                    $put;
+                    if limit == UNKNOWN || limit == NONE {
+                        return Ok(Exit::Idle);
+                    }
+                    let id = drone_of(limit);
+                    self.keys.0[id] = NONE;
+                    drone = self.drones[id].take().expect("requesting drone");
+                    if (drone.ops == target) != EDGE {
+                        return Ok(Exit::Granted(drone));
+                    }
+                    limit = GRANTED;
+                    registers = std::mem::take(&mut drone.registers);
+                    ops = drone.ops;
+                    yields = 0;
+                    continue 'frame;
+                }};
+            }
+            // The step ends here, past the target.
+            macro_rules! stall {
+                () => {{
+                    limit = self.limit();
+                    switch!(self.park(drone))
                 }};
             }
             loop {
@@ -298,10 +349,14 @@ impl Engine {
                 // One charge, then on to the next instruction.
                 macro_rules! charge {
                     ($ops:expr) => {{
-                        let charge: f64 = $ops;
+                        let charge: i64 = $ops;
                         let next = ops + charge;
                         if next < target {
                             ops = next;
+                        } else if next > target {
+                            ops = next;
+                            drone.pending.zeros = u32::from(unit.zeros[at]);
+                            stall!();
                         } else {
                             drone.pending = Pending {
                                 charge: Some(charge),
@@ -309,23 +364,18 @@ impl Engine {
                                 yields: 0,
                                 zeros: u32::from(unit.zeros[at]),
                             };
-                            leave!(Exit::Settle);
+                            leave!(Settle);
                         }
                     }};
                 }
                 // One charge if any, then charges of one, then a jump.
                 macro_rules! branch {
                     ($first:expr, $units:expr, $target:expr) => {{
-                        let first: Option<f64> = $first;
+                        let first: Option<i64> = $first;
                         let units = u32::from($units);
                         pc = $target as usize;
-                        let mut next = match first {
-                            Some(first) => ops + first,
-                            None => ops,
-                        };
-                        for _ in 0..units {
-                            next += 1.0;
-                        }
+                        let once = ops + first.unwrap_or(0);
+                        let next = once + i64::from(units);
                         if next < target {
                             ops = next;
                             continue;
@@ -333,13 +383,18 @@ impl Engine {
                         if EDGE && first.is_none() && units == 0 {
                             continue;
                         }
+                        if once > target {
+                            ops = once;
+                            drone.pending.units = units;
+                            stall!();
+                        }
                         drone.pending = Pending {
                             charge: first,
                             units,
                             yields: 0,
                             zeros: 0,
                         };
-                        leave!(Exit::Settle);
+                        leave!(Settle);
                     }};
                 }
                 macro_rules! yield_times {
@@ -354,7 +409,7 @@ impl Engine {
                                 yields: count,
                                 zeros: 0,
                             };
-                            leave!(Exit::Settle);
+                            leave!(Settle);
                         }
                     }};
                 }
@@ -365,7 +420,7 @@ impl Engine {
                             && $valid
                         {
                             set!($to, Value::Number($value));
-                            charge!(1.0);
+                            charge!(1);
                         } else {
                             let (value, steps) = self.binary_any($op, left, right)?;
                             set!($to, value);
@@ -382,16 +437,11 @@ impl Engine {
                         let Some(Object::Function(function)) = self.vm.heap.get(value) else {
                             return abort("error_not_a_function");
                         };
-                        if !$bound && let Some(receiver) = function.method_object {
-                            // Every window has room for one more argument.
-                            window.copy_within(first..first + count, first + 1);
-                            window[first] = receiver;
-                            count += 1;
-                        }
                         let free = match $flag {
                             Value::Bool(is_static) => is_static,
                             _ => return abort("unknown static flag"),
                         };
+                        let receiver = if $bound { None } else { function.method_object };
                         let (index, lexical) = match function.implementation {
                             Implementation::Script { node, .. } => (node, function.lexical_scope),
                             Implementation::Builtin { index } => {
@@ -399,13 +449,30 @@ impl Engine {
                                 if !self.unlocked[index as usize] {
                                     return abort("locked builtin");
                                 }
-                                call_builtin!(index, charged, count, $to, |position: usize| window
-                                    [first + position]);
+                                let extra = usize::from(receiver.is_some());
+                                call_builtin!(
+                                    index,
+                                    charged,
+                                    count + extra,
+                                    $to,
+                                    |position: usize| {
+                                        match receiver {
+                                            Some(receiver) if position == 0 => receiver,
+                                            _ => window[first + position - extra],
+                                        }
+                                    }
+                                );
                                 // Only reached when the builtin finished here.
                                 after!();
                                 continue;
                             }
                         };
+                        if let Some(receiver) = receiver {
+                            // Every window has room for one more argument.
+                            window.copy_within(first..first + count, first + 1);
+                            window[first] = receiver;
+                            count += 1;
+                        }
                         let Some(lexical) = lexical else {
                             return abort("function without a scope");
                         };
@@ -447,7 +514,7 @@ impl Engine {
                         let caller = std::mem::replace(&mut drone.frame, frame);
                         drone.frames.push(caller);
                         drone.depth += 1;
-                        let charge = if free { 0.0 } else { 1.0 };
+                        let charge = i64::from(!free);
                         let next = ops + charge;
                         if next < target && yields + owed < YIELDS {
                             ops = next;
@@ -461,7 +528,7 @@ impl Engine {
                             zeros: 0,
                         };
                         pc = 0;
-                        leave!(Exit::Settle);
+                        leave!(Settle);
                     }};
                 }
                 // Zero charges behind this instruction.
@@ -472,9 +539,59 @@ impl Engine {
                                 zeros: u32::from(unit.zeros[at]),
                                 ..Pending::default()
                             };
-                            leave!(Exit::Settle);
+                            leave!(Settle);
                         }
                     };
+                }
+                // The round of a request at counter `$made`, once no other
+                // drone's request comes first.
+                macro_rules! turn {
+                    ($made:expr) => {{
+                        let id = drone.id;
+                        let made: i64 = $made;
+                        let round = match round_at(made - start, drone.event) {
+                            Some(round) => round,
+                            None => self.renumber(&mut drone, made)?,
+                        };
+                        let place = key(round, id);
+                        if place >= limit {
+                            if limit == UNKNOWN {
+                                limit = self.limit();
+                            }
+                            if place >= limit {
+                                self.keys.0[id] = place;
+                                self.rounds.step(drone.event, made - drone.mark);
+                                drone.mark = made;
+                                pc = at;
+                                switch!(self.drones[id] = Some(drone));
+                            }
+                        }
+                        round
+                    }};
+                }
+                // Finishes a request made at `$made` in `$round`, which cost
+                // `$cost` operations, `$used` of them with power.
+                macro_rules! served {
+                    ($round:expr, $made:expr, $cost:expr, $used:expr) => {{
+                        let made: i64 = $made;
+                        self.rounds.step(drone.event, made - drone.mark);
+                        self.rounds.request($round, $used);
+                        drone.event = $round;
+                        ops = made + $cost;
+                        drone.mark = ops;
+                        yields = 0;
+                        if limit == GRANTED {
+                            limit = UNKNOWN;
+                        }
+                        if ops >= target {
+                            drone.pending.zeros = u32::from(unit.zeros[at]);
+                            if ops > target {
+                                stall!();
+                            }
+                            leave!(Settle);
+                        }
+                        continue;
+                    }};
                 }
                 // Calls an original, unlocked builtin.
                 macro_rules! call_builtin {
@@ -497,62 +614,72 @@ impl Engine {
                         };
                         if BUILTIN_KIND[index as usize] == Kind::Request {
                             // The call's own charge, then the request.
-                            let made = if charged { ops + 1.0 } else { ops };
-                            if made < others && made <= target && Self::is_plain(index) {
-                                let pair = [first, second];
-                                let value = if count <= 2 {
-                                    self.inline_request(drone, others, made, index, &pair[..count])?
-                                } else {
-                                    let mut arguments = vec![];
-                                    for $position in 0..count {
-                                        arguments.push($argument);
-                                    }
-                                    self.inline_request(drone, others, made, index, &arguments)?
-                                };
-                                window[to as usize] = value;
-                                ops = drone.ops;
-                                yields = 0;
-                                if ops >= target {
-                                    drone.pending = Pending {
-                                        zeros: u32::from(unit.zeros[at]),
-                                        ..Pending::default()
-                                    };
-                                    leave!(Exit::Settle);
+                            let mut made = ops;
+                            if charged && !drone.paid {
+                                made += 1;
+                                if made > target {
+                                    ops = made;
+                                    pc = at;
+                                    drone.paid = true;
+                                    stall!();
                                 }
-                                if EDGE {
-                                    leave!(Exit::Settle);
-                                }
-                                continue;
                             }
-                            drone.request = Pended {
-                                code: index,
-                                count: count as u8,
-                                to,
-                                first,
-                                second,
-                            };
-                            if count > 2 {
+                            if count == 0
+                                && self.ahead
+                                && let Some(value) = self.private(drone.id, index, made)
+                            {
+                                let round = match round_at(made - start, drone.event) {
+                                    Some(round) => round,
+                                    None => self.renumber(&mut drone, made)?,
+                                };
+                                let place = key(round, drone.id);
+                                self.furthest = self.furthest.max(place);
+                                window[to as usize] = value;
+                                drone.paid = false;
+                                let cost = i64::from(index != builtin::GET_TIME);
+                                if cost != 0 {
+                                    self.reads.push(place);
+                                }
+                                served!(round, made, cost, cost);
+                            }
+                            let round = turn!(made);
+                            if !Self::is_plain(index) {
+                                drone.request = Request { code: index, to };
                                 drone.arguments.clear();
                                 for $position in 0..count {
                                     drone.arguments.push($argument);
                                 }
+                                ops = made;
+                                drone.pending.zeros = u32::from(unit.zeros[at]);
+                                leave!(Request, round);
                             }
-                            ops = made;
-                            drone.pending = Pending {
-                                zeros: u32::from(unit.zeros[at]),
-                                ..Pending::default()
+                            self.world.clock.now = self.time(made);
+                            let Reply {
+                                value,
+                                ops: cost,
+                                excluded,
+                            } = if count <= 2 {
+                                self.perform(drone.id, index, &[first, second][..count], round)?
+                            } else {
+                                let mut arguments = vec![];
+                                for $position in 0..count {
+                                    arguments.push($argument);
+                                }
+                                self.perform(drone.id, index, &arguments, round)?
                             };
-                            leave!(Exit::Request);
+                            window[to as usize] = value;
+                            drone.paid = false;
+                            served!(round, made, cost, cost - excluded);
                         }
                         let (value, steps) = match (index, first, second) {
                             (builtin::GET_TICK_COUNT, ..) if count == 0 => {
-                                (Value::Number(ops - drone.start_ops), 0.0)
+                                (Value::Number((ops - drone.start_ops) as f64), 0)
                             }
                             (builtin::RANDOM, ..) if count == 0 => {
-                                (Value::Number(drone.random.next_double()), 1.0)
+                                (Value::Number(drone.random.next_double()), 1)
                             }
                             (builtin::ABS, Value::Number(number), _) if count == 1 => {
-                                (Value::Number(number.abs()), 1.0)
+                                (Value::Number(number.abs()), 1)
                             }
                             (builtin::GET_TICK_COUNT | builtin::RANDOM, ..) => {
                                 return abort("error_expected_no_args");
@@ -571,11 +698,15 @@ impl Engine {
                                 let Some(result) = result else {
                                     return abort("unknown builtin");
                                 };
-                                (result.value, f64::from(result.steps))
+                                if index == builtin::QUICK_PRINT {
+                                    let step = 2 * (drone.event + 1);
+                                    self.prints.push(step * DRONES as i32 + drone.id as i32);
+                                }
+                                (result.value, i64::from(result.steps))
                             }
                         };
                         window[to as usize] = value;
-                        charge!(if charged && steps < 1.0 { 1.0 } else { steps });
+                        charge!(if charged { steps.max(1) } else { steps });
                     }};
                 }
                 macro_rules! finish_call {
@@ -587,7 +718,7 @@ impl Engine {
                         }
                         let Some(caller) = drone.frames.pop() else {
                             drone.result = value;
-                            leave!(Exit::Finished);
+                            leave!(Finished);
                         };
                         drone.depth -= 1;
                         let to = drone.frame.to as usize;
@@ -600,7 +731,7 @@ impl Engine {
                                 zeros: u32::from(zeros),
                                 ..Pending::default()
                             };
-                            leave!(Exit::Settle);
+                            leave!(Settle);
                         }
                         drone.frame = caller;
                         continue 'frame;
@@ -616,7 +747,7 @@ impl Engine {
                     }
                     Op::Rebind { code } => self.rebind(code as usize),
                     Op::Yield { count } => yield_times!(u32::from(count)),
-                    Op::Pass => charge!(1.0),
+                    Op::Pass => charge!(1),
                     Op::Charge { count, target } => branch!(None, count, target),
                     Op::Jump { target } => {
                         pc = target as usize;
@@ -727,7 +858,7 @@ impl Engine {
                     } => {
                         let (value, steps) = self.updated(op, get!(left), get!(right))?;
                         set!(to, value);
-                        charge!(f64::from(steps));
+                        charge!(i64::from(steps));
                     }
                     Op::Negate { to, from } => {
                         let value = match get!(from) {
@@ -746,7 +877,7 @@ impl Engine {
                     } => {
                         let (truth, steps) = self.compare(op, get!(left), get!(right))?;
                         set!(to, Value::Bool(truth));
-                        charge!(f64::from(steps));
+                        charge!(i64::from(steps));
                     }
                     Op::CompareChain {
                         to,
@@ -770,7 +901,7 @@ impl Engine {
                             }
                         }
                         set!(to, Value::Bool(result));
-                        charge!(f64::from(steps));
+                        charge!(i64::from(steps));
                     }
                     Op::CompareJump {
                         op,
@@ -787,7 +918,7 @@ impl Engine {
                         } else {
                             (else_charges, otherwise)
                         };
-                        branch!(Some(f64::from(steps)), units, to);
+                        branch!(Some(i64::from(steps)), units, to);
                     }
                     Op::TestJump {
                         then_charges,
@@ -864,12 +995,12 @@ impl Engine {
                         let (object, key) = (get!(object), get!(key));
                         if let Some((value, steps)) = self.vm.heap.subscript(object, key) {
                             set!(to, value);
-                            charge!(f64::from(steps));
+                            charge!(i64::from(steps));
                         } else {
                             let mut steps = 0;
                             let value = self.vm.heap.index(object, &[key], &mut steps, None)?;
                             set!(to, value);
-                            charge!(f64::from(steps));
+                            charge!(i64::from(steps));
                         }
                     }
                     Op::Slice {
@@ -888,7 +1019,7 @@ impl Engine {
                             None,
                         )?;
                         set!(to, value);
-                        charge!(f64::from(steps));
+                        charge!(i64::from(steps));
                     }
                     Op::SetIndex { object, key, from } => {
                         let mut steps = 0;
@@ -898,7 +1029,7 @@ impl Engine {
                             &mut steps,
                             Some(get!(from)),
                         )?;
-                        charge!(f64::from(steps));
+                        charge!(i64::from(steps));
                     }
                     Op::UpdateIndex {
                         op,
@@ -914,7 +1045,7 @@ impl Engine {
                         self.vm
                             .heap
                             .index(object, &[key], &mut steps, Some(value))?;
-                        charge!(f64::from(steps + extra));
+                        charge!(i64::from(steps + extra));
                     }
                     Op::Attribute {
                         flagged,
@@ -926,7 +1057,7 @@ impl Engine {
                         let name = &unit.names[(member & !SHADOWED) as usize];
                         let flag = match flag {
                             DYNAMIC => Value::Bool(false),
-                            UNKNOWN => Value::None,
+                            NO_FLAG => Value::None,
                             register => window[register as usize],
                         };
                         let (mut value, is_static, receiver, charge) = self.attribute(
@@ -958,7 +1089,7 @@ impl Engine {
                     } => {
                         let is_static = match flag {
                             DYNAMIC => false,
-                            UNKNOWN => return abort("unknown static flag"),
+                            NO_FLAG => return abort("unknown static flag"),
                             register => window[register as usize] == Value::Bool(true),
                         };
                         let name = &unit.names[member as usize];
@@ -967,7 +1098,7 @@ impl Engine {
                             name.text.to_string(),
                             get!(from),
                         )?;
-                        charge!(f64::from(!is_static));
+                        charge!(i64::from(!is_static));
                     }
                     Op::UpdateAttribute {
                         op,
@@ -978,7 +1109,7 @@ impl Engine {
                     } => {
                         let is_static = match flag {
                             DYNAMIC => false,
-                            UNKNOWN => return abort("unknown static flag"),
+                            NO_FLAG => return abort("unknown static flag"),
                             register => window[register as usize] == Value::Bool(true),
                         };
                         let name = &unit.names[member as usize];
@@ -991,7 +1122,7 @@ impl Engine {
                         self.vm
                             .heap
                             .namespace_set(object, name.text.to_string(), value)?;
-                        charge!(f64::from(steps + i32::from(!is_static)));
+                        charge!(i64::from(steps + i32::from(!is_static)));
                     }
                     Op::Method {
                         base,
@@ -1002,7 +1133,7 @@ impl Engine {
                         let name = &unit.names[(member & !SHADOWED) as usize];
                         let flag = match flag {
                             DYNAMIC => Value::Bool(false),
-                            UNKNOWN => Value::None,
+                            NO_FLAG => Value::None,
                             register => window[register as usize],
                         };
                         let (value, is_static, receiver, charge) = self.attribute(
@@ -1163,7 +1294,7 @@ impl Engine {
                     Op::For { from } => {
                         let iterator = self.vm.heap.iterator(get!(from))?;
                         drone.iterators.push(iterator);
-                        charge!(1.0);
+                        charge!(1);
                     }
                     Op::Next { to, exit } => {
                         let Some(iterator) = drone.iterators.last_mut() else {
@@ -1199,7 +1330,7 @@ impl Engine {
                         set!(first, a);
                         set!(second, b);
                         if charge {
-                            charge!(1.0);
+                            charge!(1);
                         }
                     }
                     Op::Break { leave, target } => {
@@ -1212,7 +1343,7 @@ impl Engine {
                                 zeros: 1,
                                 ..Pending::default()
                             };
-                            leave!(Exit::Settle);
+                            leave!(Settle);
                         }
                         continue;
                     }
@@ -1222,7 +1353,7 @@ impl Engine {
                         let charge =
                             self.unpack(value, &mut window[start..start + count as usize])?;
                         if charge {
-                            charge!(1.0);
+                            charge!(1);
                         }
                     }
                     Op::UnpackPair {
@@ -1234,7 +1365,7 @@ impl Engine {
                         set!(first, a);
                         set!(second, b);
                         if charge {
-                            charge!(1.0);
+                            charge!(1);
                         }
                     }
                     Op::DefineGlobal {
@@ -1247,7 +1378,7 @@ impl Engine {
                         self.vm
                             .heap
                             .set_field(globals, name.symbol, &name.hint, value, stable);
-                        charge!(1.0);
+                        charge!(1);
                     }
                     Op::DefineScope {
                         stable,
@@ -1262,7 +1393,7 @@ impl Engine {
                             value,
                             is_static: stable,
                         };
-                        charge!(1.0);
+                        charge!(1);
                     }
                     Op::Return { from } => {
                         // Its zero charge comes before it leaves the function.
@@ -1273,14 +1404,14 @@ impl Engine {
                                 zeros: 1,
                                 ..Pending::default()
                             };
-                            leave!(Exit::Settle);
+                            leave!(Settle);
                         }
                         drone.skip = false;
                         finish_call!(get!(from));
                     }
                     Op::End => finish_call!(Value::None),
                     Op::Import { site, index } => {
-                        match self.import(drone, window, site as usize, index as usize)? {
+                        match self.import(&mut drone, window, site as usize, index as usize)? {
                             None => {}
                             Some(mut frame) => {
                                 frame.base = end as u32;
@@ -1293,10 +1424,18 @@ impl Engine {
                             }
                         }
                     }
+                    Op::Terminate => {
+                        let round = turn!(ops);
+                        drone.request = Request {
+                            code: builtin::TERMINATED,
+                            to: 0,
+                        };
+                        leave!(Request, round);
+                    }
                     Op::RootEnd => {
                         let Some(caller) = drone.frames.pop() else {
                             drone.result = Value::None;
-                            leave!(Exit::Finished);
+                            leave!(Finished);
                         };
                         if let Some(module) = drone.importing.pop()
                             && let Some(Object::Module(module)) = self.vm.heap.get_mut(module)
@@ -1311,6 +1450,42 @@ impl Engine {
                 after!();
             }
         }
+    }
+    /// The answer of a request that only the drone's own actions change, or
+    /// others' that change the speed or the world itself.
+    #[inline(always)]
+    fn private(&self, id: usize, code: u16, made: i64) -> Option<Value> {
+        let position = || {
+            let drone = self.world.drones.get(id)?.as_ref()?;
+            Some(drone.position)
+        };
+        Some(Value::Number(match code {
+            builtin::GET_TIME => self.time(made).seconds(),
+            builtin::GET_POS_X => f64::from(position()?.x),
+            builtin::GET_POS_Y => f64::from(position()?.y),
+            builtin::GET_WORLD_SIZE => f64::from(self.world.size.height),
+            _ => return None,
+        }))
+    }
+    /// Whether a request only involves the world and its own drone.
+    #[inline(always)]
+    fn is_plain(code: u16) -> bool {
+        !matches!(
+            code,
+            builtin::PRINT
+                | builtin::CLEAR
+                | builtin::UNLOCK
+                | builtin::LEADERBOARD_RUN
+                | builtin::SIMULATE
+                | builtin::SET_EXECUTION_SPEED
+                | builtin::SET_WORLD_SIZE
+                | builtin::SPAWN_DRONE
+                | builtin::NUM_DRONES
+                | builtin::MAX_DRONES
+                | builtin::WAIT_FOR
+                | builtin::HAS_FINISHED
+                | builtin::JUMP
+        )
     }
     /// The elements of a pair being unpacked, and whether that costs an
     /// operation.

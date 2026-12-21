@@ -5,7 +5,7 @@ use crate::{
     board::{Goal, RunConfig},
     numeric::Duration,
     runtime::Progress,
-    vm::fast::Engine,
+    vm::fast::{Abort, Engine, Lead},
 };
 use serde_json::{Value as Json, json};
 use std::{path::Path, time::Instant};
@@ -46,6 +46,7 @@ pub fn execute(assets: &Path, binding: &Path, fixture_path: &Path) -> Result<Jso
     let mut retries = 0usize;
     // The run's own engine choice: the fast engine unless it cannot run the
     // fixture, then the reference.
+    let mut lead = Lead::Full;
     let mut fast = fixture["allow_locked_features"] != true && fixture.get("globals").is_none();
     let entry = fixture["entry"].as_str().unwrap_or("entry");
     let (execution, host, initial, performed, initialization, elapsed) = loop {
@@ -66,13 +67,20 @@ pub fn execute(assets: &Path, binding: &Path, fixture_path: &Path) -> Result<Jso
         let began = Instant::now();
         let mut performed = 0_u64;
         if fast {
-            let run = Engine::take_over(execution, host, entry).and_then(|mut engine| {
+            let run = Engine::take_over(execution, host, entry, lead).and_then(|mut engine| {
                 let end = engine.run(run_goal)?;
                 Ok((engine, end))
             });
-            let Ok((engine, (progress, events))) = run else {
-                fast = false;
-                continue;
+            let (engine, (progress, events)) = match run {
+                Ok(run) => run,
+                Err(Abort::Overtaken(allowed)) if allowed < lead => {
+                    lead = allowed;
+                    continue;
+                }
+                Err(_) => {
+                    fast = false;
+                    continue;
+                }
             };
             performed = events;
             (execution, host) = engine.into_execution();

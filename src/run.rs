@@ -453,6 +453,8 @@ pub struct Prepared {
     sharing: Mutex<(FxHashSet<u32>, u32)>,
     /// Runs the fast engine gave up on. Any finished run clears it.
     fast_aborts: AtomicU32,
+    /// How far the fast engine's drones may run ahead, as runs so far allow.
+    lead: Mutex<fast::Lead>,
 }
 
 /// Which interpreter runs a seed. Results never depend on it.
@@ -472,6 +474,8 @@ enum Attempt {
     Shared(u32),
     /// The fast engine gave up.
     Aborted,
+    /// The fast engine must not let drones run ahead further than this.
+    Overtaken(fast::Lead),
 }
 
 /// What a finished attempt reports.
@@ -707,6 +711,7 @@ impl Prepared {
             request_sha256,
             sharing: Mutex::default(),
             fast_aborts: AtomicU32::new(0),
+            lead: Mutex::new(fast::Lead::Full),
         })))
     }
 
@@ -838,6 +843,10 @@ impl Prepared {
                     }
                     return Ok(Some(row));
                 }
+                Attempt::Overtaken(lead) => {
+                    let mut allowed = self.lead.lock().unwrap();
+                    *allowed = lead.min(*allowed);
+                }
                 Attempt::Aborted => {
                     self.fast_aborts.fetch_add(1, Ordering::Relaxed);
                     fast = false;
@@ -906,7 +915,9 @@ impl Prepared {
         inspect: Option<&mut Json>,
     ) -> Result<Attempt, String> {
         let (world, vm) = self.begin(seed, source, sharing, cache)?;
-        let engine = fast::Engine::new(world, vm, self.services(), &self.entry, &self.program);
+        let lead = *self.lead.lock().unwrap();
+        let engine =
+            fast::Engine::new(world, vm, self.services(), &self.entry, &self.program, lead);
         let initialized = Instant::now();
         let run = engine.and_then(|mut engine| {
             let end = engine.run(self.maximum)?;
@@ -914,9 +925,15 @@ impl Prepared {
         });
         let (mut engine, (progress, events)) = match run {
             Ok(run) => run,
-            Err(fast::Abort(reason)) => {
+            Err(fast::Abort::Overtaken(allowed)) if allowed < lead => {
                 if engine_option("trace") {
-                    eprintln!("seed {seed}: the fast engine gave up: {reason}");
+                    eprintln!("seed {seed}: a drone ran too far ahead: {allowed:?}");
+                }
+                return Ok(Attempt::Overtaken(allowed));
+            }
+            Err(reason) => {
+                if engine_option("trace") {
+                    eprintln!("seed {seed}: the fast engine gave up: {reason:?}");
                 }
                 return Ok(Attempt::Aborted);
             }
@@ -943,7 +960,7 @@ impl Prepared {
                 },
                 error: Json::Null,
                 world: &engine.world,
-                global_ops: engine.global_ops,
+                global_ops: engine.global_ops(),
                 finished,
                 output: &engine.host.output,
                 events,

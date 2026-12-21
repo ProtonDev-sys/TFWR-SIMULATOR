@@ -17,42 +17,57 @@ use crate::numeric::Duration;
 use crate::runtime::port::{EffectPolicy, SchedulerWorld};
 use crate::runtime::{Execution, Progress};
 use crate::surface::{Advance, World};
-use crate::value::DroneHandle;
 use code::{GlobalName, ProgramCode, Target, Unit};
+use rounds::{DRONES, Key, Keys, NONE, Round, Rounds, START, UNKNOWN};
 
 pub(super) mod code;
 mod interp;
+mod rounds;
+mod schedule;
 
-/// Why the fast engine gave up. Only for diagnosis: the reference run
-/// decides what is reported.
+/// Why the fast engine gave up. Only for diagnosis: another run decides what
+/// is reported.
 #[derive(Debug)]
-pub(crate) struct Abort(#[allow(dead_code)] pub String);
+pub(crate) enum Abort {
+    /// A drone that ran ahead read the clock, its position or the world size
+    /// before an earlier request of another drone changed it.
+    Overtaken(Lead),
+    Reason(#[allow(dead_code)] String),
+}
+/// How far drones may run ahead of requests of others that come first, by
+/// reading what those hardly ever change: the clock, their own position and
+/// the size of the world.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Lead {
+    None,
+    /// Only while there is Power: the first to arrive sets the speed.
+    Powered,
+    Full,
+}
 type Fallible<T> = std::result::Result<T, Abort>;
 impl From<ValueError> for Abort {
     #[cold]
     fn from(error: ValueError) -> Self {
-        Self(error.key.into())
+        Self::Reason(error.key.into())
     }
 }
 impl From<String> for Abort {
     #[cold]
     fn from(error: String) -> Self {
-        Self(error)
+        Self::Reason(error)
     }
 }
 impl From<crate::farm::Error> for Abort {
     #[cold]
     fn from(error: crate::farm::Error) -> Self {
-        Self(error.0)
+        Self::Reason(error.0)
     }
 }
 #[cold]
 fn abort<T>(reason: &str) -> Fallible<T> {
-    Err(Abort(reason.into()))
+    Err(Abort::Reason(reason.into()))
 }
 
-/// Drones are tracked in one 64-bit word.
-const DRONES: usize = 64;
 /// The coroutine yields that end a scheduler step.
 const YIELDS: u32 = 1000;
 const CALL_DEPTH: u32 = 1100;
@@ -109,7 +124,7 @@ struct Frame {
 #[derive(Default)]
 struct Pending {
     /// One charge of any size.
-    charge: Option<f64>,
+    charge: Option<i64>,
     /// Charges of one operation.
     units: u32,
     yields: u32,
@@ -117,41 +132,40 @@ struct Pending {
     zeros: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum State {
-    Ready,
-    /// The body ended; the next step reports it.
-    Finished,
-    Waiting(usize),
-}
+/// A request the scheduler carries out itself.
 #[derive(Clone, Copy)]
-struct Pended {
+struct Request {
     code: u16,
-    count: u8,
+    /// Register that receives the answer.
     to: u16,
-    first: Value,
-    second: Value,
 }
 
 struct Drone {
-    ops: f64,
+    ops: i64,
+    /// Operations already counted as steps or requests.
+    mark: i64,
+    /// The round this step follows, in the current window.
+    event: Round,
+    id: usize,
     frame: Frame,
+    registers: Vec<Value>,
     pending: Pending,
     /// Yields of the current step.
     yields: u32,
     /// The next instruction's own leading zero charge is already done.
     skip: bool,
-    state: State,
-    request: Pended,
-    /// Arguments of a request with more than two.
-    arguments: Vec<Value>,
+    /// The next request's own charge is already done.
+    paid: bool,
+    request: Request,
     frames: Vec<Frame>,
-    registers: Vec<Value>,
     iterators: Vec<ValueIterator>,
     depth: u32,
-    id: usize,
-    start_ops: f64,
+    start_ops: i64,
     random: MonoRandom,
+    /// The drone whose end this one waits for.
+    waiting: Option<usize>,
+    /// Arguments of `request`.
+    arguments: Vec<Value>,
     /// Modules this drone has imported.
     modules: Vec<(String, Value)>,
     /// Modules being initialized, innermost last.
@@ -160,8 +174,8 @@ struct Drone {
     result: Value,
 }
 impl Drone {
-    /// Performs owed charges and yields. False when they suspend the step.
-    fn settle(&mut self, target: f64) -> bool {
+    /// Performs owed charges and yields. False when they end the step.
+    fn settle(&mut self, target: i64) -> bool {
         if self.ops > target {
             return false;
         }
@@ -170,7 +184,7 @@ impl Drone {
                 charge
             } else if self.pending.units > 0 {
                 self.pending.units -= 1;
-                1.0
+                1
             } else {
                 break;
             };
@@ -203,46 +217,44 @@ impl Drone {
     }
 }
 
-/// How the interpreter left its loop.
-enum Exit {
-    /// Owed charges need settling first.
-    Settle,
-    Request,
-    Finished,
-}
-/// What a world request answered. `excluded` operations use no power.
-struct Reply {
-    value: Value,
-    ops: f64,
-    excluded: f64,
-}
-
 pub(crate) struct Engine {
     pub world: World,
     pub vm: Vm,
     pub host: Services,
-    pub global_ops: f64,
+    global_ops: i64,
     next_time: Duration,
     stopped: bool,
     drones: Vec<Option<Box<Drone>>>,
-    /// Counters of running drones; infinite for every other slot.
-    ops: [f64; DRONES],
-    /// Counters up to which each drone's operations have used power.
-    consumed: [f64; DRONES],
-    running: u64,
-    /// Running, with a request.
-    requests: u64,
-    /// Running without a request, at or below the target: to be stepped in
-    /// this round, and in the next.
-    due: u64,
-    again: u64,
-    /// Counters that differ from their consumed mark.
-    unconsumed: u64,
-    target: f64,
-    /// Operations the world clock is behind by.
-    behind: f64,
-    /// Every counter is a whole number, so clock steps can be merged.
-    integral: bool,
+    /// Counters of running drones after their last step; the largest number
+    /// for every other slot.
+    ops: [i64; DRONES],
+    running: u32,
+    /// Drones to run up to their next request before any request is served.
+    due: u32,
+    /// Drones that ended a step at or below the target without a request.
+    again: u32,
+    /// Drones that ran in this window, and those that have yet to begin it.
+    entered: u32,
+    fresh: u32,
+    keys: Keys,
+    rounds: Rounds,
+    /// Counters at which the window begins and ends.
+    start: i64,
+    target: i64,
+    /// The clock at an operation counter, and the length of an operation.
+    anchor: (Duration, i64),
+    duration: Duration,
+    power_resets: u32,
+    lead: Lead,
+    /// Whether drones may run ahead in this window.
+    ahead: bool,
+    /// The furthest such read of this window, and all that cost something.
+    furthest: Key,
+    reads: Vec<Key>,
+    /// Where in the window each line of output belongs, and how many lines
+    /// came before the window.
+    prints: Vec<i32>,
+    printed: usize,
     modules: Vec<Module>,
     loaded: FxHashMap<String, u32>,
     functions: Vec<Function_>,
@@ -268,27 +280,45 @@ impl Engine {
         host: Services,
         entry: &str,
         program: &Arc<Program>,
+        lead: Lead,
     ) -> Fallible<Self> {
         match SchedulerWorld::script_random(&mut world, 0)? {
-            Some(random) => Self::with_random(world, vm, host, entry, program, random),
+            Some(random) => {
+                let engine = Self::with_random(world, vm, host, entry, program, random)?;
+                Ok(Self { lead, ..engine })
+            }
             None => abort("external random"),
         }
     }
     /// Takes over an execution that has not advanced.
-    pub fn take_over(execution: Execution, host: Services, entry: &str) -> Fallible<Self> {
+    pub fn take_over(
+        execution: Execution,
+        host: Services,
+        entry: &str,
+        lead: Lead,
+    ) -> Fallible<Self> {
         let Some((world, mut vm, thread)) = execution.into_unstarted() else {
             return abort("already started");
         };
         let program = vm.parsed(entry)?;
         // Functions refer to this engine's modules, not to the reference's.
         vm.codes.clear();
-        Self::with_random(world, vm, host, entry, &program, thread.random)
+        let engine = Self::with_random(world, vm, host, entry, &program, thread.random)?;
+        Ok(Self { lead, ..engine })
+    }
+    pub fn global_ops(&self) -> f64 {
+        self.global_ops as f64
     }
     /// The finished run as a reference execution.
     pub fn into_execution(self) -> (Execution, Services) {
         let slots = self.drones.len();
-        let execution =
-            Execution::finished(self.world, self.vm, slots, self.global_ops, self.next_time);
+        let execution = Execution::finished(
+            self.world,
+            self.vm,
+            slots,
+            self.global_ops as f64,
+            self.next_time,
+        );
         (execution, self.host)
     }
     fn with_random(
@@ -301,6 +331,9 @@ impl Engine {
     ) -> Fallible<Self> {
         if !world.current_game_rules() || world.external_random() {
             return abort("older game rules");
+        }
+        if world.operation_ops != 1.0 || world.action_ops != 200.0 {
+            return abort("unusual operation costs");
         }
         vm.current_game_rules = true;
         let template = vm.heap.new_store();
@@ -322,19 +355,28 @@ impl Engine {
             world,
             vm,
             host,
-            global_ops: 0.0,
+            global_ops: 0,
             stopped: false,
             drones: vec![],
-            ops: [f64::INFINITY; DRONES],
-            consumed: [0.0; DRONES],
+            ops: [i64::MAX; DRONES],
             running: 0,
-            requests: 0,
             due: 0,
             again: 0,
-            unconsumed: 0,
-            target: 0.0,
-            behind: 0.0,
-            integral: true,
+            entered: 0,
+            fresh: 0,
+            keys: Keys([NONE; DRONES]),
+            rounds: Rounds::new(),
+            start: 0,
+            target: 0,
+            anchor: (Duration(0), 0),
+            duration: Duration(0),
+            power_resets: 0,
+            lead: Lead::Full,
+            ahead: false,
+            furthest: UNKNOWN,
+            reads: vec![],
+            prints: vec![],
+            printed: 0,
             modules: vec![],
             loaded: FxHashMap::default(),
             functions: vec![],
@@ -350,39 +392,30 @@ impl Engine {
         engine.refresh_unlocks();
         let module = engine.insert_module(entry, Arc::clone(program))?;
         let frame = engine.module_frame(module, "__main__")?;
-        let drone = Self::drone(0, 0.0, random, frame);
+        let drone = Self::drone(0, 0, random, frame);
         engine.add_drone(0, drone)?;
         Ok(engine)
     }
-    fn script_random(&mut self, drone: usize) -> Fallible<MonoRandom> {
-        match SchedulerWorld::script_random(&mut self.world, drone)? {
-            Some(random) => Ok(random),
-            None => abort("external random"),
-        }
-    }
-    fn drone(id: usize, ops: f64, random: MonoRandom, frame: Frame) -> Drone {
+    fn drone(id: usize, ops: i64, random: MonoRandom, frame: Frame) -> Drone {
         Drone {
             ops,
+            mark: ops,
+            event: START,
+            id,
             frame,
+            registers: vec![],
             pending: Pending::default(),
             yields: 0,
             skip: false,
-            state: State::Ready,
-            request: Pended {
-                code: 0,
-                count: 0,
-                to: 0,
-                first: Value::Null,
-                second: Value::Null,
-            },
-            arguments: vec![],
+            paid: false,
+            request: Request { code: 0, to: 0 },
             frames: vec![],
-            registers: vec![],
             iterators: vec![],
             depth: 0,
-            id,
             start_ops: ops,
             random,
+            waiting: None,
+            arguments: vec![],
             modules: vec![],
             importing: vec![],
             handle: None,
@@ -399,24 +432,10 @@ impl Engine {
         if self.drones[id].is_some() {
             return abort("occupied drone slot");
         }
-        let bit = 1_u64 << id;
-        self.running |= bit;
-        self.requests &= !bit;
-        self.unconsumed &= !bit;
+        self.running |= 1 << id;
         self.ops[id] = drone.ops;
-        self.consumed[id] = drone.ops;
         self.drones[id] = Some(Box::new(drone));
-        self.reconsider(id);
         Ok(())
-    }
-    /// Recomputes whether a drone can be stepped.
-    fn reconsider(&mut self, id: usize) {
-        let bit = 1_u64 << id;
-        if self.running & !self.requests & bit != 0 && self.ops[id] <= self.target {
-            self.due |= bit;
-        } else {
-            self.due &= !bit;
-        }
     }
 
     // Modules and functions.
@@ -484,7 +503,7 @@ impl Engine {
                 &mut self.vm.heap,
                 &self.host,
             )
-            .ok_or_else(|| Abort("unknown function".into()))
+            .ok_or_else(|| Abort::Reason("unknown function".into()))
     }
     /// The frame that initializes a module in new globals.
     fn module_frame(&mut self, module: u32, name: &str) -> Fallible<Frame> {
@@ -535,655 +554,6 @@ impl Engine {
         self.ready[code] = false;
     }
 
-    // Clock and power.
-
-    /// Moves the world clock by script operations.
-    #[inline(always)]
-    fn pass(&mut self, ops: f64) {
-        if self.integral {
-            // Whole operations take whole nanoseconds, so steps add up.
-            self.behind += ops;
-        } else {
-            self.world.add_operations(ops);
-        }
-    }
-    #[inline]
-    fn sync_clock(&mut self) {
-        if self.behind != 0.0 {
-            self.world.add_operations(self.behind);
-            self.behind = 0.0;
-        }
-    }
-    /// Counts one round's operations. Rounds stay separate: the sum rounds.
-    #[inline(always)]
-    fn use_power(&mut self, ops: f64) {
-        self.world.consume_power_operations(ops);
-    }
-    fn minimum(&self) -> f64 {
-        let used = self.drones.len().next_multiple_of(8).min(DRONES);
-        let mut lanes = [f64::INFINITY; 8];
-        for chunk in self.ops[..used].as_chunks::<8>().0 {
-            for (lane, &value) in lanes.iter_mut().zip(chunk) {
-                *lane = if value < *lane { value } else { *lane };
-            }
-        }
-        let mut minimum = lanes[0];
-        for &lane in &lanes[1..] {
-            minimum = if lane < minimum { lane } else { minimum };
-        }
-        minimum
-    }
-    /// The operations every drone has done since its last consumption, in
-    /// drone order.
-    fn consume_all(&mut self) -> f64 {
-        let mut total = 0.0;
-        let mut bits = std::mem::take(&mut self.unconsumed);
-        while bits != 0 {
-            let id = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let ops = match &self.drones[id] {
-                Some(drone) => drone.ops,
-                None => continue,
-            };
-            total += ops - self.consumed[id];
-            self.consumed[id] = ops;
-        }
-        total
-    }
-    /// Settles a round whose requests ran at `at`; `next` is the smallest
-    /// running counter now.
-    #[inline(always)]
-    fn finish_round(&mut self, at: f64, next: f64, consumed: f64) {
-        self.use_power(consumed);
-        if next > self.target || !self.integral {
-            self.sync_clock();
-            self.next_time = self.world.clock.now + self.world.op_duration * (next - at);
-            self.pass(next.min(self.target) - at);
-        } else {
-            self.pass(next - at);
-        }
-        self.global_ops = next;
-    }
-
-    // Scheduling.
-
-    /// Runs until the script ends or `goal`, and counts events as the
-    /// reference does.
-    pub fn run(&mut self, goal: Duration) -> Fallible<(Progress, u64)> {
-        let mut events = 0_u64;
-        loop {
-            events = events.wrapping_add(1);
-            match self.world.advance(goal, Some(self.next_time), true)? {
-                Advance::Timer => {}
-                Advance::Idle => return Ok((Progress::Goal, events)),
-                Advance::Paused => return abort("paused"),
-                Advance::Execute { budget } => {
-                    if self.running == 0 {
-                        return abort("deadlocked");
-                    }
-                    self.execute(budget)?;
-                    if self.vm.heap.sharing_violated() {
-                        return Ok((Progress::Execution, events));
-                    }
-                    if self.stopped {
-                        return Ok((Progress::Finished, events));
-                    }
-                    if self.vm.heap.allocations_since_collection() > self.threshold {
-                        self.collect()?;
-                    }
-                }
-            }
-        }
-    }
-    /// One original Execute: rounds up to about 199 operations ahead.
-    fn execute(&mut self, budget: Duration) -> Fallible<()> {
-        self.target =
-            (self.global_ops + 199.0_f64.min(budget.ratio(self.world.op_duration))).floor();
-        let target = self.target;
-        self.due = 0;
-        self.again = 0;
-        self.refresh_unlocks();
-        let mut bits = self.running & !self.requests;
-        while bits != 0 {
-            let id = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            if self.ops[id] <= target {
-                self.due |= 1 << id;
-            }
-        }
-        loop {
-            let mut settled = false;
-            while self.due != 0 {
-                let id = self.due.trailing_zeros() as usize;
-                self.due &= self.due - 1;
-                settled = self.step(id, self.due == 0)?;
-            }
-            if !settled {
-                let minimum = if self.running == 0 {
-                    target
-                } else {
-                    self.minimum()
-                };
-                let at = target.min(minimum);
-                let elapsed = at - self.global_ops;
-                self.pass(elapsed);
-                self.global_ops = minimum;
-                let mut consumed = self.consume_all();
-                if minimum <= target {
-                    let mut from = 0;
-                    while from < DRONES {
-                        let bits = self.requests & (!0 << from);
-                        if bits == 0 {
-                            break;
-                        }
-                        let id = bits.trailing_zeros() as usize;
-                        from = id + 1;
-                        if self.ops[id] <= minimum {
-                            consumed += self.effect(id)?;
-                            if self.stopped {
-                                break;
-                            }
-                        }
-                    }
-                }
-                if self.stopped {
-                    self.use_power(consumed);
-                    if self.integral {
-                        // What the previous round scheduled.
-                        self.sync_clock();
-                        self.next_time = self.world.clock.now - self.world.op_duration * elapsed;
-                    }
-                    break;
-                }
-                let next = if self.running == 0 {
-                    target
-                } else {
-                    self.minimum()
-                };
-                self.finish_round(at, next, consumed);
-                self.due |= std::mem::take(&mut self.again);
-            }
-            if self.global_ops > target || self.running == 0 {
-                break;
-            }
-        }
-        self.sync_clock();
-        Ok(())
-    }
-    /// Steps one drone to its next suspension. With every other drone
-    /// stepped already (`last`), requests that no other drone can precede
-    /// run on the spot, as rounds of their own. True when that also settled
-    /// the last round.
-    fn step(&mut self, id: usize, last: bool) -> Fallible<bool> {
-        let bit = 1_u64 << id;
-        let target = self.target;
-        let mut drone = self.drones[id].take().expect("due drone");
-        if drone.state == State::Finished {
-            drone.request.code = builtin::TERMINATED;
-            drone.request.count = 0;
-            self.requests |= bit;
-            self.drones[id] = Some(drone);
-            return Ok(false);
-        }
-        // A drone that must be stepped again takes part in the next round.
-        let others = if last && self.again == 0 {
-            self.ops[id] = f64::INFINITY;
-            self.minimum()
-        } else {
-            f64::NEG_INFINITY
-        };
-        drone.yields = 0;
-        let mut settled = false;
-        loop {
-            if !drone.settle(target) {
-                break;
-            }
-            let exit = if drone.ops < target {
-                self.interpret::<false>(&mut drone, others)?
-            } else {
-                self.interpret::<true>(&mut drone, others)?
-            };
-            match exit {
-                Exit::Settle => {
-                    // An inline request that passed the target ended the step.
-                    if drone.ops > target {
-                        settled = true;
-                        break;
-                    }
-                }
-                Exit::Request => {
-                    self.requests |= bit;
-                    break;
-                }
-                Exit::Finished => {
-                    drone.state = State::Finished;
-                    break;
-                }
-            }
-        }
-        let drone_ops = drone.ops;
-        self.ops[id] = drone_ops;
-        if drone_ops != self.consumed[id] {
-            self.unconsumed |= bit;
-        }
-        self.drones[id] = Some(drone);
-        if self.requests & bit == 0 && drone_ops <= target {
-            self.again |= bit;
-        }
-        Ok(settled)
-    }
-
-    /// Runs a request on the spot, at `at`, as its own round: the original
-    /// round's clock, power and counter updates around it.
-    #[inline(always)]
-    fn inline_request(
-        &mut self,
-        drone: &mut Drone,
-        others: f64,
-        at: f64,
-        code: u16,
-        arguments: &[Value],
-    ) -> Fallible<Value> {
-        let id = drone.id;
-        self.pass(at - self.global_ops);
-        self.global_ops = at;
-        let mut consumed = if self.unconsumed == 0 {
-            at - self.consumed[id]
-        } else {
-            self.consume_with(id, at)
-        };
-        let reply = self.perform(id, code, arguments)?;
-        let after = at + reply.ops;
-        consumed += after - (at + reply.excluded);
-        self.consumed[id] = after;
-        drone.ops = after;
-        let next = if after < others { after } else { others };
-        self.finish_round(at, next, consumed);
-        Ok(reply.value)
-    }
-    #[cold]
-    fn consume_with(&mut self, id: usize, ops: f64) -> f64 {
-        let mut total = 0.0;
-        let mut bits = std::mem::take(&mut self.unconsumed) | 1 << id;
-        while bits != 0 {
-            let other = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let now = if other == id {
-                ops
-            } else {
-                match &self.drones[other] {
-                    Some(drone) => drone.ops,
-                    None => continue,
-                }
-            };
-            total += now - self.consumed[other];
-            self.consumed[other] = now;
-        }
-        total
-    }
-
-    // Requests.
-
-    /// Whether a request only reads or changes the world and its own drone,
-    /// so that it may run inside the drone's step.
-    #[inline(always)]
-    fn is_plain(code: u16) -> bool {
-        !matches!(
-            code,
-            builtin::PRINT
-                | builtin::CLEAR
-                | builtin::UNLOCK
-                | builtin::LEADERBOARD_RUN
-                | builtin::SIMULATE
-                | builtin::SET_EXECUTION_SPEED
-                | builtin::SET_WORLD_SIZE
-                | builtin::SPAWN_DRONE
-                | builtin::NUM_DRONES
-                | builtin::MAX_DRONES
-                | builtin::WAIT_FOR
-                | builtin::HAS_FINISHED
-                | builtin::JUMP
-        )
-    }
-    /// Applies a request to the world.
-    fn perform(&mut self, id: usize, code: u16, arguments: &[Value]) -> Fallible<Reply> {
-        let operation = self.world.operation_ops;
-        let read = |value| {
-            Ok(Reply {
-                value,
-                ops: operation,
-                excluded: 0.0,
-            })
-        };
-        match (code, arguments) {
-            (builtin::NUM_ITEMS, &[Value::Resource { category: 0, index }]) => {
-                if let Some(&amount) = self.world.stock.items.get(index as usize) {
-                    return read(Value::Number(amount));
-                }
-            }
-            (builtin::GET_POS_X, []) => {
-                if let Some(Some(drone)) = self.world.drones.get(id) {
-                    return read(Value::Number(f64::from(drone.position.x)));
-                }
-            }
-            (builtin::GET_POS_Y, []) => {
-                if let Some(Some(drone)) = self.world.drones.get(id) {
-                    return read(Value::Number(f64::from(drone.position.y)));
-                }
-            }
-            (builtin::GET_WORLD_SIZE, []) => {
-                return read(Value::Number(f64::from(self.world.size.height)));
-            }
-            (builtin::GET_TIME, []) => {
-                self.sync_clock();
-                return Ok(Reply {
-                    value: Value::Number(self.world.clock.now.seconds()),
-                    ops: 0.0,
-                    excluded: 0.0,
-                });
-            }
-            _ => {}
-        }
-        self.sync_clock();
-        self.perform_any(id, code, arguments)
-    }
-    fn perform_any(&mut self, id: usize, code: u16, arguments: &[Value]) -> Fallible<Reply> {
-        let mut arguments = arguments.to_vec();
-        self.vm.validate_request(code, &mut arguments, &self.host)?;
-        let world = &mut self.world;
-        let outcome = match code {
-            builtin::TAP => {
-                return Ok(Reply {
-                    value: Value::None,
-                    ops: (0.1 / world.op_duration.seconds()).floor(),
-                    excluded: 0.0,
-                });
-            }
-            builtin::DIG
-            | builtin::GET_HARDNESS
-            | builtin::GET_STABILITY
-            | builtin::PROSPECT_IRON
-            | builtin::PROSPECT_QUARTZ
-            | builtin::PUSH
-            | builtin::CAN_PUSH
-            | builtin::PLACE
-            | builtin::JUMP => {
-                let action = world.mining_request(
-                    code,
-                    &arguments,
-                    EffectPolicy {
-                        has_jumped: self.has_jumped,
-                        ..self.policy
-                    },
-                )?;
-                World::mining_action(world, id, action)?
-            }
-            _ => {
-                let action = world.action_request(code, &arguments)?;
-                World::action(world, id, action)?
-            }
-        };
-        if code == builtin::JUMP {
-            self.has_jumped = true;
-        }
-        let value = world.world_value(&mut self.vm.heap, outcome.value)?;
-        let ops = outcome.operations;
-        if self.integral && ops.trunc() != ops {
-            self.sync_clock();
-            self.integral = false;
-        }
-        if self.world.clock.paused {
-            return abort("paused");
-        }
-        Ok(Reply {
-            value,
-            ops,
-            excluded: if outcome.charges_power { 0.0 } else { ops },
-        })
-    }
-    /// Runs the outstanding request of a drone and returns the operations
-    /// it used power for.
-    fn effect(&mut self, id: usize) -> Fallible<f64> {
-        let bit = 1_u64 << id;
-        self.requests &= !bit;
-        let mut drone = self.drones[id].take().expect("requesting drone");
-        let request = drone.request;
-        let pair = [request.first, request.second];
-        let mut arguments = std::mem::take(&mut drone.arguments);
-        if request.count <= 2 {
-            arguments.clear();
-            arguments.extend_from_slice(&pair[..request.count as usize]);
-        }
-        let mut slot = id;
-        let reply = match request.code {
-            builtin::TERMINATED => {
-                self.sync_clock();
-                self.terminate(id, drone)?;
-                return Ok(0.0);
-            }
-            builtin::SPAWN_DRONE => {
-                self.sync_clock();
-                self.spawn(id, &arguments)?
-            }
-            builtin::WAIT_FOR | builtin::HAS_FINISHED => {
-                let [handle] = arguments[..] else {
-                    return abort("error_wrong_number_args");
-                };
-                let Some(Object::Drone(handle)) = self.vm.heap.get(handle) else {
-                    return abort("error_wrong_args");
-                };
-                let (awaited, result) = (handle.id as usize, handle.return_value);
-                let value = if request.code == builtin::HAS_FINISHED {
-                    Value::Bool(result.is_some())
-                } else if let Some(result) = result {
-                    self.vm.copy_values(&[result])?[0]
-                } else {
-                    drone.state = State::Waiting(awaited);
-                    self.running &= !bit;
-                    Value::None
-                };
-                Reply {
-                    value,
-                    ops: self.world.operation_ops,
-                    excluded: 0.0,
-                }
-            }
-            builtin::NUM_DRONES | builtin::MAX_DRONES => {
-                if !arguments.is_empty() {
-                    return abort("error_expected_no_args");
-                }
-                let number = if request.code == builtin::NUM_DRONES {
-                    1 + self.drones.iter().flatten().count()
-                } else {
-                    self.world.max_drones()
-                };
-                Reply {
-                    value: Value::Number(number as f64),
-                    ops: self.world.operation_ops,
-                    excluded: 0.0,
-                }
-            }
-            builtin::PRINT => {
-                let text = self.vm.joined(&arguments, &self.host)?;
-                self.host.output(&text)?;
-                let ops = (1.0 / self.world.op_duration.seconds()).floor();
-                Reply {
-                    value: Value::None,
-                    ops,
-                    excluded: ops,
-                }
-            }
-            builtin::SIMULATE | builtin::LEADERBOARD_RUN => return abort("nested simulation"),
-            code => self.perform(id, code, &arguments)?,
-        };
-        match request.code {
-            builtin::SET_EXECUTION_SPEED => self.reschedule_digging(),
-            builtin::UNLOCK => self.refresh_unlocks(),
-            builtin::CLEAR => {
-                // Only the caller is left, as the main drone.
-                self.drones.clear();
-                self.drones.push(None);
-                self.consumed[0] = self.consumed[id];
-                self.ops = [f64::INFINITY; DRONES];
-                self.running = 1;
-                self.requests = 0;
-                self.due = 0;
-                self.again = 0;
-                self.unconsumed = 0;
-                drone.id = 0;
-                slot = 0;
-            }
-            _ => {}
-        }
-        let window = drone.frame.base as usize;
-        drone.registers[window + request.to as usize] = reply.value;
-        arguments.clear();
-        drone.arguments = arguments;
-        drone.ops += reply.ops;
-        let used = drone.ops - (self.consumed[slot] + reply.excluded);
-        self.consumed[slot] = drone.ops;
-        if self.running & (1 << slot) != 0 {
-            self.ops[slot] = drone.ops;
-        } else {
-            self.ops[slot] = f64::INFINITY;
-        }
-        self.drones[slot] = Some(drone);
-        self.reconsider(slot);
-        Ok(used)
-    }
-    /// A speed change moves the end of every other drone's running dig.
-    fn reschedule_digging(&mut self) {
-        for id in 0..self.drones.len() {
-            let Some(remaining) = self.world.digging_remaining(id) else {
-                continue;
-            };
-            if let Some(other) = self.drones[id].as_mut()
-                && remaining.0 > 0
-            {
-                let rescheduled = self.global_ops + remaining.ratio(self.world.op_duration);
-                self.consumed[id] += rescheduled - other.ops;
-                other.ops = rescheduled;
-                self.integral = false;
-                if self.running & (1 << id) != 0 {
-                    self.ops[id] = rescheduled;
-                }
-                if self.consumed[id] != rescheduled {
-                    self.unconsumed |= 1 << id;
-                }
-                self.reconsider(id);
-            }
-        }
-    }
-    fn terminate(&mut self, id: usize, drone: Box<Drone>) -> Fallible<()> {
-        let bit = 1_u64 << id;
-        self.running &= !bit;
-        self.due &= !bit;
-        self.unconsumed &= !bit;
-        self.ops[id] = f64::INFINITY;
-        let value = drone.result;
-        for other in 0..self.drones.len() {
-            if self.drones[other]
-                .as_ref()
-                .is_some_and(|waiter| waiter.state == State::Waiting(id))
-            {
-                let copied = self.vm.copy_values(&[value])?[0];
-                let waiter = self.drones[other].as_mut().expect("waiting drone");
-                waiter.state = State::Ready;
-                waiter.ops = self.global_ops;
-                let window = waiter.frame.base as usize;
-                waiter.registers[window + waiter.request.to as usize] = copied;
-                self.running |= 1 << other;
-                self.ops[other] = self.global_ops;
-                if self.consumed[other] != self.global_ops {
-                    self.unconsumed |= 1 << other;
-                }
-                self.reconsider(other);
-            }
-        }
-        if let Some(handle) = drone.handle {
-            let Some(Object::Drone(handle)) = self.vm.heap.get_mut(handle) else {
-                return abort("invalid drone handle");
-            };
-            handle.return_value = Some(value);
-        }
-        if self.drones.iter().all(Option::is_none) {
-            self.stopped = true;
-            SchedulerWorld::finish_execution(&mut self.world)?;
-        } else {
-            SchedulerWorld::remove_drone(&mut self.world, id)?;
-        }
-        Ok(())
-    }
-    fn spawn(&mut self, parent: usize, arguments: &[Value]) -> Fallible<Reply> {
-        let count = 1 + self.drones.iter().flatten().count();
-        let Some(&function) = arguments.first() else {
-            return abort("error_wrong_number_args");
-        };
-        let Some(Object::Function(target)) = self.vm.heap.get(function) else {
-            return abort("error_wrong_args");
-        };
-        let Implementation::Script { node: index, .. } = target.implementation else {
-            return abort("error_spawn_drone_builtin");
-        };
-        if count >= self.world.max_drones() {
-            return Ok(Reply {
-                value: Value::None,
-                ops: self.world.operation_ops,
-                excluded: 0.0,
-            });
-        }
-        let copied = self.vm.copy_values(arguments)?;
-        let slot = World::add_drone(&mut self.world, parent)?;
-        let generation = self.world.drone_generation;
-        if slot == parent {
-            return abort("occupied drone slot");
-        }
-        let random = self.script_random(slot)?;
-        let start = self.global_ops + self.world.action_ops;
-        let Some(Object::Function(target)) = self.vm.heap.get(copied[0]) else {
-            return abort("error_wrong_args");
-        };
-        let Some(lexical) = target.lexical_scope else {
-            return abort("function without a scope");
-        };
-        let unit = self.function_unit(index)?;
-        let mut registers = vec![Value::Null; unit.size as usize + 64];
-        let count = copied.len() - 1;
-        if count > unit.parameters as usize {
-            return abort("error_wrong_number_args");
-        }
-        registers[..count].copy_from_slice(&copied[1..]);
-        let (scope, globals) = self.enter(&unit, lexical, &mut registers, count)?;
-        let yields = u32::from(unit.yields);
-        let frame = Frame {
-            unit,
-            pc: 0,
-            base: 0,
-            scope,
-            globals,
-            module: self.functions[index].module,
-            iterators: 0,
-            to: 0,
-        };
-        let mut child = Self::drone(slot, start, random, frame);
-        child.registers = registers;
-        child.depth = 1;
-        child.pending.yields = yields;
-        let value = self.vm.heap.alloc(Object::Drone(DroneHandle {
-            id: slot as i32,
-            generation,
-            return_value: None,
-        }));
-        child.handle = Some(value);
-        self.add_drone(slot, child)?;
-        #[cfg(feature = "ordinary-farm")]
-        SchedulerWorld::confirmed_spawn(&mut self.world);
-        Ok(Reply {
-            value,
-            ops: self.world.action_ops,
-            excluded: 0.0,
-        })
-    }
     /// Prepares a function's registers after its first `count` arguments and
     /// returns the scope and globals its names resolve in.
     #[inline]
@@ -1289,7 +659,7 @@ impl Engine {
                 let target = *site
                     .targets
                     .get(position)
-                    .ok_or_else(|| Abort("import target".into()))?;
+                    .ok_or_else(|| Abort::Reason("import target".into()))?;
                 self.bind_import(drone, window, target, name, module, *is_static)?;
             } else if *unpack_all {
                 if !unit.root {
@@ -1416,9 +786,6 @@ impl Engine {
             values.extend(&drone.arguments);
             values.extend(drone.handle);
             values.push(drone.result);
-            if self.requests & (1 << drone.id) != 0 {
-                values.extend([drone.request.first, drone.request.second]);
-            }
             for frame in drone.frames.iter().chain([&drone.frame]) {
                 scopes.push(frame.scope);
                 stores.push(frame.globals);
@@ -1441,7 +808,7 @@ fn global<'a>(heap: &'a Heap, globals: StoreId, name: &GlobalName) -> Fallible<&
 }
 #[cold]
 fn undefined<T>(name: &str) -> Fallible<T> {
-    Err(Abort(format!("undefined name {name}")))
+    Err(Abort::Reason(format!("undefined name {name}")))
 }
 
 impl Vm {

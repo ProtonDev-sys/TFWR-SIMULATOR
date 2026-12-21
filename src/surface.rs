@@ -238,6 +238,8 @@ pub struct World {
     pub main_drone: usize,
     pub drone_generation: i32,
     pub used_power: f64,
+    /// How often gaining the first Power cleared `used_power`.
+    pub(crate) power_resets: u32,
     pub speed_factor: f64,
     pub op_duration: Duration,
     pub digging_speed: f64,
@@ -2420,6 +2422,7 @@ impl World {
             && self.speed_factor == self.max_speed()?
         {
             self.used_power = 0.0;
+            self.power_resets += 1;
             self.stock.add_item(item_id, amount);
             self.change_speed(self.max_speed()?);
         } else {
@@ -2460,6 +2463,7 @@ impl World {
             && self.speed_factor == self.max_speed()?
         {
             self.used_power = 0.0;
+            self.power_resets += 1;
             for &(id, amount) in items {
                 self.stock.add_item(id, amount);
             }
@@ -2504,6 +2508,7 @@ impl World {
             && self.speed_factor == self.max_speed()?
         {
             self.used_power = 0.0;
+            self.power_resets += 1;
             self.stock.add(Some(&stock));
             self.change_speed(self.max_speed()?);
         } else {
@@ -3906,6 +3911,7 @@ impl World {
             main_drone: 0,
             drone_generation: 0,
             used_power: 0.0,
+            power_resets: 0,
             speed_factor: 1.0,
             op_duration: Duration::from_seconds(0.0025),
             digging_speed: 1.0,
@@ -4106,6 +4112,10 @@ impl World {
     }
     pub fn add_operations(&mut self, ops: f64) {
         self.clock.now = self.clock.now + self.op_duration * ops;
+    }
+    /// Power in stock.
+    pub(crate) fn power(&self) -> f64 {
+        self.ids.power_item.map_or(0.0, |id| self.stock.items[id])
     }
     pub fn consume_power_operations(&mut self, ops: f64) {
         self.used_power += ops / 200.0 / 30.0;

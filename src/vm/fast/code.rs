@@ -381,6 +381,8 @@ pub(super) enum Op {
     },
     /// The end of a module.
     RootEnd,
+    /// Every unit's last instruction, where a drone reports its end.
+    Terminate,
 }
 
 /// A module-level name, or the member of an attribute.
@@ -668,8 +670,8 @@ impl<'a, H: Host> Lower<'a, H> {
         };
         let mut unit = lower.body().unwrap_or_else(|Unsupported| Unit {
             // Entering the body aborts, whatever it is.
-            ops: Box::new([Op::Abort]),
-            zeros: Box::new([0]),
+            ops: Box::new([Op::Abort, Op::Terminate]),
+            zeros: Box::new([0, 0]),
             constants: Box::default(),
             names: Box::default(),
             operators: Box::default(),
@@ -774,6 +776,7 @@ impl<'a, H: Host> Lower<'a, H> {
             self.statements(program.root)?;
             self.emit(Op::RootEnd);
         }
+        self.emit(Op::Terminate);
         self.resolve();
         Ok(Unit {
             ops: std::mem::take(&mut self.ops).into(),
