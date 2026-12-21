@@ -1,0 +1,713 @@
+//! Differential tests of the two execution engines: random scripts must have
+//! the same result, output and final world on both. Set TFWR_LIVE_ASSETS to a
+//! local asset bundle; TFWR_ENGINE_SCRIPTS sets how many scripts to try.
+use serde_json::{Value as Json, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fmt::Write,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use tfwr_sim::{
+    assets::Catalogue,
+    run::{self, Engine, Preparation, Prepared},
+    vm::CodeCache,
+};
+
+/// An empty name is a simulation with random items and unlocks.
+const BOARDS: &[&str] = &[
+    "",
+    "",
+    "",
+    "fastest_reset",
+    "cactus",
+    "sunflowers",
+    "pumpkins",
+    "carrots",
+    "wood",
+    "hay",
+    "maze",
+    "dinosaur",
+    "cactus_single",
+    "sunflowers_single",
+    "maze_single",
+    "hay_single",
+    "dynamite",
+    "dynamite_single",
+];
+
+/// Writes a random script that mostly runs without errors.
+struct Script {
+    random: u64,
+    text: String,
+    indent: usize,
+    /// Number variables in reach.
+    numbers: Vec<String>,
+    lists: Vec<String>,
+    dicts: Vec<String>,
+    /// Functions defined so far, with their parameter counts.
+    functions: Vec<(String, usize)>,
+    names: usize,
+    loops: usize,
+    in_function: bool,
+    mining: bool,
+    blocks: usize,
+}
+impl Script {
+    fn below(&mut self, bound: u64) -> u64 {
+        self.random ^= self.random << 13;
+        self.random ^= self.random >> 7;
+        self.random ^= self.random << 17;
+        (self.random >> 11) % bound
+    }
+    fn chance(&mut self, percent: u64) -> bool {
+        self.below(100) < percent
+    }
+    fn pick(&mut self, choices: &[&str]) -> String {
+        choices[self.below(choices.len() as u64) as usize].into()
+    }
+    fn name(&mut self, kind: &str) -> String {
+        self.names += 1;
+        format!("{kind}{}", self.names)
+    }
+    fn line(&mut self, text: &str) {
+        for _ in 0..self.indent {
+            self.text.push('\t');
+        }
+        self.text.push_str(text);
+        self.text.push('\n');
+    }
+    fn any(&mut self, names: fn(&Self) -> &Vec<String>) -> Option<String> {
+        let count = names(self).len();
+        (count > 0).then(|| {
+            let index = self.below(count as u64) as usize;
+            names(self)[index].clone()
+        })
+    }
+    fn direction(&mut self) -> String {
+        self.pick(&["North", "East", "South", "West"])
+    }
+    fn entity(&mut self) -> String {
+        let name = self.pick(&[
+            "Grass",
+            "Bush",
+            "Tree",
+            "Carrot",
+            "Pumpkin",
+            "Sunflower",
+            "Cactus",
+            "Cactus",
+            "Pumpkin",
+        ]);
+        format!("Entities.{name}")
+    }
+    fn item(&mut self) -> String {
+        let name = self.pick(&[
+            "Hay",
+            "Wood",
+            "Carrot",
+            "Power",
+            "Water",
+            "Fertilizer",
+            "Cactus",
+        ]);
+        format!("Items.{name}")
+    }
+    fn number(&mut self, depth: usize) -> String {
+        if depth == 0 || self.chance(35) {
+            return match self.any(|script| &script.numbers) {
+                Some(name) if self.chance(65) => name,
+                _ => self.below(12).to_string(),
+            };
+        }
+        match self.below(17) {
+            0..=3 => {
+                let (a, op, b) = (
+                    self.number(depth - 1),
+                    self.pick(&["+", "-", "*"]),
+                    self.number(depth - 1),
+                );
+                format!("({a} {op} {b})")
+            }
+            4 => {
+                let (a, op) = (self.number(depth - 1), self.pick(&["//", "%", "/"]));
+                format!("({a} {op} {})", self.below(7) + 1)
+            }
+            5 => format!("abs({})", self.number(depth - 1)),
+            6 => format!(
+                "{}({}, {})",
+                self.pick(&["min", "max"]),
+                self.number(depth - 1),
+                self.number(depth - 1)
+            ),
+            7 => format!("num_items({})", self.item()),
+            8 => self.pick(&["get_pos_x()", "get_pos_y()", "get_world_size()"]),
+            9 => self.pick(&[
+                "num_drones()",
+                "max_drones()",
+                "get_tick_count()",
+                "get_water()",
+            ]),
+            10 => format!("(random() * {} // 1)", self.below(9) + 1),
+            11 => match self.any(|script| &script.lists) {
+                Some(list) => format!("len({list})"),
+                None => "3".into(),
+            },
+            12 => match self.any(|script| &script.lists) {
+                Some(list) => format!("{list}[{}]", self.below(3)),
+                None => "-2".into(),
+            },
+            13 => format!("-{}", self.number(depth - 1)),
+            14 if !self.functions.is_empty() => self.call(depth - 1),
+            15 => "(get_time() * 1000 // 1 % 97)".into(),
+            _ => self.below(1000).to_string(),
+        }
+    }
+    fn call(&mut self, depth: usize) -> String {
+        let index = self.below(self.functions.len() as u64) as usize;
+        let (name, count) = self.functions[index].clone();
+        let arguments: Vec<_> = (0..count).map(|_| self.number(depth)).collect();
+        format!("{name}({})", arguments.join(", "))
+    }
+    fn truth(&mut self, depth: usize) -> String {
+        match self.below(if depth == 0 { 8 } else { 12 }) {
+            0..=3 => {
+                let a = self.number(depth.min(1));
+                let op = self.pick(&["<", ">", "<=", ">=", "==", "!="]);
+                format!("{a} {op} {}", self.number(depth.min(1)))
+            }
+            4 => "can_harvest()".into(),
+            5 => format!("can_move({})", self.direction()),
+            6 => format!("get_entity_type() == {}", self.entity()),
+            7 => format!(
+                "get_ground_type() != Grounds.{}",
+                self.pick(&["Soil", "Grassland"])
+            ),
+            8 => format!("not ({})", self.truth(depth - 1)),
+            9 => {
+                let a = self.truth(depth - 1);
+                let op = self.pick(&["and", "or"]);
+                format!("({a}) {op} ({})", self.truth(depth - 1))
+            }
+            10 => match self.any(|script| &script.lists) {
+                Some(list) => {
+                    let value = self.number(0);
+                    format!("{value} {} {list}", self.pick(&["in", "not in"]))
+                }
+                None => "True".into(),
+            },
+            _ => match self.any(|script| &script.dicts) {
+                Some(dict) => format!("{} in {dict}", self.number(0)),
+                None => "False".into(),
+            },
+        }
+    }
+    fn action(&mut self) {
+        if self.chance(2) {
+            let text = match self.below(6) {
+                0 => "clear()".into(),
+                1 => format!("set_execution_speed({})", self.below(20)),
+                2 => format!("set_world_size({})", self.below(12) + 2),
+                3 => format!(
+                    "unlock(Unlocks.{})",
+                    self.pick(&["Speed", "Expand", "Plant"])
+                ),
+                4 => "print(1)".into(),
+                _ => "change_hat(Hats.Straw_Hat)".into(),
+            };
+            return self.line(&text);
+        }
+        let text = match self.below(if self.mining { 20 } else { 17 }) {
+            0..=4 => format!("move({})", self.direction()),
+            5 | 6 => "harvest()".into(),
+            7 => "till()".into(),
+            8..=10 => format!("plant({})", self.entity()),
+            11 => format!(
+                "use_item(Items.{})",
+                self.pick(&["Water", "Fertilizer", "Weird_Substance"])
+            ),
+            12 => format!("swap({})", self.direction()),
+            13 => "measure()".into(),
+            14 => "get_companion()".into(),
+            15 => self.pick(&["do_a_flip()", "pet_the_piggy()", "tap()"]),
+            16 => format!("quick_print({})", self.number(1)),
+            17 => "dig()".into(),
+            18 => self.pick(&["get_hardness()", "get_stability()", "prospect_iron()"]),
+            _ => format!("push({})", self.direction()),
+        };
+        self.line(&text);
+    }
+    fn body(&mut self, size: u64) {
+        self.indent += 1;
+        let kept = (self.numbers.len(), self.lists.len(), self.dicts.len());
+        let functions = self.functions.len();
+        let before = self.text.len();
+        for _ in 0..self.below(size) + 1 {
+            self.statement();
+        }
+        if self.text.len() == before {
+            self.line("pass");
+        }
+        // Names first assigned in a branch may be unassigned after it.
+        self.numbers.truncate(kept.0);
+        self.lists.truncate(kept.1);
+        self.dicts.truncate(kept.2);
+        self.functions.truncate(functions);
+        self.indent -= 1;
+    }
+    fn statement(&mut self) {
+        self.blocks += 1;
+        let deep = self.indent > 4 || self.blocks > 120;
+        match self.below(if deep { 22 } else { 34 }) {
+            0..=6 => self.action(),
+            7..=9 => {
+                let value = self.number(2);
+                let name = self.name("n");
+                self.line(&format!("{name} = {value}"));
+                self.numbers.push(name);
+            }
+            10..=12 => {
+                if let Some(name) = self.any(|script| &script.numbers)
+                    && !name.starts_with('i')
+                {
+                    let op = self.pick(&["+=", "-=", "=", "="]);
+                    let value = self.number(2);
+                    self.line(&format!("{name} {op} {value} % 1000"));
+                }
+            }
+            13 => {
+                let values: Vec<_> = (0..3 + self.below(3)).map(|_| self.number(1)).collect();
+                let name = self.name("l");
+                self.line(&format!("{name} = [{}]", values.join(", ")));
+                self.lists.push(name);
+            }
+            14 => {
+                let (a, b) = (self.number(0), self.number(1));
+                let name = self.name("d");
+                self.line(&format!(
+                    "{name} = {{{a}: {b}, \"k\": {a}, (1, {a}): [{b}]}}"
+                ));
+                self.dicts.push(name);
+            }
+            15 | 16 => {
+                if let Some(list) = self.any(|script| &script.lists) {
+                    let value = self.number(1);
+                    let text = match self.below(4) {
+                        0 => format!("{list}.append({value})"),
+                        1 => format!("{list}.insert(1, {value})"),
+                        2 => format!("{list}[{}] = {value}", self.below(3)),
+                        _ => format!("{list}[{}] += {value}", self.below(3)),
+                    };
+                    self.line(&text);
+                }
+            }
+            17 => {
+                if let Some(dict) = self.any(|script| &script.dicts) {
+                    let (key, value) = (self.number(0), self.number(1));
+                    self.line(&format!("{dict}[{key}] = {value}"));
+                }
+            }
+            18 => {
+                let (a, b) = (self.name("n"), self.name("n"));
+                let (x, y) = (self.number(1), self.number(1));
+                self.line(&format!("{a}, {b} = {x}, {y}"));
+                self.numbers.extend([a, b]);
+            }
+            19 => {
+                let value = self.number(1);
+                let list = self.any(|script| &script.lists).unwrap_or("0".into());
+                self.line(&format!("quick_print({value}, {list})"));
+            }
+            20 => {
+                if !self.functions.is_empty() {
+                    let call = self.call(1);
+                    self.line(&call);
+                }
+            }
+            21 => {
+                if self.in_function && self.chance(30) {
+                    let value = self.number(1);
+                    self.line(&format!("return {value}"));
+                } else {
+                    self.line("pass");
+                }
+            }
+            22..=24 => {
+                let truth = self.truth(2);
+                self.line(&format!("if {truth}:"));
+                self.body(3);
+                if self.chance(30) {
+                    let truth = self.truth(1);
+                    self.line(&format!("elif {truth}:"));
+                    self.body(2);
+                }
+                if self.chance(40) {
+                    self.line("else:");
+                    self.body(3);
+                }
+            }
+            25..=27 => self.repeat(),
+            28 => self.poll(),
+            29..=31 => self.spawn(),
+            32 => self.function(),
+            _ => self.action(),
+        }
+    }
+    fn repeat(&mut self) {
+        let name = self.name("i");
+        self.loops += 1;
+        let most = if self.loops > 2 { 4 } else { 12 };
+        let count = self.below(most) + 1;
+        match self.below(6) {
+            0 | 1 => {
+                let truth = self.truth(1);
+                self.line(&format!("{name} = 0"));
+                self.line(&format!("while {name} < {count}:"));
+                self.indent += 1;
+                self.line(&format!("{name} += 1"));
+                if self.chance(30) {
+                    self.line(&format!("if {truth}:"));
+                    let leave = self.pick(&["break", "continue"]);
+                    self.line(&format!("\t{leave}"));
+                }
+                self.indent -= 1;
+                self.numbers.push(name);
+            }
+            2 => match self.any(|script| &script.dicts) {
+                Some(dict) => {
+                    self.line(&format!("for {name} in {dict}:"));
+                    self.line("\tdo_a_flip()");
+                    self.loops -= 1;
+                    return;
+                }
+                None => {
+                    self.line(&format!("for {name} in range({count}, 0, -1):"));
+                    self.numbers.push(name);
+                }
+            },
+            3 => {
+                self.line(&format!("for {name} in [{count}, 2, 7]:"));
+                self.numbers.push(name);
+            }
+            _ => {
+                self.line(&format!("for {name} in range({count}):"));
+                self.numbers.push(name);
+            }
+        }
+        self.body(4);
+        self.numbers.pop();
+        self.loops -= 1;
+    }
+    /// Waits on something other drones change.
+    fn poll(&mut self) {
+        let name = self.name("i");
+        let limit = self.below(400) + 3;
+        self.line(&format!("{name} = 0"));
+        let condition = match self.below(5) {
+            0 => format!("num_items({}) < {}", self.item(), self.below(5000)),
+            1 => "num_drones() > 1".into(),
+            2 => "not can_harvest()".into(),
+            3 => format!("get_pos_x() != {}", self.below(8)),
+            _ => format!("get_time() < {}", self.below(9)),
+        };
+        self.line(&format!("while {condition} and {name} < {limit}:"));
+        self.line(&format!("\t{name} += 1"));
+        if self.chance(30) {
+            self.indent += 1;
+            self.action();
+            self.indent -= 1;
+        }
+    }
+    fn spawn(&mut self) {
+        if self.functions.is_empty() {
+            return self.function();
+        }
+        let index = self.below(self.functions.len() as u64) as usize;
+        let (function, count) = self.functions[index].clone();
+        let mut text = format!("spawn_drone({function}");
+        for _ in 0..count {
+            let argument = self.number(1);
+            write!(text, ", {argument}").unwrap();
+        }
+        text.push(')');
+        let handle = self.name("h");
+        match self.below(4) {
+            0 => self.line(&text),
+            1 => {
+                self.line(&format!("{handle} = {text}"));
+                self.line(&format!("if {handle} != None:"));
+                self.line(&format!("\tquick_print(wait_for({handle}))"));
+            }
+            2 => {
+                self.line(&format!("{handle} = {text}"));
+                self.action();
+                self.line(&format!(
+                    "while {handle} != None and not has_finished({handle}):"
+                ));
+                self.line("\tpass");
+            }
+            _ => {
+                let many = self.below(9) + 2;
+                self.line(&format!("{handle} = []"));
+                self.line(&format!("for i in range({many}):"));
+                self.line(&format!("\t{handle}.append({text})"));
+                self.action();
+                self.line(&format!("for i in {handle}:"));
+                self.line("\tif i:");
+                self.line("\t\tquick_print(i, wait_for(i))");
+            }
+        }
+    }
+    fn function(&mut self) {
+        let name = self.name("f");
+        let count = self.below(3) as usize;
+        let parameters: Vec<_> = (0..count).map(|_| self.name("p")).collect();
+        let kept = (self.numbers.clone(), self.lists.clone(), self.dicts.clone());
+        let functions = self.functions.clone();
+        let (in_function, loops) = (self.in_function, self.loops);
+        self.line(&format!("def {name}({}):", parameters.join(", ")));
+        self.numbers.retain(|name| !name.starts_with('i'));
+        if self.indent == 0
+            && self.chance(50)
+            && let Some(number) = self.any(|script| &script.numbers)
+        {
+            self.line(&format!("\tglobal {number}"));
+        }
+        // Outer names are read-only here, so assign to others.
+        let outer = std::mem::take(&mut self.numbers);
+        self.numbers = parameters;
+        if self.chance(60) {
+            self.numbers
+                .extend(outer.into_iter().map(|name| format!("({name})")));
+        }
+        self.in_function = true;
+        self.loops = 1;
+        self.body(6);
+        let value = self.number(1);
+        self.line(&format!("\treturn {value}"));
+        (self.numbers, self.lists, self.dicts) = kept;
+        self.functions = functions;
+        (self.in_function, self.loops) = (in_function, loops);
+        self.functions.push((name, count));
+    }
+    fn new(seed: u64, mining: bool) -> Self {
+        let mut script = Self {
+            random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+            text: String::new(),
+            indent: 0,
+            numbers: vec![],
+            lists: vec![],
+            dicts: vec![],
+            functions: vec![],
+            names: 0,
+            loops: 0,
+            in_function: false,
+            mining,
+            blocks: 0,
+        };
+        for _ in 0..8 {
+            script.below(2);
+        }
+        script
+    }
+    fn generate(seed: u64, mining: bool) -> String {
+        let mut script = Self::new(seed, mining);
+        script.line("n0 = 1");
+        script.numbers.push("n0".into());
+        for _ in 0..script.below(14) + 4 {
+            if script.blocks > 160 {
+                break;
+            }
+            if script.chance(15) {
+                script.function();
+            } else {
+                script.statement();
+            }
+        }
+        script.text
+    }
+}
+
+/// Items and unlocks of a simulation: mostly everything unlocked, and little
+/// or no power.
+fn start(catalogue: &Catalogue, script: &mut Script) -> (Json, Json) {
+    let mut unlocks = vec![];
+    let everything = script.chance(70);
+    for (name, definition) in &catalogue.unlocks {
+        if definition.enabled && (everything || script.chance(80)) {
+            unlocks.push(name.clone());
+            if definition.max_level > 1 {
+                let level = if everything {
+                    definition.max_level as u64
+                } else {
+                    script.below(definition.max_level as u64) + 1
+                };
+                unlocks.push(format!("{name}_{level}"));
+            }
+        }
+    }
+    let mut items = serde_json::Map::new();
+    for name in [
+        "hay",
+        "wood",
+        "carrot",
+        "water",
+        "fertilizer",
+        "weird_substance",
+        "power",
+    ] {
+        if script.chance(80) {
+            let most = if name == "power" { 6 } else { 100_000 };
+            items.insert(name.into(), json!(script.below(most)));
+        }
+    }
+    (json!(items), json!(unlocks))
+}
+fn request(modules: &[(&str, &str)], board: &str, limit: u64) -> Json {
+    let mut sources = serde_json::Map::new();
+    let mut hashes = serde_json::Map::new();
+    for (name, text) in modules {
+        let hash: String = Sha256::digest(text.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        sources.insert((*name).into(), json!(text));
+        hashes.insert((*name).into(), json!({"output_sha256": hash}));
+    }
+    let mut request = json!({
+        "schema": "tfwr-rust-run-v1", "mode": "normal", "rng_policies": false,
+        "entry": modules[0].0, "sources": sources, "seed": 1,
+        "installed_dlcs": u32::from(board.starts_with("dynamite")),
+        "max_simulated_ns": limit,
+        "compiler_manifest": {
+            "mode": "normal", "entry": modules[0].0, "rng_references": [], "modules": hashes,
+        },
+    });
+    if !board.is_empty() {
+        request["leaderboard"] = json!(board);
+    }
+    request
+}
+fn catalogue() -> Arc<Catalogue> {
+    let root = std::env::var_os("TFWR_LIVE_ASSETS")
+        .map(PathBuf::from)
+        .expect("TFWR_LIVE_ASSETS must point to data.json and binding.json");
+    run::load_bundle(&root.join("data.json"), &root.join("binding.json")).unwrap()
+}
+fn prepare(catalogue: &Arc<Catalogue>, request: &Json) -> Box<Prepared> {
+    match Prepared::prepare_value(Arc::clone(catalogue), request).unwrap() {
+        Preparation::Ready(prepared) => prepared,
+        Preparation::ParseError(report) => panic!("{}", report["error"]),
+    }
+}
+fn first_difference(path: &str, left: &Json, right: &Json) -> Option<String> {
+    match (left, right) {
+        (Json::Object(a), Json::Object(b)) => a
+            .iter()
+            .find_map(|(key, value)| first_difference(&format!("{path}.{key}"), value, &b[key])),
+        (Json::Array(a), Json::Array(b)) if a.len() == b.len() => a
+            .iter()
+            .zip(b)
+            .enumerate()
+            .find_map(|(index, (a, b))| first_difference(&format!("{path}[{index}]"), a, b)),
+        _ => (left != right).then(|| format!("{path}: fast {left}, reference {right}")),
+    }
+}
+/// Compares both engines on one seed. Some(false) means the fast engine gave
+/// up on a script that the reference finished.
+fn compare(prepared: &Prepared, seed: i32) -> Result<Option<bool>, String> {
+    let mut cache = CodeCache::default();
+    let reference = prepared
+        .inspect_seed(Engine::Reference, seed, &mut cache)?
+        .unwrap();
+    let fast = prepared.inspect_seed(Engine::Fast, seed, &mut CodeCache::default())?;
+    let completed = matches!(
+        reference.0["status"].as_str(),
+        Some("finished" | "simulation_limit")
+    );
+    let Some(mut fast) = fast else {
+        return Ok(completed.then_some(false));
+    };
+    let mut reference = reference;
+    for row in [&mut fast.0, &mut reference.0] {
+        row.as_object_mut().unwrap().remove("timing");
+    }
+    if let Some(difference) = first_difference("report", &fast.0, &reference.0)
+        .or_else(|| first_difference("world", &fast.1, &reference.1))
+    {
+        return Err(difference);
+    }
+    Ok(Some(true))
+}
+
+#[test]
+#[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
+fn random_scripts_agree() {
+    let number = |name: &str, default: u64| {
+        std::env::var(name).map_or(default, |text| text.parse().unwrap())
+    };
+    let catalogue = catalogue();
+    let count = number("TFWR_ENGINE_SCRIPTS", 3000);
+    let first = number("TFWR_ENGINE_FIRST", 1);
+    let (next, agreed, given_up) = (AtomicU64::new(first), AtomicU64::new(0), AtomicU64::new(0));
+    let failures = std::sync::Mutex::new(vec![]);
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |count| count.get()) {
+            scope.spawn(|| {
+                loop {
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    if index >= first + count {
+                        break;
+                    }
+                    let board = BOARDS[index as usize % BOARDS.len()];
+                    let script = Script::generate(index, board.starts_with("dynamite"));
+                    let limit = if index % 3 == 0 {
+                        7_000_000_000
+                    } else {
+                        90_000_000_000
+                    };
+                    let mut request = request(&[("main", &script)], board, limit);
+                    if board.is_empty() {
+                        let mut random = Script::new(index, false);
+                        let (items, unlocks) = start(&catalogue, &mut random);
+                        request["items"] = items;
+                        request["unlocks"] = unlocks;
+                    }
+                    let prepared = prepare(&catalogue, &request);
+                    match compare(&prepared, index as i32) {
+                        Ok(Some(true)) => agreed.fetch_add(1, Ordering::Relaxed),
+                        Ok(Some(false)) => given_up.fetch_add(1, Ordering::Relaxed),
+                        Ok(None) => 0,
+                        Err(difference) => {
+                            failures.lock().unwrap().push((index, difference));
+                            0
+                        }
+                    };
+                }
+            });
+        }
+    });
+    let mut failures = failures.into_inner().unwrap();
+    failures.sort();
+    println!(
+        "{count} scripts: {} agreed, {} given up on, {} differ",
+        agreed.load(Ordering::Relaxed),
+        given_up.load(Ordering::Relaxed),
+        failures.len()
+    );
+    if let Some((index, difference)) = failures.first() {
+        for (index, difference) in failures.iter().take(12) {
+            println!("script {index}: {difference}");
+        }
+        let board = BOARDS[*index as usize % BOARDS.len()];
+        let script = Script::generate(*index, board.starts_with("dynamite"));
+        panic!("script {index} on {board}: {difference}\n{script}");
+    }
+    assert!(
+        agreed.load(Ordering::Relaxed) * 2 > count,
+        "too few scripts ran"
+    );
+}

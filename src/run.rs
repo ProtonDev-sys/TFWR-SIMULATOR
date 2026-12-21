@@ -455,6 +455,16 @@ pub struct Prepared {
     fast_aborts: AtomicU32,
 }
 
+/// Which interpreter runs a seed. Results never depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    /// The fast engine, then the reference if it gives up.
+    Automatic,
+    /// The fast engine or nothing.
+    Fast,
+    Reference,
+}
+
 /// One attempt at a seed.
 enum Attempt {
     Done(Json),
@@ -476,8 +486,8 @@ struct Finish<'a> {
     timing: Json,
 }
 
-/// `TFWR_ENGINE=reference` leaves the fast engine out, and `trace` prints why
-/// it gave up. Results are the same either way.
+/// Environment overrides for diagnosis: `TFWR_ENGINE=reference` leaves the fast
+/// engine out, and `trace` prints why it gave up.
 fn engine_option(name: &str) -> bool {
     static OPTION: OnceLock<Option<String>> = OnceLock::new();
     OPTION
@@ -752,6 +762,46 @@ impl Prepared {
         started: Instant,
         cache: &mut CodeCache,
     ) -> Result<Json, String> {
+        let engine = if engine_option("reference") {
+            Engine::Reference
+        } else {
+            Engine::Automatic
+        };
+        self.run_seed_on(engine, seed, entropy, started, cache, None)?
+            .ok_or_else(|| "no engine ran the seed".into())
+    }
+
+    /// Runs a seed on one engine and returns its report with a snapshot of the
+    /// final world, or None when the fast engine gave up. Engine tests compare
+    /// these.
+    pub fn inspect_seed(
+        &self,
+        engine: Engine,
+        seed: i32,
+        cache: &mut CodeCache,
+    ) -> Result<Option<(Json, Json)>, String> {
+        let mut world = Json::Null;
+        let entropy = EntropyMode::Repeatable;
+        let row = self.run_seed_on(
+            engine,
+            seed,
+            entropy,
+            Instant::now(),
+            cache,
+            Some(&mut world),
+        )?;
+        Ok(row.map(|row| (row, world)))
+    }
+
+    fn run_seed_on(
+        &self,
+        engine: Engine,
+        seed: i32,
+        entropy: EntropyMode,
+        started: Instant,
+        cache: &mut CodeCache,
+        mut inspect: Option<&mut Json>,
+    ) -> Result<Option<Json>, String> {
         let key = match entropy {
             EntropyMode::Native => Some(Entropy::native_key().map_err(|error| error.to_string())?),
             EntropyMode::Repeatable => None,
@@ -760,10 +810,11 @@ impl Prepared {
             Some(key) => Entropy::native_keyed(key),
             None => Entropy::seeded(seed),
         };
-        let mut fast = self.aot_result.is_none()
+        let mut fast = engine != Engine::Reference
+            && self.aot_result.is_none()
             && self.globals.is_none()
-            && !engine_option("reference")
-            && self.fast_aborts.load(Ordering::Relaxed) < MAX_FAST_ABORTS;
+            && (engine == Engine::Fast
+                || self.fast_aborts.load(Ordering::Relaxed) < MAX_FAST_ABORTS);
         // A violated run stops at the write; the seed runs again with the
         // site banned. Each attempt bans a new site, so after enough distinct
         // sites, sharing is not worth retrying for this script.
@@ -772,17 +823,20 @@ impl Prepared {
                 let sharing = self.sharing.lock().unwrap();
                 (sharing.1 < MAX_SHARING_VIOLATIONS).then(|| Sharing::new(sharing.0.clone()))
             };
+            let inspect = inspect.as_deref_mut();
             let attempt = if fast {
-                self.attempt_fast(seed, entropy, source(), sharing, started, cache)?
+                self.attempt_fast(seed, entropy, source(), sharing, started, cache, inspect)?
+            } else if engine == Engine::Fast {
+                return Ok(None);
             } else {
-                self.attempt(seed, entropy, source(), sharing, started, cache)?
+                self.attempt(seed, entropy, source(), sharing, started, cache, inspect)?
             };
             match attempt {
                 Attempt::Done(row) => {
                     if fast {
                         self.fast_aborts.store(0, Ordering::Relaxed);
                     }
-                    return Ok(row);
+                    return Ok(Some(row));
                 }
                 Attempt::Aborted => {
                     self.fast_aborts.fetch_add(1, Ordering::Relaxed);
@@ -840,6 +894,7 @@ impl Prepared {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attempt_fast(
         &self,
         seed: i32,
@@ -848,6 +903,7 @@ impl Prepared {
         sharing: Option<Sharing>,
         started: Instant,
         cache: &mut CodeCache,
+        inspect: Option<&mut Json>,
     ) -> Result<Attempt, String> {
         let (world, vm) = self.begin(seed, source, sharing, cache)?;
         let engine = fast::Engine::new(world, vm, self.services(), &self.entry, &self.program);
@@ -897,10 +953,14 @@ impl Prepared {
                 }),
             },
         );
+        if let Some(inspect) = inspect {
+            *inspect = crate::verify_world::snapshot(&engine.world);
+        }
         *cache = engine.vm.take_cache();
         Ok(Attempt::Done(row))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn attempt(
         &self,
         seed: i32,
@@ -909,6 +969,7 @@ impl Prepared {
         sharing: Option<Sharing>,
         started: Instant,
         cache: &mut CodeCache,
+        inspect: Option<&mut Json>,
     ) -> Result<Attempt, String> {
         let (world, mut vm) = self.begin(seed, source, sharing, cache)?;
         vm.use_prepared_workspace(Arc::clone(&self.workspace));
@@ -973,6 +1034,9 @@ impl Prepared {
                 }),
             },
         );
+        if let Some(inspect) = inspect {
+            *inspect = crate::verify_world::snapshot(&execution.world);
+        }
         *cache = execution.vm.take_cache();
         Ok(Attempt::Done(row))
     }
