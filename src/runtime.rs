@@ -154,6 +154,52 @@ impl<W: SchedulerWorld> Execution<W> {
         self.schedule.stale = true;
         self.states.get_mut(id)?.as_deref_mut()
     }
+    /// Advances the simulation clock and recurring timers across a pure-compute
+    /// run that produced `total_ops` operations with no world actions, matching
+    /// `Execution::execute` chunking and power accounting exactly.
+    pub fn advance_pure_ops(
+        &mut self,
+        total_ops: f64,
+        goal: Duration,
+    ) -> Result<(Progress, u64), String>
+    where
+        W: SimulationDriver,
+    {
+        let mut events = 0_u64;
+        loop {
+            match self
+                .world
+                .advance(goal, Some(self.next_time), true)
+                .map_err(|error| error.to_string())?
+            {
+                Advance::Timer => events = events.wrapping_add(1),
+                Advance::Idle => return Ok((Progress::Goal, events)),
+                Advance::Paused => return Ok((Progress::Paused, events)),
+                Advance::Execute { budget } => {
+                    events = events.wrapping_add(1);
+                    let target = (self.global_ops
+                        + 199.0_f64.min(budget.ratio(self.world.op_duration())))
+                    .floor();
+                    let previous = self.global_ops;
+                    let step_end = (target + 1.0).min(total_ops);
+                    let advance_ops = target.min(step_end);
+                    self.global_ops = step_end;
+                    self.world.add_operations(advance_ops - previous)?;
+                    let consumed = step_end - previous;
+                    self.next_time = self.world.finish_round_clock(
+                        Some(consumed),
+                        step_end - advance_ops,
+                        step_end.min(target) - advance_ops,
+                    )?;
+                    if self.global_ops >= total_ops {
+                        self.stopped = true;
+                        self.world.finish_execution()?;
+                        return Ok((Progress::Finished, events));
+                    }
+                }
+            }
+        }
+    }
     pub fn advance(&mut self, goal: Duration, host: &mut impl Host) -> Result<Progress, String>
     where
         W: SimulationDriver,
@@ -197,7 +243,7 @@ impl<W: SchedulerWorld> Execution<W> {
                         .collect(self.states.iter().flatten().map(|state| &**state), &roots)
                         .map_err(|error| format!("VM collection: {error:?}"))?;
                     self.collection_threshold =
-                        8192.max(2 * (collection.objects_live + collection.stores_live));
+                        16384.max(4 * (collection.objects_live + collection.stores_live));
                 }
                 Ok(if self.native_fault.is_some() {
                     Progress::Fault

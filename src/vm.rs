@@ -297,7 +297,7 @@ impl Thread {
 }
 
 pub struct Code {
-    pub name: String,
+    pub name: Arc<str>,
     pub program: Arc<Program>,
     pub origin: u32,
     live: bool,
@@ -311,7 +311,7 @@ pub struct Code {
 }
 impl Code {
     fn original(
-        name: String,
+        name: Arc<str>,
         program: Arc<Program>,
         origin: u32,
         compiled: Rc<compile::Compiled>,
@@ -436,6 +436,7 @@ pub struct Vm {
     cache: CodeCache,
     /// Kept between copies so its maps keep their capacity.
     clone_map: value::CloneMap,
+    code_copies: crate::fxhash::FxHashMap<u32, u32>,
 }
 
 struct LeaderboardCode {
@@ -640,6 +641,7 @@ impl Vm {
             defer_functions: false,
             cache: CodeCache::default(),
             clone_map: value::CloneMap::default(),
+            code_copies: crate::fxhash::FxHashMap::default(),
         }
     }
     /// Reuses code an earlier run on this thread parsed and compiled. Call
@@ -1026,7 +1028,7 @@ impl Vm {
                 .get(module)
                 .is_some_and(|functions| functions.contains(name))
             {
-                if *module == self.codes[location.module as usize].name {
+                if *module == *self.codes[location.module as usize].name {
                     return ValueError::new("error_call_before_def");
                 }
                 let fields = self.scopes[scope as usize].fields;
@@ -1146,7 +1148,10 @@ impl Vm {
             module,
             node: node as usize,
         });
-        if dependency != 0 {
+        if dependency != 0
+            && (self.observe_nodes
+                || (!self.allow_locked_features && self.proven_features & (1 << dependency) == 0))
+        {
             let origin = self.codes[module as usize].origin as usize;
             if self.codes[origin].seen[node as usize] == 0 {
                 self.first_entry(thread, module, origin, node, dependency);

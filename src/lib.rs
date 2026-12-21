@@ -4,6 +4,7 @@
 //! The compatibility modules are tested against a separate original-runtime oracle.
 //! Passing those tests does not certify complete game simulation.
 
+pub mod aot;
 pub mod assets;
 pub mod ast;
 pub mod ast_trace;

@@ -34,7 +34,8 @@ Simulate scripts from The Farmer Was Replaced without the game.
   --repeatable             Derive each world's entropy from its seed, so reruns
                            and A/B comparisons see identical worlds. The game
                            itself uses OS entropy; this does not predict it.
-  --mining-dlc             Run with the Mining DLC.
+  --aot                    Compile eligible pure-compute scripts to native code.
+  --mining-dlc             Run with the Mining DLC (auto-enabled for DLC leaderboards).
   --module PATH            Add a script from another directory (repeatable).
   --no-siblings            Include only the entry and explicit modules.
   --max-simulated-ns N     Limit simulated time in nanoseconds.
@@ -163,6 +164,7 @@ impl Options {
                 "--mining-dlc" => result.mining = true,
                 "--fail-fast" => result.fail_fast = true,
                 "--repeatable" => result.repeatable = true,
+                "--aot" => tfwr_sim::aot::enable(),
                 "--csv" => result.csv = Some(argument(flag, &mut iter)?.into()),
                 "--module" => result.modules.push(argument(flag, &mut iter)?.into()),
                 "--simulation" => result.simulation = Some(argument(flag, &mut iter)?.into()),
@@ -254,8 +256,15 @@ impl Options {
             let request = self.request();
             (request, catalogue.join().unwrap())
         });
-        let request = request?;
+        let mut request = request?;
         let catalogue = catalogue?;
+        if !self.mining
+            && let Some(board) = self.leaderboard.as_deref()
+            && let Some(def) = catalogue.boards.get(board)
+            && def.dlc.mask() != 0
+        {
+            request["installed_dlcs"] = json!(def.dlc.mask());
+        }
         if let Some(count) = self.count {
             return self.execute_batch(catalogue, &request, count);
         }

@@ -36,10 +36,24 @@ body {
   font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
 }
 main { max-width: 920px; margin: 0 auto; padding: 24px 20px 48px; }
-h1 { font-size: 18px; font-weight: 600; margin: 0 0 16px; }
+header { display: flex; align-items: baseline; justify-content: space-between; margin: 0 0 14px; gap: 12px; }
+h1 { font-size: 18px; font-weight: 600; margin: 0; }
+.sub-actions { display: flex; align-items: center; gap: 14px; font-size: 13px; }
+.link-btn {
+  background: none;
+  border: 0;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 2px 4px;
+  font: inherit;
+  min-width: 0;
+  height: auto;
+  font-weight: 500;
+}
+.link-btn:hover { color: var(--text); }
 textarea {
   width: 100%;
-  height: 52vh;
+  height: 50vh;
   min-height: 240px;
   resize: vertical;
   padding: 12px 14px;
@@ -50,10 +64,14 @@ textarea {
   font: 13.5px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace;
   tab-size: 4;
   white-space: pre;
+  transition: border-color 0.12s ease;
 }
-textarea:focus, select:focus, input:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 14px 0; }
+textarea.drop { border-color: var(--accent); outline: 2px dashed var(--accent); outline-offset: -4px; }
+textarea:focus, select:focus, input:focus, button:focus-visible, summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: end; margin: 14px 0 8px; }
 label { display: grid; gap: 4px; font-size: 13px; color: var(--muted); }
+label.check { display: inline-flex; align-items: center; gap: 6px; height: 32px; cursor: pointer; color: var(--text); }
+label.check input { width: auto; height: auto; margin: 0; }
 select, input {
   height: 36px;
   padding: 0 10px;
@@ -64,8 +82,8 @@ select, input {
   font: inherit;
 }
 select { min-width: 240px; }
-input { width: 110px; }
-button {
+input[type="number"] { width: 110px; }
+button.primary {
   height: 36px;
   min-width: 96px;
   padding: 0 18px;
@@ -77,13 +95,21 @@ button {
   font-weight: 600;
   cursor: pointer;
 }
-button.stop { background: var(--bad); }
+button.primary.stop { background: var(--bad); }
+button.primary:disabled { opacity: 0.6; cursor: default; }
 .hint { color: var(--muted); font-size: 13px; margin-left: auto; align-self: center; }
-.bar { height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
-.bar > div { height: 100%; width: 0; background: var(--accent); }
-#status { margin: 10px 0 0; color: var(--muted); }
+details.more { margin: 4px 0 12px; font-size: 13px; color: var(--muted); }
+details.more summary { cursor: pointer; user-select: none; width: fit-content; padding: 2px 0; }
+details.more summary:hover { color: var(--text); }
+.more-row { display: flex; flex-wrap: wrap; gap: 16px; align-items: end; margin-top: 8px; padding: 10px 12px; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; }
+.more-row input[type="number"] { height: 32px; width: 104px; }
+.bar { height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; margin-top: 6px; }
+.bar > div { height: 100%; width: 0; background: var(--accent); transition: width 0.12s linear; }
+.status-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: 10px 0 0; }
+#status { margin: 0; color: var(--muted); }
 .error { color: var(--bad); white-space: pre-wrap; }
-.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 16px 0; }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 14px 0; }
+@media (max-width: 600px) { .stats { grid-template-columns: repeat(2, 1fr); } }
 .stat { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
 .stat span { display: block; color: var(--muted); font-size: 13px; }
 .stat b { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
@@ -95,17 +121,33 @@ li { margin: 4px 0; }
 </head>
 <body>
 <main>
-  <h1>TFWR Simulator</h1>
+  <header>
+    <h1>TFWR Simulator</h1>
+    <div class="sub-actions">
+      <button id="open-btn" class="link-btn" type="button" title="Load a .py script file">Open .py</button>
+      <input id="file" type="file" accept=".py,.txt" hidden>
+    </div>
+  </header>
   <textarea id="code" spellcheck="false" autocomplete="off" aria-label="Script"
-    placeholder="Paste your script here"></textarea>
+    placeholder="Paste your script here or drop a .py file"></textarea>
   <div class="controls">
     <label>Leaderboard <select id="board"></select></label>
     <label>Seeds <input id="count" type="number" min="1" value="100"></label>
-    <button id="run" type="button">Run</button>
+    <button id="run" class="primary" type="button">Run</button>
     <span class="hint">Ctrl+Enter runs</span>
   </div>
+  <details class="more" id="more">
+    <summary>Options</summary>
+    <div class="more-row">
+      <label>Start seed <input id="seed" type="number" value="1"></label>
+      <label class="check"><input id="repeatable" type="checkbox"> Repeatable worlds</label>
+    </div>
+  </details>
   <div class="bar" id="bar" hidden><div></div></div>
-  <p id="status"></p>
+  <div class="status-row">
+    <p id="status"></p>
+    <button id="copy" class="link-btn" type="button" hidden>Copy summary</button>
+  </div>
   <section id="results" hidden>
     <div class="stats">
       <div class="stat"><span>Mean</span><b id="mean"></b></div>
@@ -122,26 +164,65 @@ li { margin: 4px 0; }
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const code = $("code"), board = $("board"), count = $("count"), runButton = $("run");
+const code = $("code"), board = $("board"), count = $("count"), seedInput = $("seed");
+const repeatable = $("repeatable"), runButton = $("run"), copyButton = $("copy"), fileInput = $("file");
 let run = null;
+let lastSummary = "";
 
 code.value = localStorage.getItem("code") || "";
 count.value = localStorage.getItem("count") || "100";
+seedInput.value = localStorage.getItem("seed") || "1";
+repeatable.checked = localStorage.getItem("repeatable") === "1";
+
 code.addEventListener("input", () => localStorage.setItem("code", code.value));
 count.addEventListener("change", () => localStorage.setItem("count", count.value));
 board.addEventListener("change", () => localStorage.setItem("board", board.value));
+seedInput.addEventListener("change", () => localStorage.setItem("seed", seedInput.value));
+repeatable.addEventListener("change", () => localStorage.setItem("repeatable", repeatable.checked ? "1" : "0"));
 
-// Tab indents instead of leaving the editor.
+function loadFile(file) {
+  if (!file) return;
+  file.text().then((text) => {
+    code.value = text;
+    localStorage.setItem("code", text);
+    setStatus(`Loaded ${file.name}`);
+  }).catch((error) => setStatus(error.message, true));
+}
+$("open-btn").addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => { loadFile(fileInput.files[0]); fileInput.value = ""; });
+code.addEventListener("dragover", (event) => { event.preventDefault(); code.classList.add("drop"); });
+code.addEventListener("dragleave", () => code.classList.remove("drop"));
+code.addEventListener("drop", (event) => {
+  event.preventDefault();
+  code.classList.remove("drop");
+  loadFile(event.dataTransfer.files[0]);
+});
+
+// Tab indents, Shift+Tab dedents.
 code.addEventListener("keydown", (event) => {
   if (event.key === "Tab" && !event.ctrlKey && !event.altKey) {
     event.preventDefault();
-    document.execCommand("insertText", false, "    ");
+    if (!event.shiftKey) {
+      document.execCommand("insertText", false, "    ");
+    } else {
+      const start = code.selectionStart, end = code.selectionEnd;
+      const lineStart = code.value.lastIndexOf("\n", start - 1) + 1;
+      const prefix = code.value.slice(lineStart, lineStart + 4);
+      const cut = prefix.match(/^ {1,4}/)?.[0].length || (prefix.startsWith("\t") ? 1 : 0);
+      if (cut > 0) {
+        code.setSelectionRange(lineStart, lineStart + cut);
+        document.execCommand("delete");
+        code.setSelectionRange(Math.max(lineStart, start - cut), Math.max(lineStart, end - cut));
+      }
+    }
   }
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
     event.preventDefault();
     runButton.click();
+  } else if (event.key === "Escape" && run) {
+    api(`/api/runs/${run.id}/stop`, {}).catch((error) => setStatus(error.message, true));
   }
 });
 
@@ -149,7 +230,6 @@ function title(name) {
   return name.split("_").map((word) => word[0].toUpperCase() + word.slice(1)).join(" ");
 }
 
-// Simulated nanoseconds as the game shows times: m:ss.sss, or s.sss s.
 function time(ns) {
   const total = ns / 1e9;
   if (total < 60) return total.toFixed(3) + " s";
@@ -180,18 +260,24 @@ function show(rows, done, total, wallSeconds, finished) {
   $("bar").firstElementChild.style.width = (100 * done / total) + "%";
   const times = rows.filter((row) => row.ns !== null).map((row) => row.ns).sort((a, b) => a - b);
   const failed = rows.filter((row) => row.ns === null);
+  const rate = wallSeconds > 0.05 && done > 0 ? ` (${(done / wallSeconds).toFixed(done / wallSeconds >= 10 ? 0 : 1)} seeds/s)` : "";
   const progress = finished ? (done < total ? `Stopped after ${done} of ${total} seeds` : `${total} seeds`)
     : `Running… ${done} of ${total} seeds`;
   const goal = rows.length ? ` · ${times.length} reached the goal` : "";
-  setStatus(`${progress}${goal} · ${wallSeconds.toFixed(1)} s`);
+  setStatus(`${progress}${goal} · ${wallSeconds.toFixed(1)} s${rate}`);
   $("results").hidden = rows.length === 0;
+  copyButton.hidden = !(finished && rows.length > 0);
   const middle = times.length >> 1;
   const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
-  $("mean").textContent = times.length ? time(times.reduce((a, b) => a + b, 0) / times.length) : "–";
-  $("median").textContent = times.length ? time(median) : "–";
-  $("best").textContent = times.length ? time(times[0]) : "–";
-  $("worst").textContent = times.length ? time(times[times.length - 1]) : "–";
-  // Failures grouped by reason, most common first.
+  const meanStr = times.length ? time(times.reduce((a, b) => a + b, 0) / times.length) : "–";
+  const medStr = times.length ? time(median) : "–";
+  const bestStr = times.length ? time(times[0]) : "–";
+  const worstStr = times.length ? time(times[times.length - 1]) : "–";
+  $("mean").textContent = meanStr;
+  $("median").textContent = medStr;
+  $("best").textContent = bestStr;
+  $("worst").textContent = worstStr;
+  lastSummary = `${board.value} (${times.length}/${done} passed, ${wallSeconds.toFixed(2)}s wall)\nMean: ${meanStr}  Median: ${medStr}  Best: ${bestStr}  Worst: ${worstStr}`;
   const groups = new Map();
   for (const row of failed) {
     if (!groups.has(row.reason)) groups.set(row.reason, []);
@@ -211,13 +297,30 @@ function show(rows, done, total, wallSeconds, finished) {
   }));
 }
 
+copyButton.addEventListener("click", () => {
+  if (!lastSummary) return;
+  navigator.clipboard?.writeText(lastSummary).then(() => {
+    copyButton.textContent = "Copied";
+    setTimeout(() => { copyButton.textContent = "Copy summary"; }, 1200);
+  }).catch(() => {});
+});
+
 async function start() {
   const total = parseInt(count.value, 10);
+  const startSeed = parseInt(seedInput.value, 10);
   if (!code.value.trim()) return setStatus("Paste a script first.", true);
   if (!(total > 0)) return setStatus("The number of seeds must be positive.", true);
+  if (!Number.isFinite(startSeed)) return setStatus("Start seed must be an integer.", true);
   runButton.disabled = true;
+  copyButton.hidden = true;
   try {
-    const started = await api("/api/runs", { code: code.value, leaderboard: board.value, count: total });
+    const started = await api("/api/runs", {
+      code: code.value,
+      leaderboard: board.value,
+      count: total,
+      seed: startSeed,
+      repeatable: repeatable.checked,
+    });
     if (started.parse_error) {
       $("results").hidden = true;
       return setStatus(started.parse_error, true);
@@ -225,7 +328,7 @@ async function start() {
     const current = run = { id: started.id, rows: [] };
     runButton.disabled = false;
     runButton.textContent = "Stop";
-    runButton.className = "stop";
+    runButton.className = "primary stop";
     for (;;) {
       const state = await api(`/api/runs/${current.id}?since=${current.rows.length}`);
       current.rows.push(...state.rows);
@@ -238,7 +341,7 @@ async function start() {
   } finally {
     run = null;
     runButton.textContent = "Run";
-    runButton.className = "";
+    runButton.className = "primary";
     runButton.disabled = false;
   }
 }
@@ -252,7 +355,11 @@ runButton.addEventListener("click", () => {
 });
 
 api("/api/info").then((info) => {
-  for (const name of info.leaderboards) board.add(new Option(title(name), name));
+  const dlc = new Set(info.mining_leaderboards || []);
+  for (const name of info.leaderboards) {
+    const label = dlc.has(name) ? `${title(name)} (Mining DLC)` : title(name);
+    board.add(new Option(label, name));
+  }
   board.value = localStorage.getItem("board") || "hay_single";
   if (!board.value) board.selectedIndex = 0;
 }).catch((error) => setStatus(error.message, true));

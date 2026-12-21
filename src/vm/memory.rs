@@ -1,7 +1,7 @@
 //! Tracing happens only between scheduler steps, when every interpreter value
 //! resides in a continuation, namespace, cache, or explicit scheduler root.
 use super::*;
-use crate::fxhash::{FxHashMap, FxHashSet};
+use crate::fxhash::FxHashMap;
 use value::{CloneMap, Collection, ScopeCloner, ScopeRoots};
 
 pub(super) fn allocate_scope(
@@ -26,68 +26,89 @@ pub(super) fn allocate_scope(
 struct ScopeGraph<'a> {
     scopes: &'a [Scope],
     codes: &'a [Code],
-    marked_codes: FxHashSet<u32>,
-    marked_scopes: FxHashSet<u32>,
+    marked_codes: Vec<bool>,
+    /// 0 = unvisited, 1 = active on current chain (cycle check), 2 = done.
+    marked_scopes: Vec<u8>,
+    marked_value_scopes: Vec<bool>,
 }
 impl ScopeGraph<'_> {
-    fn code_values(&mut self, id: u32) -> Result<Vec<Value>> {
+    fn push_code_values(&mut self, id: u32, out: &mut Vec<Value>) -> Result<()> {
         let code = self
             .codes
             .get(id as usize)
             .filter(|code| code.live)
             .ok_or_else(|| ValueError::new("error_invalid_code_handle"))?;
-        Ok(if self.marked_codes.insert(id) {
-            code.cache_values().collect()
-        } else {
-            vec![]
-        })
+        let slot = &mut self.marked_codes[id as usize];
+        if !*slot {
+            *slot = true;
+            out.extend(code.cache_values());
+        }
+        Ok(())
     }
 }
 impl ScopeRoots for ScopeGraph<'_> {
-    fn scope_values(&mut self, mut id: u32) -> Result<Vec<Value>> {
-        let mut values = vec![];
-        loop {
+    fn scope_stores(&mut self, id: u32) -> Result<Vec<StoreId>> {
+        let mut stores = vec![];
+        self.push_scope_stores(id, &mut stores)?;
+        Ok(stores)
+    }
+    fn push_scope_values(&mut self, mut id: u32, out: &mut Vec<Value>) -> Result<()> {
+        while let Some(slot) = self.marked_value_scopes.get_mut(id as usize) {
+            if *slot {
+                break;
+            }
+            *slot = true;
             let scope = &self.scopes[id as usize];
-            values.extend(scope.locals.iter().map(|local| local.value));
+            out.extend(scope.locals.iter().map(|local| local.value));
             for location in [scope.function, scope.call_site].into_iter().flatten() {
-                values.extend(self.code_values(location.module)?);
+                self.push_code_values(location.module, out)?;
             }
             if let Some(parent) = scope.parent {
                 id = parent;
             } else {
-                return Ok(values);
+                break;
             }
         }
+        Ok(())
     }
-    fn implementation_values(&mut self, implementation: &Implementation) -> Result<Vec<Value>> {
+    fn push_implementation_values(
+        &mut self,
+        implementation: &Implementation,
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
         if let Implementation::Script { module, .. } = implementation {
-            self.code_values(*module)
-        } else {
-            Ok(vec![])
+            self.push_code_values(*module, out)?;
         }
+        Ok(())
     }
-    fn scope_stores(&mut self, mut id: u32) -> Result<Vec<StoreId>> {
-        let mut stores = vec![];
-        let mut seen = HashSet::new();
+    fn push_scope_stores(&mut self, mut id: u32, out: &mut Vec<StoreId>) -> Result<()> {
+        let mut path = Vec::new();
         loop {
-            if !seen.insert(id) {
-                return Err(ValueError::new("error_invalid_scope_cycle"));
-            }
             let scope = self
                 .scopes
                 .get(id as usize)
                 .filter(|scope| scope.live)
                 .ok_or_else(|| ValueError::new("error_invalid_scope_handle"))?;
-            self.marked_scopes.insert(id);
+            match self.marked_scopes[id as usize] {
+                1 => return Err(ValueError::new("error_invalid_scope_cycle")),
+                2 => break,
+                _ => {}
+            }
+            self.marked_scopes[id as usize] = 1;
+            path.push(id);
             if scope.fields != NO_STORE {
-                stores.push(scope.fields);
+                out.push(scope.fields);
             }
             if let Some(parent) = scope.parent {
                 id = parent;
             } else {
-                return Ok(stores);
+                break;
             }
         }
+        for visited in path {
+            self.marked_scopes[visited as usize] = 2;
+        }
+        Ok(())
     }
 }
 
@@ -97,7 +118,7 @@ struct ScopeCopies<'a> {
     codes: &'a mut Vec<Code>,
     free_codes: &'a mut Vec<u32>,
     code_revision: &'a mut u64,
-    code_copies: FxHashMap<u32, u32>,
+    code_copies: &'a mut FxHashMap<u32, u32>,
 }
 
 fn copy_code(codes: &mut Vec<Code>, free_codes: &mut Vec<u32>, module: u32) -> u32 {
@@ -232,13 +253,14 @@ impl Vm {
     pub fn copy_values(&mut self, values: &[Value]) -> Result<Vec<Value>> {
         let copies = &mut self.clone_map;
         copies.clear();
+        self.code_copies.clear();
         let mut scopes = ScopeCopies {
             scopes: &mut self.scopes,
             free: &mut self.free_scopes,
             codes: &mut self.codes,
             free_codes: &mut self.free_codes,
             code_revision: &mut self.code_revision,
-            code_copies: FxHashMap::default(),
+            code_copies: &mut self.code_copies,
         };
         values
             .iter()
@@ -253,12 +275,14 @@ impl Vm {
         let mut values = extra.to_vec();
         values.extend(self.builtins.iter().copied());
         for code in &self.codes {
-            values.extend(
-                code.literals
-                    .iter()
-                    .copied()
-                    .filter(|value| *value != Value::Null),
-            );
+            if code.live {
+                values.extend(
+                    code.literals
+                        .iter()
+                        .copied()
+                        .filter(|value| *value != Value::Null),
+                );
+            }
         }
         let mut roots = vec![];
         let mut codes: Vec<_> = self.loaded.values().copied().collect();
@@ -268,34 +292,40 @@ impl Vm {
         let mut graph = ScopeGraph {
             scopes: &self.scopes,
             codes: &self.codes,
-            marked_codes: FxHashSet::default(),
-            marked_scopes: FxHashSet::default(),
+            marked_codes: vec![false; self.codes.len()],
+            marked_scopes: vec![0; self.scopes.len()],
+            marked_value_scopes: vec![false; self.scopes.len()],
         };
         let mut stores = vec![];
         for scope in roots {
-            stores.extend(graph.scope_stores(scope)?);
-            values.extend(graph.scope_values(scope)?);
+            graph.push_scope_stores(scope, &mut stores)?;
+            graph.push_scope_values(scope, &mut values)?;
         }
         for code in codes {
-            values.extend(graph.code_values(code)?);
+            graph.push_code_values(code, &mut values)?;
         }
-        let result = self.heap.collect_with(&values, &stores, &mut graph)?;
+        let mut store_marks = Vec::new();
+        let result =
+            self.heap
+                .collect_with_marks(&values, &stores, &mut graph, &mut store_marks)?;
         let marked_codes = graph.marked_codes;
         let marked_scopes = graph.marked_scopes;
-        let freed: HashSet<_> = result.stores_freed.iter().copied().collect();
         for (index, scope) in self.scopes.iter_mut().enumerate() {
+            if !scope.live {
+                continue;
+            }
             let dead = if scope.fields == NO_STORE {
-                !marked_scopes.contains(&(index as u32))
+                marked_scopes[index] == 0
             } else {
-                freed.contains(&scope.fields)
+                !store_marks[scope.fields.0 as usize]
             };
-            if scope.live && dead {
+            if dead {
                 scope.live = false;
                 self.free_scopes.push(index as u32);
             }
         }
         for (index, code) in self.codes.iter_mut().enumerate() {
-            if code.live && !marked_codes.contains(&(index as u32)) {
+            if code.live && !marked_codes[index] {
                 code.live = false;
                 code.cache.clear();
                 code.literals.clear();

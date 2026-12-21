@@ -70,7 +70,7 @@ impl Growth {
             self.grown = true;
             return true;
         }
-        self.timer = Some(clock.schedule(event, remaining));
+        self.timer = Some(clock.schedule_deferred(event, remaining));
         false
     }
     pub fn restart<E>(
@@ -86,8 +86,17 @@ impl Growth {
         self.grow_start = clock.now;
         self.grown_percent = 0.0;
         self.random_factor = growth_factor(sample, deviation);
-        self.grow_time = self.duration(mean, factor);
-        self.schedule(mean, factor, clock, event)
+        let time = self.duration(mean, factor);
+        self.grow_time = time;
+        if let Some(timer) = self.timer.take() {
+            clock.stop(timer);
+        }
+        if time.0 == 0 {
+            self.grown = true;
+            return true;
+        }
+        self.timer = Some(clock.schedule_deferred(event, time));
+        false
     }
     pub fn fertilize<E>(
         &mut self,

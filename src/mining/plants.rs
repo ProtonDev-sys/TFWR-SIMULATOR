@@ -5,22 +5,24 @@ use crate::{
 };
 impl World {
     pub fn reset_mining_flight_height(&mut self, drone: usize, update_depth: bool) -> Result<()> {
-        let old = self
-            .drones
-            .get(drone)
-            .and_then(Option::as_ref)
-            .ok_or_else(|| Error("invalid_drone".into()))?
-            .clone();
+        let (position, flight_height) = {
+            let old = self
+                .drones
+                .get(drone)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error("invalid_drone".into()))?;
+            (old.position, old.flight_height)
+        };
         let target = self
-            .at(old.position)
+            .at(position)
             .entity
             .and_then(|id| self.entity(id))
             .map_or(1, |entity| match entity.kind {
-                Kind::Bamboo { height, .. } => height.min(old.flight_height),
+                Kind::Bamboo { height, .. } => height.min(flight_height),
                 _ => 1,
             });
-        if target != old.flight_height {
-            let depth = self.at(old.position).depth;
+        if target != flight_height {
+            let depth = self.at(position).depth;
             let data = self.drones[drone].as_mut().unwrap();
             data.flight_height = target;
             if update_depth {

@@ -238,6 +238,7 @@ impl Server {
         json!({
             "version": env!("CARGO_PKG_VERSION"),
             "leaderboards": self.leaderboards.iter().map(|(name, _)| name).collect::<Vec<_>>(),
+            "mining_leaderboards": self.leaderboards.iter().filter(|(_, dlc)| *dlc).map(|(name, _)| name).collect::<Vec<_>>(),
         })
     }
 
@@ -265,11 +266,19 @@ impl Server {
             .ok()
             .filter(|count| (1..1 << 31).contains(count))
             .ok_or("the number of seeds must be positive")?;
+        let seed = i32::try_from(integer(&options["seed"], 1)?)
+            .map_err(|_| "starting seed must fit in a 32-bit integer")?;
+        let repeatable = options["repeatable"].as_bool().unwrap_or(false);
+        let entropy = if repeatable {
+            run::EntropyMode::Repeatable
+        } else {
+            run::EntropyMode::Native
+        };
         let request = cli::build_request(
             &RunSettings {
                 leaderboard: Some(leaderboard.as_str()),
                 simulation: None,
-                seed: 1,
+                seed,
                 mining: *mining,
                 maximum: Some(TIME_LIMIT_NS),
             },
@@ -313,7 +322,7 @@ impl Server {
                 prepared.seed(),
                 count,
                 workers,
-                run::EntropyMode::Native,
+                entropy,
                 &job.stop,
                 |seed, row| {
                     let row = row.unwrap_or_else(|error| {

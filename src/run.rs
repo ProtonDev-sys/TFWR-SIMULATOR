@@ -433,6 +433,7 @@ pub struct Prepared {
     sources: Arc<BTreeMap<String, Vec<u16>>>,
     environment: Arc<crate::ast::Environment>,
     program: Arc<crate::ast::Program>,
+    aot_result: Option<Arc<crate::aot::AotResult>>,
     workspace: Arc<[String]>,
     config: RunConfig,
     globals: Option<serde_json::Map<String, Json>>,
@@ -632,11 +633,21 @@ impl Prepared {
                     .clone(),
             ),
         };
+        // Pure scripts have no RNG or world reads, so one native AOT run
+        // serves every seed in the batch.
+        let aot_result = if crate::aot::env_enabled() && globals.is_none() && maximum == i64::MAX {
+            crate::aot::compile_pure(&program, catalogue.current_game_rules)
+                .and_then(|compiled| compiled.run())
+                .map(Arc::new)
+        } else {
+            None
+        };
         Ok(Preparation::Ready(Box::new(Self {
             catalogue,
             sources,
             environment,
             program,
+            aot_result,
             workspace,
             config,
             globals,
@@ -789,15 +800,23 @@ impl Prepared {
                 .map_err(|error| format!("initial globals: {error:?}"))?;
         }
         let initialized = Instant::now();
-        let mut events = 0_u64;
-        let progress = loop {
-            let progress = execution.advance(self.maximum, &mut host)?;
-            events = events.wrapping_add(1);
-            if !matches!(progress, Progress::Timer | Progress::Execution)
-                || execution.vm.heap.sharing_violated()
-            {
-                break progress;
+        let (progress, events) = if let Some(aot_result) = &self.aot_result {
+            for line in &aot_result.output {
+                host.output.push(line.encode_utf16().collect());
             }
+            execution.advance_pure_ops(aot_result.ops, self.maximum)?
+        } else {
+            let mut events = 0_u64;
+            let progress = loop {
+                let progress = execution.advance(self.maximum, &mut host)?;
+                events = events.wrapping_add(1);
+                if !matches!(progress, Progress::Timer | Progress::Execution)
+                    || execution.vm.heap.sharing_violated()
+                {
+                    break progress;
+                }
+            };
+            (progress, events)
         };
         let execution_wall = initialized.elapsed().as_secs_f64();
         let sharing = execution.vm.heap.take_sharing();
@@ -884,7 +903,7 @@ fn failure(execution: &Execution) -> Json {
             node.start
         };
         let end = if error.end >= 0 { error.end } else { node.end };
-        json!({"module": code.name, "position": position(&vm.sources[&code.name], start, end)})
+        json!({"module": &*code.name, "position": position(&vm.sources[&*code.name], start, end)})
     });
     let stack: Vec<_> = execution
         .states()
@@ -899,7 +918,7 @@ fn failure(execution: &Execution) -> Json {
                 crate::ast::Form::Function { name, .. } => name,
                 _ => "",
             };
-            json!({"module": code.name, "function": name})
+            json!({"module": &*code.name, "function": name})
         })
         .collect();
     json!({"key": error.key, "drone": error.drone, "location": location, "stack": stack})

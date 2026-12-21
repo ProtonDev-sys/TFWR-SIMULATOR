@@ -143,6 +143,74 @@ impl MonoRandom {
         }
     }
 
+    /// Advance by `count` draws without returning them, using the same
+    /// 32-lane block schedule as `fill_bytes`.
+    pub fn skip_draws(&mut self, mut count: usize) {
+        if count < 128 {
+            for _ in 0..count {
+                self.next_i32();
+            }
+            return;
+        }
+        const BLOCK: usize = 512;
+        let mut history = [0_i32; 55 + BLOCK + 32];
+        while count > 0 {
+            let chunk = count.min(BLOCK);
+            let start = if self.next >= 55 { 0 } else { self.next };
+            let state = &mut self.values[1..];
+            history[..55 - start].copy_from_slice(&state[start..]);
+            history[55 - start..55].copy_from_slice(&state[..start]);
+            let mut index = 55;
+            while index < 55 + chunk {
+                let (past, current) = history.split_at_mut(index);
+                let older: &[i32; 32] = past[index - 55..index - 23].try_into().unwrap();
+                let pairs: &[i32; 32] = past[index - 34..index - 2].try_into().unwrap();
+                let current: &mut [i32; 32] = (&mut current[..32]).try_into().unwrap();
+                for lane in 0..32 {
+                    let value = older[lane].wrapping_sub(pairs[lane]);
+                    let value = value - i32::from(value == i32::MAX);
+                    current[lane] = value.wrapping_add((value >> 31) & i32::MAX);
+                }
+                index += 32;
+            }
+            let end = (start + chunk) % 55;
+            let latest = &history[chunk..chunk + 55];
+            state[end..].copy_from_slice(&latest[..55 - end]);
+            state[..end].copy_from_slice(&latest[55 - end..]);
+            let advance = |slot: usize| (if slot == 0 { 54 } else { slot - 1 } + chunk) % 55 + 1;
+            self.next = advance(self.next);
+            self.next_pair = advance(self.next_pair);
+            count -= chunk;
+        }
+    }
+
+    /// Draws up to `count` values, stopping after the first `< limit`.
+    #[inline]
+    pub fn first_below_limit(&mut self, count: usize, limit: i32) -> Option<usize> {
+        let mut next = self.next;
+        let mut next_pair = self.next_pair;
+        for index in 0..count {
+            next = if next >= 55 { 1 } else { next + 1 };
+            next_pair = if next_pair >= 55 { 1 } else { next_pair + 1 };
+            let mut value = self.values[next].wrapping_sub(self.values[next_pair]);
+            if value == i32::MAX {
+                value -= 1;
+            }
+            if value < 0 {
+                value = value.wrapping_add(i32::MAX);
+            }
+            self.values[next] = value;
+            if value < limit {
+                self.next = next;
+                self.next_pair = next_pair;
+                return Some(index);
+            }
+        }
+        self.next = next;
+        self.next_pair = next_pair;
+        None
+    }
+
     /// One `next_i32` per byte, for tests.
     #[cfg(test)]
     pub fn fill_bytes_by_draw(&mut self, output: &mut [u8]) {
@@ -155,6 +223,24 @@ impl MonoRandom {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skip_draws_and_first_below_limit_match_next_i32() {
+        let mut a = MonoRandom::new(42);
+        let mut b = MonoRandom::new(42);
+        for count in [0, 1, 55, 127, 128, 512, 1024, 1500] {
+            a.skip_draws(count);
+            for _ in 0..count {
+                b.next_i32();
+            }
+            assert_eq!(a.next_i32(), b.next_i32());
+        }
+        assert_eq!(
+            a.first_below_limit(1000, 214_748_365),
+            (0..1000).find(|_| b.next_i32() < 214_748_365)
+        );
+        assert_eq!(a.next_i32(), b.next_i32());
+    }
 
     #[test]
     fn block_fill_matches_the_per_draw_stream() {

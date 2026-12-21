@@ -138,6 +138,9 @@ pub enum Variant {
     TreasureCleared,
     TreasureBroken,
 }
+pub const GROUND_FLAG_AUTODESTROY: u8 = 1;
+pub const GROUND_FLAG_PUSHABLE: u8 = 2;
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ground {
     pub definition: Option<Arc<str>>,
@@ -147,9 +150,17 @@ pub struct Ground {
     /// Identity of a controller's cached managed GroundSO clone. This remains
     /// separate from behavior: the original MushroomGroundSO also has 0/0 fields.
     pub managed_variant: u32,
+    pub flags: u8,
 }
 impl Ground {
     pub fn new(def: &GroundDef) -> Self {
+        let mut flags = 0u8;
+        if def.autodestroy_when_dug_beside {
+            flags |= GROUND_FLAG_AUTODESTROY;
+        }
+        if def.is_pushable {
+            flags |= GROUND_FLAG_PUSHABLE;
+        }
         Self {
             definition: Some(Arc::clone(&def.arc_name)),
             hardness: def.max_hardness,
@@ -163,7 +174,16 @@ impl Ground {
                 Variant::Original
             },
             managed_variant: 0,
+            flags,
         }
+    }
+    #[inline]
+    pub fn autodestroy(&self) -> bool {
+        self.flags & GROUND_FLAG_AUTODESTROY != 0
+    }
+    #[inline]
+    pub fn pushable(&self) -> bool {
+        self.flags & GROUND_FLAG_PUSHABLE != 0
     }
     pub fn named(catalogue: &Catalogue, name: &str) -> Result<Self> {
         catalogue

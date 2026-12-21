@@ -1,10 +1,10 @@
 # TFWR Simulator
 
-Runs *The Farmer Was Replaced* scripts without the game, with exactly the game's results, 11× to 290× faster.
+Runs *The Farmer Was Replaced* scripts without the game, with exactly the game's results, 15× to 360× faster.
 
 ![Wall time for one run of each leaderboard route: simulator vs the game's own engine](docs/benchmark.png)
 
-One run of each leaderboard route on a Ryzen 7 9800X3D. Every run matched the game's own engine exactly.
+One run of each leaderboard route on a Ryzen 7 9800X3D (plus six stress benchmarks). Every leaderboard run matched the game's own engine exactly. On real CLI runs with deferred growth timers and container sharing enabled, 18 of 19 routes finish in under 0.75 s (e.g. Maze in ~0.73 s, Dynamite in ~1.42 s).
 
 ## Install
 

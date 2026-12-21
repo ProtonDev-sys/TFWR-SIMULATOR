@@ -782,34 +782,20 @@ impl Heap {
         if mark & PRIVATE != 0 {
             return false;
         }
-        let shareable = !sharing.banned.contains(&(mark >> SITE_SHIFT)) && {
+        if sharing.banned.contains(&(mark >> SITE_SHIFT)) {
+            self.sharing.as_mut().unwrap().marks[index] |= PRIVATE;
+            return false;
+        }
+        let shareable = {
             let object = match &self.objects[index] {
                 Some(HeapObject::Owned(object)) => object,
                 Some(HeapObject::Shared(object)) => object.as_ref(),
                 None => unreachable!(),
             };
-            let mut children = vec![];
-            let containers = match object {
-                Object::List(values) | Object::Tuple(values) if !values.is_empty() => {
-                    children.extend_from_slice(values);
-                    true
-                }
-                // A shared table must also be laid out as its copy would be.
-                Object::Dict(table) | Object::Set(table)
-                    if table.canonical(false) && self.distinct_keys(table) =>
-                {
-                    for entry in table.entries.iter().flatten() {
-                        children.push(entry.key);
-                        if !table.is_set {
-                            children.push(entry.value);
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            };
-            containers
-                && children.into_iter().all(|child| match child {
+            let mut nested: Option<Vec<ObjId>> = None;
+            let mut ok = true;
+            let mut check = |child: Value| -> bool {
+                match child {
                     Value::Null => false,
                     Value::Object(child) => match self.get(Value::Object(child)) {
                         Some(
@@ -820,11 +806,46 @@ impl Heap {
                         ) => true,
                         Some(
                             Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Set(_),
-                        ) => self.share(child),
+                        ) => {
+                            nested.get_or_insert_with(Vec::new).push(child);
+                            true
+                        }
                         _ => false,
                     },
                     _ => true,
-                })
+                }
+            };
+            let containers = match object {
+                Object::List(values) | Object::Tuple(values) if !values.is_empty() => {
+                    for &child in values {
+                        if !check(child) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    true
+                }
+                // A shared table must also be laid out as its copy would be.
+                Object::Dict(table) | Object::Set(table)
+                    if table.canonical(false) && self.distinct_keys(table) =>
+                {
+                    for entry in table.entries.iter().flatten() {
+                        if !check(entry.key) {
+                            ok = false;
+                            break;
+                        }
+                        if !table.is_set && !check(entry.value) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    true
+                }
+                _ => false,
+            };
+            containers
+                && ok
+                && nested.is_none_or(|children| children.into_iter().all(|c| self.share(c)))
         };
         let sharing = self.sharing.as_mut().unwrap();
         sharing.marks[index] |= if shareable { FROZEN } else { PRIVATE };

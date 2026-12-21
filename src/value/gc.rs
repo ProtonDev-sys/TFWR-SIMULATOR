@@ -9,6 +9,22 @@ pub trait ScopeRoots {
     fn implementation_values(&mut self, _: &Implementation) -> Result<Vec<Value>> {
         Ok(vec![])
     }
+    fn push_scope_stores(&mut self, scope: u32, out: &mut Vec<StoreId>) -> Result<()> {
+        out.extend(self.scope_stores(scope)?);
+        Ok(())
+    }
+    fn push_scope_values(&mut self, scope: u32, out: &mut Vec<Value>) -> Result<()> {
+        out.extend(self.scope_values(scope)?);
+        Ok(())
+    }
+    fn push_implementation_values(
+        &mut self,
+        implementation: &Implementation,
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        out.extend(self.implementation_values(implementation)?);
+        Ok(())
+    }
 }
 pub struct NoScopeRoots;
 impl ScopeRoots for NoScopeRoots {
@@ -58,15 +74,25 @@ impl Heap {
         stores: &[StoreId],
         scopes: &mut impl ScopeRoots,
     ) -> Result<Collection> {
-        let mut object_marks = vec![false; self.objects.len()];
         let mut store_marks = vec![false; self.stores.len()];
+        self.collect_with_marks(values, stores, scopes, &mut store_marks)
+    }
+    pub fn collect_with_marks(
+        &mut self,
+        values: &[Value],
+        stores: &[StoreId],
+        scopes: &mut impl ScopeRoots,
+        store_marks: &mut Vec<bool>,
+    ) -> Result<Collection> {
+        let mut object_marks = vec![false; self.objects.len()];
+        store_marks.clear();
+        store_marks.resize(self.stores.len(), false);
         let mut scope_marks = FxHashSet::default();
-        let mut work: Vec<Root> = values
-            .iter()
-            .copied()
-            .filter_map(object_root)
-            .chain(stores.iter().copied().map(Root::Store))
-            .collect();
+        let mut scratch_stores = Vec::new();
+        let mut scratch_values = Vec::new();
+        let mut work: Vec<Root> = Vec::with_capacity(values.len() + stores.len());
+        work.extend(values.iter().copied().filter_map(object_root));
+        work.extend(stores.iter().copied().map(Root::Store));
         while let Some(root) = work.pop() {
             match root {
                 Root::Object(id) => {
@@ -99,12 +125,12 @@ impl Heap {
                             }
                         }
                         Object::Function(function) => {
-                            work.extend(
-                                scopes
-                                    .implementation_values(&function.implementation)?
-                                    .into_iter()
-                                    .filter_map(object_root),
-                            );
+                            scratch_values.clear();
+                            scopes.push_implementation_values(
+                                &function.implementation,
+                                &mut scratch_values,
+                            )?;
+                            work.extend(scratch_values.iter().copied().filter_map(object_root));
                             work.extend(function.method_object.and_then(object_root));
                             if let Some(scope) = function.lexical_scope {
                                 work.push(Root::Scope(scope));
@@ -136,13 +162,12 @@ impl Heap {
                 }
                 Root::Scope(scope) => {
                     if scope_marks.insert(scope) {
-                        work.extend(scopes.scope_stores(scope)?.into_iter().map(Root::Store));
-                        work.extend(
-                            scopes
-                                .scope_values(scope)?
-                                .into_iter()
-                                .filter_map(object_root),
-                        );
+                        scratch_stores.clear();
+                        scopes.push_scope_stores(scope, &mut scratch_stores)?;
+                        work.extend(scratch_stores.iter().copied().map(Root::Store));
+                        scratch_values.clear();
+                        scopes.push_scope_values(scope, &mut scratch_values)?;
+                        work.extend(scratch_values.iter().copied().filter_map(object_root));
                     }
                 }
             }
@@ -159,7 +184,8 @@ impl Heap {
                 self.free_objects.push(ObjId(index as u32));
             }
         }
-        for (index, (store, marked)) in self.stores.iter_mut().zip(store_marks).enumerate() {
+        for (index, (store, &marked)) in self.stores.iter_mut().zip(store_marks.iter()).enumerate()
+        {
             if marked {
                 stores_live += 1;
             } else if store.take().is_some() {

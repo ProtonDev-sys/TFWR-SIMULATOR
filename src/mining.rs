@@ -14,6 +14,59 @@ mod jump;
 mod plants;
 mod treasure;
 
+/// Stack-backed FIFO queue for mining flood-fills and cave-in propagation.
+/// Avoids heap allocation when the queue stays at or below 64 items.
+pub(crate) struct PosQueue {
+    buf: [Position; 64],
+    len: usize,
+    head: usize,
+    overflow: Option<Vec<Position>>,
+}
+impl PosQueue {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            buf: [Position::default(); 64],
+            len: 0,
+            head: 0,
+            overflow: None,
+        }
+    }
+    #[inline]
+    pub(crate) fn push(&mut self, pos: Position) {
+        if let Some(vec) = &mut self.overflow {
+            vec.push(pos);
+        } else if self.len < self.buf.len() {
+            self.buf[self.len] = pos;
+            self.len += 1;
+        } else {
+            let mut vec = Vec::with_capacity(128);
+            vec.extend_from_slice(&self.buf[self.head..]);
+            vec.push(pos);
+            self.head = 0;
+            self.overflow = Some(vec);
+        }
+    }
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<Position> {
+        if let Some(vec) = &self.overflow {
+            if self.head >= vec.len() {
+                None
+            } else {
+                let pos = vec[self.head];
+                self.head += 1;
+                Some(pos)
+            }
+        } else if self.head >= self.len {
+            None
+        } else {
+            let pos = self.buf[self.head];
+            self.head += 1;
+            Some(pos)
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Event {
     CheckMines,

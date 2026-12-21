@@ -264,6 +264,27 @@ impl BufferedCrypto {
         *salt_state = state;
     }
     #[inline]
+    pub fn next_i32_x4(&mut self) -> Result<[i32; 4]> {
+        let pos = self.position;
+        if pos + 16 <= self.buffer.len() {
+            let mut out = [0_i32; 4];
+            let slice = &self.buffer[pos..pos + 16];
+            let (chunks, _) = slice.as_chunks::<4>();
+            for (dst, bytes) in out.iter_mut().zip(chunks) {
+                let value = (u32::from_le_bytes(*bytes) & 0x7fff_ffff) as i32;
+                *dst = if value == i32::MAX { value - 1 } else { value };
+            }
+            self.position = pos + 16;
+            return Ok(out);
+        }
+        Ok([
+            self.next_i32()?,
+            self.next_i32()?,
+            self.next_i32()?,
+            self.next_i32()?,
+        ])
+    }
+    #[inline]
     pub fn next_i32(&mut self) -> Result<i32> {
         if self.position >= self.buffer.len() {
             self.refill()?;
@@ -286,21 +307,81 @@ impl BufferedCrypto {
     pub fn next_double(&mut self) -> Result<f64> {
         Ok(self.next_i32()? as f64 * (1.0 / i32::MAX as f64))
     }
-    /// `RandomStream::first_below` for this stream.
-    fn first_below(&mut self, count: usize, threshold: f64) -> Result<Option<usize>> {
-        for index in 0..count {
-            if self.next_double()? < threshold {
-                return Ok(Some(index));
+    /// Advance by `count` `next_i32` draws without returning them.
+    pub fn skip_draws(&mut self, mut count: usize) -> Result<()> {
+        while count > 0 {
+            if self.position >= self.buffer.len() {
+                self.refill()?;
             }
+            let available = (self.buffer.len() - self.position) / 4;
+            let take = count.min(available);
+            self.position += take * 4;
+            count -= take;
+        }
+        Ok(())
+    }
+    /// Exact integer cutoff such that for any `v in 0..i32::MAX`,
+    /// `(v as f64) * (1.0 / i32::MAX as f64) < threshold` iff `v < limit`.
+    #[inline]
+    pub fn limit_below(threshold: f64) -> i32 {
+        const INV: f64 = 1.0 / i32::MAX as f64;
+        if threshold.is_nan() || threshold <= 0.0 {
+            return 0;
+        }
+        if threshold >= 1.0 {
+            return i32::MAX;
+        }
+        let mut limit = (threshold * (i32::MAX as f64)) as i32;
+        limit = limit.clamp(0, i32::MAX);
+        while limit > 0 && ((limit - 1) as f64) * INV >= threshold {
+            limit -= 1;
+        }
+        while limit < i32::MAX && (limit as f64) * INV < threshold {
+            limit += 1;
+        }
+        limit
+    }
+    /// `RandomStream::first_below_limit` for this stream.
+    #[inline]
+    fn first_below_limit(&mut self, mut count: usize, limit: i32) -> Result<Option<usize>> {
+        if limit <= 0 {
+            self.skip_draws(count)?;
+            return Ok(None);
+        }
+        let mut checked = 0;
+        while count > 0 {
+            if self.position >= self.buffer.len() {
+                self.refill()?;
+            }
+            let pos = self.position;
+            let available = (self.buffer.len() - pos) / 4;
+            let take = count.min(available);
+            let slice = &self.buffer[pos..pos + take * 4];
+            let (chunks, _) = slice.as_chunks::<4>();
+            for (offset, bytes) in chunks.iter().enumerate() {
+                let mut value = (u32::from_le_bytes(*bytes) & 0x7fff_ffff) as i32;
+                if value == i32::MAX {
+                    value -= 1;
+                }
+                if value < limit {
+                    self.position = pos + (offset + 1) * 4;
+                    return Ok(Some(checked + offset));
+                }
+            }
+            self.position = pos + take * 4;
+            checked += take;
+            count -= take;
         }
         Ok(None)
     }
+    #[inline]
     pub fn below(&mut self, max: i32) -> Result<i32> {
         if max < 0 {
             return Err(StreamError::InvalidRange);
         }
         Ok(mono_i32(self.next_double()? * max as f64))
     }
+    #[inline]
     pub fn between(&mut self, min: i32, max: i32) -> Result<i32> {
         if min > max {
             return Err(StreamError::InvalidRange);
@@ -361,6 +442,18 @@ impl RandomStream {
             Self::Crypto(_) => None,
         }
     }
+    #[inline]
+    pub fn next_i32_x4(&mut self) -> Result<[i32; 4]> {
+        match self {
+            Self::Seeded(random) => Ok([
+                random.next_i32(),
+                random.next_i32(),
+                random.next_i32(),
+                random.next_i32(),
+            ]),
+            Self::Crypto(random) => random.next_i32_x4(),
+        }
+    }
     pub fn next_i32(&mut self) -> Result<i32> {
         match self {
             Self::Seeded(random) => Ok(random.next_i32()),
@@ -373,21 +466,50 @@ impl RandomStream {
             Self::Crypto(random) => random.next_double(),
         }
     }
+    /// Advance by `count` `next_i32` draws without returning them.
+    pub fn skip_draws(&mut self, count: usize) -> Result<()> {
+        match self {
+            Self::Seeded(random) => {
+                random.skip_draws(count);
+                Ok(())
+            }
+            Self::Crypto(random) => random.skip_draws(count),
+        }
+    }
+    /// Exact integer cutoff for `first_below_limit`.
+    #[inline]
+    pub fn limit_below(threshold: f64) -> i32 {
+        BufferedCrypto::limit_below(threshold)
+    }
+    /// Draws up to `count` values and stops after the first `< limit`.
+    #[inline]
+    pub fn first_below_limit(&mut self, count: usize, limit: i32) -> Result<Option<usize>> {
+        match self {
+            Self::Seeded(random) => {
+                if limit <= 0 {
+                    random.skip_draws(count);
+                    Ok(None)
+                } else {
+                    Ok(random.first_below_limit(count, limit))
+                }
+            }
+            Self::Crypto(random) => random.first_below_limit(count, limit),
+        }
+    }
     /// Draws up to `count` doubles and stops after the first below
     /// `threshold`, returning its index: the same draws as calling
     /// `next_double` until then.
     pub fn first_below(&mut self, count: usize, threshold: f64) -> Result<Option<usize>> {
-        match self {
-            Self::Seeded(random) => Ok((0..count).find(|_| random.next_double() < threshold)),
-            Self::Crypto(random) => random.first_below(count, threshold),
-        }
+        self.first_below_limit(count, Self::limit_below(threshold))
     }
+    #[inline]
     pub fn below(&mut self, max: i32) -> Result<i32> {
         match self {
             Self::Seeded(random) => random.below(max).map_err(|_| StreamError::InvalidRange),
             Self::Crypto(random) => random.below(max),
         }
     }
+    #[inline]
     pub fn between(&mut self, min: i32, max: i32) -> Result<i32> {
         match self {
             Self::Seeded(random) => random

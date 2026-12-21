@@ -319,23 +319,35 @@ impl Heap {
                 table.buckets = vec![None; Table::grown_capacity(live)];
                 let mut result = Ok(());
                 for position in 0..slots {
-                    let (key, value) = match self.get(Value::Object(id)) {
+                    let (orig_key, value, orig_hash) = match self.get(Value::Object(id)) {
                         Some(Object::Dict(table) | Object::Set(table)) => {
                             match &table.entries[position] {
-                                Some(entry) => (entry.key, entry.value),
+                                Some(entry) => (entry.key, entry.value, entry.hash),
                                 None => continue,
                             }
                         }
                         _ => unreachable!(),
                     };
-                    let inserted = self.deep_copy_with(key, copies, scopes).and_then(|key| {
-                        if set {
-                            self.insert_copied(&mut table, key, None)
-                        } else {
-                            let value = self.deep_copy_with(value, copies, scopes)?;
-                            self.insert_copied(&mut table, key, Some(value))
-                        }
-                    });
+                    let key_hash_stable = match orig_key {
+                        Value::Null => false,
+                        Value::Object(kid) => matches!(
+                            self.objects[kid.0 as usize],
+                            Some(HeapObject::Shared(ref obj))
+                                if matches!(obj.as_ref(), Object::Tuple(_))
+                        ),
+                        _ => true,
+                    };
+                    let inserted = self
+                        .deep_copy_with(orig_key, copies, scopes)
+                        .and_then(|key| {
+                            let known_hash = key_hash_stable.then_some(orig_hash);
+                            if set {
+                                self.insert_copied(&mut table, key, None, known_hash)
+                            } else {
+                                let value = self.deep_copy_with(value, copies, scopes)?;
+                                self.insert_copied(&mut table, key, Some(value), known_hash)
+                            }
+                        });
                     if let Err(error) = inserted {
                         result = Err(error);
                         break;
@@ -452,20 +464,33 @@ impl Heap {
     /// whose buckets are already sized for every entry it will get. Keys
     /// with equal hashes share a bucket at any capacity and are compared
     /// newest first either way, so the same comparisons run in the same order.
-    fn insert_copied(&self, table: &mut Table, key: Value, value: Option<Value>) -> Result<()> {
-        if value.is_some() {
-            if matches!(key, Value::Null) {
-                return Err(ValueError::new("ArgumentNullException"));
+    fn insert_copied(
+        &self,
+        table: &mut Table,
+        key: Value,
+        value: Option<Value>,
+        known_hash: Option<i32>,
+    ) -> Result<()> {
+        let hash = if let Some(hash) = known_hash {
+            if value.is_some() {
+                table.version = table.version.wrapping_add(1);
             }
-            self.ensure_key(key)?;
-            table.version = table.version.wrapping_add(1);
+            hash
         } else {
-            self.ensure_key(key)?;
-        }
-        let hash = if matches!(key, Value::Null) {
-            0
-        } else {
-            self.hash(key)? & i32::MAX
+            if value.is_some() {
+                if matches!(key, Value::Null) {
+                    return Err(ValueError::new("ArgumentNullException"));
+                }
+                self.ensure_key(key)?;
+                table.version = table.version.wrapping_add(1);
+            } else {
+                self.ensure_key(key)?;
+            }
+            if matches!(key, Value::Null) {
+                0
+            } else {
+                self.hash(key)? & i32::MAX
+            }
         };
         let mut slot = table.buckets[hash as usize % table.buckets.len()];
         while let Some(link) = slot {

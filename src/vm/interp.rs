@@ -57,10 +57,12 @@ impl Vm {
                 if thread.op_count > target
                     || thread.request.is_some()
                     || yields >= 1000
-                    || thread.observer_stop_at_yield
-                    || thread.native_debug_yield != 0
+                    || (self.observe_nodes
+                        && (thread.observer_stop_at_yield || thread.native_debug_yield != 0))
                 {
-                    thread.observer_paused = std::mem::take(&mut thread.observer_stop_at_yield);
+                    if self.observe_nodes {
+                        thread.observer_paused = std::mem::take(&mut thread.observer_stop_at_yield);
+                    }
                     save!();
                     return Ok(());
                 }
@@ -71,8 +73,8 @@ impl Vm {
                 thread.op_count += $ops;
                 if thread.op_count >= target
                     || thread.request.is_some()
-                    || thread.observer_stop_at_yield
-                    || thread.native_debug_yield != 0
+                    || (self.observe_nodes
+                        && (thread.observer_stop_at_yield || thread.native_debug_yield != 0))
                 {
                     suspend_if!();
                 }
@@ -300,10 +302,16 @@ impl Vm {
                 charge!(f64::from(result.steps));
             }};
         }
+        let all_proven = !self.observe_nodes
+            && (self.allow_locked_features || (self.proven_features & 0x7FE) == 0x7FE);
         loop {
             // Node entries never yield. Consume the entire prefix before dispatch.
             while let Op::Enter { node, dependency } = unit.ops[pc] {
-                self.enter(thread, module, node, dependency);
+                if all_proven {
+                    thread.active.current = Some(location!(node));
+                } else {
+                    self.enter(thread, module, node, dependency);
+                }
                 pc += 1;
             }
             let at = pc;
@@ -518,7 +526,7 @@ impl Vm {
                         }
                         Construct::Tuple => (self.heap.tuple(values), 1),
                         Construct::Dict => {
-                            let dict = self.heap.dict();
+                            let dict = self.heap.dict_with_capacity(values.len() / 2);
                             for pair in values.as_chunks::<2>().0 {
                                 check!(self.heap.dict_insert(dict, pair[0], pair[1]));
                             }
@@ -775,9 +783,24 @@ impl Vm {
                     charge!(f64::from(result.steps + extra));
                 }
                 Op::AssignIndex { op } => {
-                    let indices = check!(self.sequence(thread.active.value));
                     let container = thread.stack.pop().unwrap();
                     let rhs = thread.stack.pop().unwrap();
+                    if op == compile::AssignOp::Set
+                        && let Some(Object::Sequence(items)) = self.heap.get(thread.active.value)
+                        && items.len() == 1
+                    {
+                        let key = items[0];
+                        let mut steps = 0;
+                        check!(self.heap.index(
+                            container,
+                            std::slice::from_ref(&key),
+                            &mut steps,
+                            Some(rhs)
+                        ));
+                        charge!(f64::from(steps));
+                        continue;
+                    }
+                    let indices = check!(self.sequence(thread.active.value));
                     let mut ignored = 0;
                     let before = if op == compile::AssignOp::Set {
                         None

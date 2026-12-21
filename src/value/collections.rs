@@ -97,7 +97,14 @@ impl Table {
             return false;
         }
         let capacity = self.buckets.len();
-        let mut last: Vec<Option<Slot>> = vec![None; capacity];
+        let mut stack_last = [u32::MAX; 64];
+        let mut heap_last: Vec<u32>;
+        let last: &mut [u32] = if capacity <= stack_last.len() {
+            &mut stack_last[..capacity]
+        } else {
+            heap_last = vec![u32::MAX; capacity];
+            &mut heap_last
+        };
         for (index, entry) in self.entries.iter().enumerate() {
             let Some(entry) = entry else {
                 return false;
@@ -112,14 +119,18 @@ impl Table {
                 return false;
             }
             let bucket = entry.hash as usize % capacity;
-            if entry.next.map(Slot::index) != last[bucket].map(Slot::index) {
+            let expected = match entry.next {
+                Some(slot) => slot.index() as u32,
+                None => u32::MAX,
+            };
+            if expected != last[bucket] {
                 return false;
             }
-            last[bucket] = Some(Slot::new(index));
+            last[bucket] = index as u32;
         }
         last.iter()
             .zip(&self.buckets)
-            .all(|(last, bucket)| last.map(Slot::index) == bucket.map(Slot::index))
+            .all(|(&last, bucket)| last == bucket.map_or(u32::MAX, |s| s.index() as u32))
     }
     /// Appends an entry without growing. The caller has sized the buckets
     /// and the table has no free slots.

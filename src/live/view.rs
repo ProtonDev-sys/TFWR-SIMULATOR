@@ -56,9 +56,9 @@ impl ErrorView {
         if let Some(location) = error.location {
             let code = &execution.vm.codes[location.module as usize];
             let node = &code.program.nodes[location.node];
-            view.module = Some(code.name.clone());
+            view.module = Some(code.name.to_string());
             view.position = Some(position(
-                &execution.vm.sources[&code.name],
+                &execution.vm.sources[&*code.name],
                 if error.start >= 0 {
                     error.start
                 } else {
@@ -79,7 +79,7 @@ impl ErrorView {
                         String::new()
                     };
                     view.stack.push(StackFrame {
-                        module: code.name.clone(),
+                        module: code.name.to_string(),
                         function,
                     });
                 }

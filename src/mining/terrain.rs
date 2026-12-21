@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    stock::Stock,
     surface::{Kind, World},
     underground::{features::CachedNoise, generate::Generator},
     world::Direction,
@@ -198,24 +197,45 @@ impl World {
     }
     pub fn clear_mining_with_caveins(&mut self, around: Position, depth: i32) -> Result<()> {
         self.clear_mining_ground(around, depth)?;
-        let mut queue = std::collections::VecDeque::new();
+        let mut ensured = i32::MIN;
+        let mut auto_positions = [Position::default(); 4];
+        let mut non_auto = [Position::default(); 4];
+        let mut non_auto_len = 0usize;
+        let mut auto_len = 0usize;
         for p in neighbors4(around) {
             if self.size.contains(p) {
-                let ground = self.mining_ground(Point::new(p.x, p.y, self.at(p).depth))?;
-                let auto = ground
-                    .definition
-                    .as_deref()
-                    .and_then(|n| self.catalogue.grounds.get(n))
-                    .ok_or_else(|| Error("NullReferenceException".into()))?
-                    .autodestroy_when_dug_beside;
-                if auto {
-                    self.clear_mining_ground(p, depth - 1)?;
+                let p_depth = self.at(p).depth;
+                let cidx = p_depth.div_euclid(16);
+                if cidx != ensured {
+                    self.ensure_mining_chunk(p_depth)?;
+                    ensured = cidx;
+                }
+                let ground = self.underground.at(Point::new(p.x, p.y, p_depth));
+                if ground.definition.is_none() {
+                    return Err(Error("NullReferenceException".into()));
+                }
+                if ground.autodestroy() {
+                    auto_positions[auto_len] = p;
+                    auto_len += 1;
                 } else {
-                    queue.push_back(p);
+                    non_auto[non_auto_len] = p;
+                    non_auto_len += 1;
                 }
             }
         }
-        queue.extend(diagonals(around).filter(|p| self.size.contains(*p)));
+        for &p in &auto_positions[..auto_len] {
+            self.clear_mining_ground(p, depth - 1)?;
+            ensured = i32::MIN;
+        }
+        let mut queue = PosQueue::new();
+        for &p in &non_auto[..non_auto_len] {
+            queue.push(p);
+        }
+        for p in diagonals(around) {
+            if self.size.contains(p) {
+                queue.push(p);
+            }
+        }
         let dirs = [
             Position::new(1, 0),
             Position::new(0, 1),
@@ -229,47 +249,96 @@ impl World {
                     around.y - 2 * dirs[d].y - 2 * dirs[(d + 1) % 4].y + i * dirs[d].y,
                 );
                 if self.size.contains(p) && p.x - around.x != p.y - around.y {
-                    queue.push_back(p);
+                    queue.push(p);
                 }
             }
         }
-        let cave = self
-            .catalogue
-            .design
-            .object("caveIn")
-            .map_err(|e| Error(e.to_string()))?;
-        let eight = cave
-            .integer("neighborsInStabilityPropagation")
-            .map_err(|e| Error(e.to_string()))?
-            == 1;
-        while let Some(p) = queue.pop_front() {
-            let mut positions = [Position::default(); 8];
-            let count = if eight {
-                for (slot, neighbor) in positions.iter_mut().zip(neighbors8(p)) {
-                    *slot = neighbor;
+        let eight = match self.ids.cave_in_eight {
+            Some(value) => value,
+            None => {
+                let cave = self
+                    .catalogue
+                    .design
+                    .object("caveIn")
+                    .map_err(|e| Error(e.to_string()))?;
+                cave.integer("neighborsInStabilityPropagation")
+                    .map_err(|e| Error(e.to_string()))?
+                    == 1
+            }
+        };
+        let w = self.size.width;
+        let h = self.size.height;
+        while let Some(p) = queue.pop() {
+            let p_depth = self.cells[(p.y * w + p.x) as usize].depth;
+            let maximum = if p.x > 0 && p.x + 1 < w && p.y > 0 && p.y + 1 < h {
+                let r0 = ((p.y - 1) * w) as usize;
+                let r1 = (p.y * w) as usize;
+                let r2 = ((p.y + 1) * w) as usize;
+                let x = p.x as usize;
+                let m4 = self.cells[r0 + x]
+                    .depth
+                    .max(self.cells[r2 + x].depth)
+                    .max(self.cells[r1 + x - 1].depth)
+                    .max(self.cells[r1 + x + 1].depth)
+                    .max(0);
+                if eight {
+                    m4.max(self.cells[r0 + x - 1].depth)
+                        .max(self.cells[r0 + x + 1].depth)
+                        .max(self.cells[r2 + x - 1].depth)
+                        .max(self.cells[r2 + x + 1].depth)
+                } else {
+                    m4
                 }
-                8
             } else {
-                for (slot, neighbor) in positions.iter_mut().zip(neighbors4(p)) {
-                    *slot = neighbor;
+                let mut m = 0;
+                let mut positions = [Position::default(); 8];
+                let count = if eight {
+                    for (slot, neighbor) in positions.iter_mut().zip(neighbors8(p)) {
+                        *slot = neighbor;
+                    }
+                    8
+                } else {
+                    for (slot, neighbor) in positions.iter_mut().zip(neighbors4(p)) {
+                        *slot = neighbor;
+                    }
+                    4
+                };
+                for &n in &positions[..count] {
+                    if self.size.contains(n) {
+                        m = m.max(self.cells[(n.y * w + n.x) as usize].depth);
+                    }
                 }
-                4
+                m
             };
-            let neighbors = &positions[..count];
-            let maximum = neighbors
-                .iter()
-                .filter(|p| self.size.contains(**p))
-                .map(|p| self.at(*p).depth)
-                .fold(0, i32::max);
-            for z in (self.at(p).depth..maximum).rev() {
-                if self.mining_ground_ref(Point::new(p.x, p.y, z))?.stability < maximum - z {
+            if p_depth >= maximum {
+                continue;
+            }
+            for z in (p_depth..maximum).rev() {
+                let cidx = z.div_euclid(16);
+                if cidx != ensured {
+                    self.ensure_mining_chunk(z)?;
+                    ensured = cidx;
+                }
+                if self.underground.at(Point::new(p.x, p.y, z)).stability < maximum - z {
                     self.clear_mining_ground(p, z + 1)?;
-                    queue.extend(
-                        neighbors
-                            .iter()
-                            .copied()
-                            .filter(|p| self.size.contains(*p) && self.at(*p).depth < z + 1),
-                    );
+                    ensured = i32::MIN;
+                    if eight {
+                        for n in neighbors8(p) {
+                            if self.size.contains(n)
+                                && self.cells[(n.y * w + n.x) as usize].depth < z + 1
+                            {
+                                queue.push(n);
+                            }
+                        }
+                    } else {
+                        for n in neighbors4(p) {
+                            if self.size.contains(n)
+                                && self.cells[(n.y * w + n.x) as usize].depth < z + 1
+                            {
+                                queue.push(n);
+                            }
+                        }
+                    }
                     break;
                 }
             }
@@ -309,42 +378,51 @@ impl World {
             .ok_or_else(|| Error("invalid_drone".into()))?
             .position;
         let depth = self.at(p).depth;
-        let ground = self.mining_ground(Point::new(p.x, p.y, depth))?;
-        let pushable = ground
-            .definition
-            .as_deref()
-            .and_then(|n| self.catalogue.grounds.get(n))
-            .ok_or_else(|| Error("NullReferenceException".into()))?
-            .is_pushable;
+        self.ensure_mining_chunk(depth)?;
+        let pushable = {
+            let ground = self.underground.at(Point::new(p.x, p.y, depth));
+            if ground.definition.is_none() {
+                return Err(Error("NullReferenceException".into()));
+            }
+            ground.pushable()
+        };
         let target = self.size.wrap(p.offset(direction));
         Ok(pushable && self.at(target).depth.wrapping_sub(1) >= depth)
     }
     pub fn push_mining(&mut self, drone: usize, direction: Direction) -> Result<bool> {
-        if !self.can_push_mining(drone, direction)? {
+        let p = self
+            .drones
+            .get(drone)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error("invalid_drone".into()))?
+            .position;
+        let depth = self.at(p).depth;
+        let from = Point::new(p.x, p.y, depth);
+        self.ensure_mining_chunk(depth)?;
+        let target = self.size.wrap(p.offset(direction));
+        let target_depth = self.at(target).depth;
+        let pushable = {
+            let ground = self.underground.at(from);
+            if ground.definition.is_none() {
+                return Err(Error("NullReferenceException".into()));
+            }
+            ground.pushable()
+        };
+        if !(pushable && target_depth.wrapping_sub(1) >= depth) {
             #[cfg(feature = "ordinary-farm")]
-            if self.controller_events.attached() {
-                let p = self.drones[drone].as_ref().unwrap().position;
-                let depth = self.at(p).depth;
-                if self
-                    .at(self.size.wrap(p.offset(direction)))
-                    .depth
-                    .wrapping_sub(1)
-                    < depth
-                    && self
-                        .underground
-                        .existing(Point::new(p.x, p.y, depth))
-                        .is_some_and(|g| g.is("mushroom"))
-                {
-                    self.controller_events.achievement("PUSH_MUSHROOM_BLOCKED");
-                }
+            if self.controller_events.attached()
+                && target_depth.wrapping_sub(1) < depth
+                && self
+                    .underground
+                    .existing(from)
+                    .is_some_and(|g| g.is("mushroom"))
+            {
+                self.controller_events.achievement("PUSH_MUSHROOM_BLOCKED");
             }
             return Ok(false);
         }
-        let p = self.drones[drone].as_ref().unwrap().position;
-        let target = self.size.wrap(p.offset(direction));
-        let from = Point::new(p.x, p.y, self.at(p).depth);
-        let to = Point::new(target.x, target.y, self.at(target).depth - 1);
-        let ground = self.mining_ground(from)?;
+        let to = Point::new(target.x, target.y, target_depth - 1);
+        let ground = self.underground.at(from).clone();
         self.ensure_mining_chunk(to.z)?;
         let size = self.size;
         *self.underground.chunk_mut(to.z).unwrap().at_mut(to, size) = ground.clone();
@@ -447,9 +525,7 @@ impl World {
             .catalogue
             .item_id(name)
             .map_err(|e| Error(e.to_string()))?;
-        let mut stock = Stock::empty(self.stock.items.len());
-        stock.items[id] = amount;
-        self.collect(stock)
+        self.collect_single(id, amount)
     }
     pub fn complete_mining_pyramid(&mut self, p: Point) -> Result<bool> {
         let Some(index) = self

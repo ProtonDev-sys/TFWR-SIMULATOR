@@ -264,13 +264,14 @@ pub struct World {
     retired: crate::fxhash::FxHashMap<EntityId, (Entity, usize)>,
     unbounded_goal: bool,
     non_zero_depth_cells: usize,
+    wet_cells: usize,
     snake_occupied_count: usize,
     sunflower_petals: [u32; 32],
     sunflower_overflow: BTreeMap<i32, u32>,
     sunflower_count: usize,
     maze_treasure: Option<(Position, i32, Position)>,
     maze_scratch: MazeScratch,
-    ids: CachedIds,
+    pub(crate) ids: CachedIds,
     /// The ground maze cells and regrowth set most often.
     pub(crate) grassland: Option<Arc<crate::assets::GroundDef>>,
     /// The unlock id of each entity definition's yield upgrade, by entity id.
@@ -278,7 +279,7 @@ pub struct World {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct CachedIds {
+pub(crate) struct CachedIds {
     grass: u16,
     bush: u16,
     carrot: u16,
@@ -293,7 +294,12 @@ struct CachedIds {
     fertilizer_item: Option<usize>,
     weird_item: Option<usize>,
     cactus_item: Option<usize>,
-    bone_item: Option<usize>,
+    pub(crate) bone_item: Option<usize>,
+    pub(crate) block_item: Option<usize>,
+    pub(crate) dynamite_item: Option<usize>,
+    pub(crate) do_caveins: Option<bool>,
+    pub(crate) cave_in_eight: Option<bool>,
+    pub(crate) allow_wrapping_dig: Option<bool>,
     polyculture_unlock: Option<usize>,
     watering_unlock: Option<usize>,
     fertilizer_unlock: Option<usize>,
@@ -301,7 +307,8 @@ struct CachedIds {
 
 #[derive(Clone, Debug, Default)]
 struct MazeScratch {
-    walls: Vec<Option<[bool; 4]>>,
+    /// Bits 0..=3: wall flags (N/E/S/W); bit 4: visited. 0 means unvisited.
+    walls: Vec<u8>,
     /// Cell index and position of each cell on the path.
     stack: Vec<(usize, Position)>,
     dead_ends: Vec<usize>,
@@ -2274,8 +2281,21 @@ impl World {
         if let Some(id) = self.at(position).entity {
             self.free(id)?;
             if regrow {
-                self.ensure_surface_ground(position)?;
-                if self.at(position).ground == "grassland" {
+                let fast_grass = !self.underground.generation.enabled
+                    && self.underground.chunk(0).is_some()
+                    && {
+                        let cell = &self.cells[self.size.index(position)];
+                        cell.depth == 0
+                            && cell.ground == "grassland"
+                            && self
+                                .grassland
+                                .as_ref()
+                                .is_some_and(|g| cell.hardness == g.max_hardness)
+                    };
+                if !fast_grass {
+                    self.ensure_surface_ground(position)?;
+                }
+                if fast_grass || self.at(position).ground == "grassland" {
                     self.set_entity_by_id(position, self.ids.grass)?;
                 }
             }
@@ -2658,15 +2678,321 @@ impl World {
         }
         Ok((rect.size + 1, weird))
     }
-    fn remove_maze(&mut self, corner: Position, size: i32) -> Result<()> {
-        for x in 0..size {
-            for y in 0..size {
-                let p = Position::new(x + corner.x, y + corner.y);
-                if let Some(id) = self.at(p).entity
-                    && self.entity(id).is_some_and(|e| {
-                        matches!(e.kind, Kind::Hedge { .. } | Kind::Treasure { .. }) && !e.removed
-                    })
+    /// Fast path for planting plain grass on a known-empty surface grassland
+    /// cell (used in `remove_maze`). Draws and schedules identically to
+    /// `set_entity_by_id(position, self.ids.grass)`.
+    fn plant_grass_empty(&mut self, cell_idx: usize, position: Position) -> Result<()> {
+        let grass_id = self.ids.grass;
+        let (random_rotation, goo_mesh_count, can_have_companion, dev, mean) = {
+            let def = &self.catalogue.entity_defs[grass_id as usize];
+            (
+                def.random_rotation,
+                def.goo_mesh_count,
+                def.can_have_companion,
+                def.grow_time_deviation,
+                def.grow_time_mean,
+            )
+        };
+        let slot = if let Some(slot) = self.free_entities.pop() {
+            self.entities[slot].generation = self.entities[slot].generation.wrapping_add(1);
+            slot
+        } else {
+            self.entities.push(EntitySlot {
+                generation: 0,
+                value: None,
+            });
+            self.entities.len() - 1
+        };
+        let id = EntityId {
+            slot,
+            generation: self.entities[slot].generation,
+        };
+        let orientation = if random_rotation {
+            Direction::ALL[self.random.various.below(4).map_err(stream_error)? as usize]
+        } else {
+            Direction::South
+        };
+        let maximum = i32::try_from(goo_mesh_count)
+            .map_err(stream_error)?
+            .wrapping_sub(1);
+        let goo_index = self.random.various.below(maximum).map_err(stream_error)?;
+        let companion = if can_have_companion {
+            let offset = loop {
+                let offset = Position::new(
+                    self.random.poly.between(-3, 4).map_err(stream_error)?,
+                    self.random.poly.between(-3, 4).map_err(stream_error)?,
+                );
+                let target = self
+                    .size
+                    .wrap(Position::new(position.x + offset.x, position.y + offset.y));
+                if self.size.height == 1
+                    || (target != position && offset.x.abs() + offset.y.abs() <= 3)
                 {
+                    break offset;
+                }
+            };
+            let target = self
+                .size
+                .wrap(Position::new(position.x + offset.x, position.y + offset.y));
+            let choices = [
+                self.ids.grass,
+                self.ids.bush,
+                self.ids.carrot,
+                self.ids.tree,
+            ];
+            let pick = loop {
+                let p = choices[self.random.poly.below(4).map_err(stream_error)? as usize];
+                if p != grass_id {
+                    break p;
+                }
+            };
+            Some((pick, target))
+        } else {
+            None
+        };
+        let sample = self.random.various.next_double().map_err(stream_error)?;
+        let factor = 1.0 / (1.0 + self.cells[cell_idx].water * 4.0);
+        let mut growth = crate::crops::Growth {
+            goo_index,
+            ..Default::default()
+        };
+        let immediate = growth.restart(sample, dev, mean, factor, &mut self.clock, Event::Grow(id));
+        self.entities[slot].value = Some(Entity {
+            id,
+            def_id: grass_id,
+            position,
+            depth: 0,
+            orientation,
+            growth: Some(growth),
+            companion,
+            kind: Kind::Generic,
+            removed: false,
+            pending_timers: u32::from(!immediate),
+        });
+        self.cells[cell_idx].entity = Some(id);
+        if immediate {
+            self.fully_grown(id)?;
+        }
+        Ok(())
+    }
+    fn remove_maze(&mut self, corner: Position, size: i32) -> Result<()> {
+        let grass_id = self.ids.grass;
+        let (random_rotation, goo_mesh_count, can_have_companion, dev, mean, grass_class) = {
+            let def = &self.catalogue.entity_defs[grass_id as usize];
+            (
+                def.random_rotation,
+                def.goo_mesh_count,
+                def.can_have_companion,
+                def.grow_time_deviation,
+                def.grow_time_mean,
+                def.class,
+            )
+        };
+        let can_fast_grass = grass_class == EntityClass::Growable
+            && !self.underground.generation.enabled
+            && self.underground.chunk(0).is_some()
+            && self.grassland.is_some();
+        let grass_max_h = self.grassland.as_ref().map(|g| g.max_hardness);
+        let maximum = i32::try_from(goo_mesh_count)
+            .map_err(stream_error)?
+            .wrapping_sub(1);
+        let choices = [
+            self.ids.grass,
+            self.ids.bush,
+            self.ids.carrot,
+            self.ids.tree,
+        ];
+        let w = self.size.width;
+        for x in 0..size {
+            let px = x + corner.x;
+            for y in 0..size {
+                let py = y + corner.y;
+                let cell_idx = (py * w + px) as usize;
+                let Some(id) = self.cells[cell_idx].entity else {
+                    continue;
+                };
+                let is_maze = self.entities[id.slot]
+                    .value
+                    .as_ref()
+                    .filter(|_| self.entities[id.slot].generation == id.generation)
+                    .is_some_and(|e| {
+                        matches!(e.kind, Kind::Hedge { .. } | Kind::Treasure { .. }) && !e.removed
+                    });
+                if !is_maze {
+                    continue;
+                }
+                let p = Position::new(px, py);
+                if can_fast_grass {
+                    let cell = &self.cells[cell_idx];
+                    if cell.depth == 0
+                        && cell.ground == "grassland"
+                        && grass_max_h == Some(cell.hardness)
+                        && self.entities[id.slot]
+                            .value
+                            .as_ref()
+                            .is_some_and(|e| e.pending_timers == 0)
+                    {
+                        // Overwrite the hedge/treasure slot in place with grass
+                        // without touching `free_entities`.
+                        let was_treasure = matches!(
+                            self.entities[id.slot].value.as_ref().unwrap().kind,
+                            Kind::Treasure { .. }
+                        );
+                        if was_treasure && self.maze_treasure.is_some_and(|(_, _, pos)| pos == p) {
+                            self.maze_treasure = None;
+                        }
+                        let new_gen = self.entities[id.slot].generation.wrapping_add(1);
+                        self.entities[id.slot].generation = new_gen;
+                        let new_id = EntityId {
+                            slot: id.slot,
+                            generation: new_gen,
+                        };
+                        let (orientation, goo_index, companion, sample) = if let (
+                            crate::streams::RandomStream::Crypto(various),
+                            crate::streams::RandomStream::Crypto(poly),
+                        ) =
+                            (&mut self.random.various, &mut self.random.poly)
+                        {
+                            let orientation = if random_rotation {
+                                Direction::ALL[various.below(4).map_err(stream_error)? as usize]
+                            } else {
+                                Direction::South
+                            };
+                            let goo_index = various.below(maximum).map_err(stream_error)?;
+                            let companion = if can_have_companion {
+                                let offset = loop {
+                                    let offset = Position::new(
+                                        poly.between(-3, 4).map_err(stream_error)?,
+                                        poly.between(-3, 4).map_err(stream_error)?,
+                                    );
+                                    let target = self
+                                        .size
+                                        .wrap(Position::new(p.x + offset.x, p.y + offset.y));
+                                    if self.size.height == 1
+                                        || (target != p && offset.x.abs() + offset.y.abs() <= 3)
+                                    {
+                                        break offset;
+                                    }
+                                };
+                                let target = self
+                                    .size
+                                    .wrap(Position::new(p.x + offset.x, p.y + offset.y));
+                                let pick = loop {
+                                    let q = choices[poly.below(4).map_err(stream_error)? as usize];
+                                    if q != grass_id {
+                                        break q;
+                                    }
+                                };
+                                Some((pick, target))
+                            } else {
+                                None
+                            };
+                            let sample = various.next_double().map_err(stream_error)?;
+                            (orientation, goo_index, companion, sample)
+                        } else {
+                            let orientation = if random_rotation {
+                                Direction::ALL
+                                    [self.random.various.below(4).map_err(stream_error)? as usize]
+                            } else {
+                                Direction::South
+                            };
+                            let goo_index =
+                                self.random.various.below(maximum).map_err(stream_error)?;
+                            let companion = if can_have_companion {
+                                let offset = loop {
+                                    let offset = Position::new(
+                                        self.random.poly.between(-3, 4).map_err(stream_error)?,
+                                        self.random.poly.between(-3, 4).map_err(stream_error)?,
+                                    );
+                                    let target = self
+                                        .size
+                                        .wrap(Position::new(p.x + offset.x, p.y + offset.y));
+                                    if self.size.height == 1
+                                        || (target != p && offset.x.abs() + offset.y.abs() <= 3)
+                                    {
+                                        break offset;
+                                    }
+                                };
+                                let target = self
+                                    .size
+                                    .wrap(Position::new(p.x + offset.x, p.y + offset.y));
+                                let pick = loop {
+                                    let q = choices
+                                        [self.random.poly.below(4).map_err(stream_error)? as usize];
+                                    if q != grass_id {
+                                        break q;
+                                    }
+                                };
+                                Some((pick, target))
+                            } else {
+                                None
+                            };
+                            let sample = self.random.various.next_double().map_err(stream_error)?;
+                            (orientation, goo_index, companion, sample)
+                        };
+                        let factor = 1.0 / (1.0 + self.cells[cell_idx].water * 4.0);
+                        let mut growth = crate::crops::Growth {
+                            goo_index,
+                            ..Default::default()
+                        };
+                        let immediate = growth.restart(
+                            sample,
+                            dev,
+                            mean,
+                            factor,
+                            &mut self.clock,
+                            Event::Grow(new_id),
+                        );
+                        self.entities[id.slot].value = Some(Entity {
+                            id: new_id,
+                            def_id: grass_id,
+                            position: p,
+                            depth: 0,
+                            orientation,
+                            growth: Some(growth),
+                            companion,
+                            kind: Kind::Generic,
+                            removed: false,
+                            pending_timers: u32::from(!immediate),
+                        });
+                        self.cells[cell_idx].entity = Some(new_id);
+                        if immediate {
+                            self.fully_grown(new_id)?;
+                        }
+                        continue;
+                    }
+                    let slot_val = self.entities[id.slot].value.take().unwrap();
+                    self.cells[cell_idx].entity = None;
+                    self.free_entities.push(id.slot);
+                    if matches!(slot_val.kind, Kind::Treasure { .. })
+                        && self.maze_treasure.is_some_and(|(_, _, pos)| pos == p)
+                    {
+                        self.maze_treasure = None;
+                    }
+                    let has_live_reposition = matches!(
+                        slot_val.kind,
+                        Kind::Treasure {
+                            repositioning: true,
+                            ..
+                        }
+                    );
+                    let count = slot_val.pending_timers as usize;
+                    if count > 0 && (has_live_reposition || !self.unbounded_goal) {
+                        self.retired.insert(id, (slot_val, count));
+                    }
+                    let cell = &self.cells[cell_idx];
+                    if cell.depth == 0
+                        && cell.ground == "grassland"
+                        && grass_max_h == Some(cell.hardness)
+                    {
+                        self.plant_grass_empty(cell_idx, p)?;
+                    } else {
+                        self.ensure_surface_ground(p)?;
+                        if self.cells[cell_idx].ground == "grassland" {
+                            self.set_entity_by_id(p, self.ids.grass)?;
+                        }
+                    }
+                } else {
                     self.entity_mut(id).unwrap().removed = true;
                     self.remove_entity(p, true)?;
                 }
@@ -2919,9 +3245,10 @@ impl World {
         }
         let mut scratch = std::mem::take(&mut self.maze_scratch);
         scratch.walls.clear();
-        scratch.walls.resize((size * size) as usize, None);
+        scratch.walls.resize((size * size) as usize, 0);
         let start = self.random.maze.below(size * size).map_err(stream_error)? as usize;
-        scratch.walls[start] = Some([true; 4]);
+        const ALL_WALLS: u8 = 0x1F; // bit 4 = visited, bits 0..=3 = N,E,S,W walls
+        scratch.walls[start] = ALL_WALLS;
         scratch.stack.clear();
         scratch.stack.push((
             start,
@@ -2930,26 +3257,23 @@ impl World {
         scratch.dead_ends.clear();
         let mut previous_dead = false;
         while let Some(&(current, p)) = scratch.stack.last() {
-            let mut draws = [0; 4];
-            for draw in &mut draws {
-                *draw = self.random.maze.next_i32().map_err(stream_error)?;
-            }
+            let draws = self.random.maze.next_i32_x4().map_err(stream_error)?;
+            let mut pushed = false;
             for direction in maze_order(draws) {
                 let neighbor = p.offset(direction);
                 if neighbor.x >= 0 && neighbor.y >= 0 && neighbor.x < size && neighbor.y < size {
                     let index = (neighbor.x + size * neighbor.y) as usize;
-                    if scratch.walls[index].is_none() {
+                    if scratch.walls[index] == 0 {
                         scratch.stack.push((index, neighbor));
-                        let mut value = [true; 4];
-                        value[direction.reverse() as usize] = false;
-                        scratch.walls[index] = Some(value);
-                        scratch.walls[current].as_mut().unwrap()[direction as usize] = false;
+                        scratch.walls[index] = ALL_WALLS & !(1 << (direction.reverse() as u8));
+                        scratch.walls[current] &= !(1 << (direction as u8));
                         previous_dead = false;
+                        pushed = true;
                         break;
                     }
                 }
             }
-            if scratch.stack.last().map(|top| top.0) == Some(current) {
+            if !pushed {
                 scratch.stack.pop();
                 if !previous_dead {
                     scratch.dead_ends.push(current);
@@ -2964,37 +3288,129 @@ impl World {
             .map_err(stream_error)? as usize];
         let hedge_id = self.ids.hedge;
         let treasure_id = self.ids.treasure;
+        let hedge_fast = {
+            let hd = &self.catalogue.entity_defs[hedge_id as usize];
+            let td = &self.catalogue.entity_defs[treasure_id as usize];
+            hd.class == EntityClass::Hedge
+                && !hd.random_rotation
+                && td.class == EntityClass::Treasure
+                && !td.random_rotation
+        };
+        let fast_ground = hedge_fast
+            && !self.underground.generation.enabled
+            && self.underground.chunk(0).is_some()
+            && self.grassland.as_ref().is_some_and(|g| {
+                self.non_zero_depth_cells == 0 && g.max_hardness == self.cells[0].hardness
+            });
+        let grass_max_h = self.grassland.as_ref().map(|g| g.max_hardness);
         for x in 0..size {
             for y in 0..size {
                 let position = Position::new(x + corner.x, y + corner.y);
-                let depth = self.at(position).depth;
-                self.set_mining_ground(
-                    crate::underground::Point::new(position.x, position.y, depth),
-                    "grassland",
-                    None,
-                )?;
+                let cell_idx = self.size.index(position);
+                let depth = self.cells[cell_idx].depth;
+                let skip_ground = fast_ground
+                    && depth == 0
+                    && self.cells[cell_idx].ground == "grassland"
+                    && grass_max_h == Some(self.cells[cell_idx].hardness);
+                if !skip_ground {
+                    self.set_mining_ground(
+                        crate::underground::Point::new(position.x, position.y, depth),
+                        "grassland",
+                        None,
+                    )?;
+                }
                 let is_treasure = (x + size * y) as usize == treasure;
-                let entity = self
-                    .set_entity_by_id(position, if is_treasure { treasure_id } else { hedge_id })?;
-                let walls = scratch.walls[(x + size * y) as usize].unwrap();
-                let kind = if is_treasure {
-                    self.maze_treasure = Some((corner, size, position));
-                    Kind::Treasure {
-                        walls,
-                        corner,
-                        size,
-                        factor: 1,
-                        next: self.choose_treasure_position(position, corner, size)?,
-                        repositioning: false,
-                    }
-                } else {
-                    Kind::Hedge {
-                        walls,
-                        corner,
-                        size,
+                let bits = scratch.walls[(x + size * y) as usize];
+                let walls = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0];
+                let can_fast_place = skip_ground && {
+                    if let Some(old_id) = self.cells[cell_idx].entity {
+                        self.entities[old_id.slot]
+                            .value
+                            .as_ref()
+                            .filter(|_| self.entities[old_id.slot].generation == old_id.generation)
+                            .is_some_and(|e| matches!(e.kind, Kind::Generic) && self.unbounded_goal)
+                    } else {
+                        self.unbounded_goal
                     }
                 };
-                self.allocated_mut(entity).kind = kind;
+                if can_fast_place {
+                    let old_slot = if let Some(old_id) = self.cells[cell_idx].entity.take() {
+                        let mut old = self.entities[old_id.slot].value.take().unwrap();
+                        if let Some(growth) = old.growth.as_mut() {
+                            growth.stop(&mut self.clock);
+                        }
+                        self.entities[old_id.slot].generation =
+                            self.entities[old_id.slot].generation.wrapping_add(1);
+                        old_id.slot
+                    } else if let Some(slot) = self.free_entities.pop() {
+                        self.entities[slot].generation =
+                            self.entities[slot].generation.wrapping_add(1);
+                        slot
+                    } else {
+                        self.entities.push(EntitySlot {
+                            generation: 0,
+                            value: None,
+                        });
+                        self.entities.len() - 1
+                    };
+                    let id = EntityId {
+                        slot: old_slot,
+                        generation: self.entities[old_slot].generation,
+                    };
+                    let kind = if is_treasure {
+                        self.maze_treasure = Some((corner, size, position));
+                        Kind::Treasure {
+                            walls,
+                            corner,
+                            size,
+                            factor: 1,
+                            next: self.choose_treasure_position(position, corner, size)?,
+                            repositioning: false,
+                        }
+                    } else {
+                        Kind::Hedge {
+                            walls,
+                            corner,
+                            size,
+                        }
+                    };
+                    self.entities[old_slot].value = Some(Entity {
+                        id,
+                        def_id: if is_treasure { treasure_id } else { hedge_id },
+                        position,
+                        depth,
+                        orientation: Direction::South,
+                        growth: None,
+                        companion: None,
+                        kind,
+                        removed: false,
+                        pending_timers: 0,
+                    });
+                    self.cells[cell_idx].entity = Some(id);
+                } else {
+                    let entity = self.set_entity_by_id(
+                        position,
+                        if is_treasure { treasure_id } else { hedge_id },
+                    )?;
+                    let kind = if is_treasure {
+                        self.maze_treasure = Some((corner, size, position));
+                        Kind::Treasure {
+                            walls,
+                            corner,
+                            size,
+                            factor: 1,
+                            next: self.choose_treasure_position(position, corner, size)?,
+                            repositioning: false,
+                        }
+                    } else {
+                        Kind::Hedge {
+                            walls,
+                            corner,
+                            size,
+                        }
+                    };
+                    self.allocated_mut(entity).kind = kind;
+                }
             }
         }
         self.maze_scratch = scratch;
@@ -3439,6 +3855,24 @@ impl World {
             weird_item: catalogue.item_id("weird_substance").ok(),
             cactus_item: catalogue.item_id("cactus").ok(),
             bone_item: catalogue.item_id("bone").ok(),
+            block_item: catalogue.item_id("block").ok(),
+            dynamite_item: catalogue.item_id("dynamite").ok(),
+            do_caveins: catalogue
+                .design
+                .object("caveIn")
+                .and_then(|c| c.boolean("doCaveins"))
+                .ok(),
+            cave_in_eight: catalogue
+                .design
+                .object("caveIn")
+                .and_then(|c| c.integer("neighborsInStabilityPropagation"))
+                .map(|v| v == 1)
+                .ok(),
+            allow_wrapping_dig: catalogue
+                .design
+                .object("caveIn")
+                .and_then(|c| c.boolean("allowWrappingDigAndMeasure"))
+                .ok(),
             polyculture_unlock: catalogue.unlocks.get("polyculture").map(|u| u.id),
             watering_unlock: catalogue.unlocks.get("watering").map(|u| u.id),
             fertilizer_unlock: catalogue.unlocks.get("fertilizer").map(|u| u.id),
@@ -3508,6 +3942,7 @@ impl World {
             retired: Default::default(),
             unbounded_goal: false,
             non_zero_depth_cells: 0,
+            wet_cells: 0,
             snake_occupied_count: 0,
             sunflower_petals: [0; 32],
             sunflower_overflow: BTreeMap::new(),
@@ -3610,6 +4045,7 @@ impl World {
     }
     pub fn set_unbounded_goal(&mut self, value: bool) {
         self.unbounded_goal = value;
+        self.clock.set_defer_enabled(value);
     }
     /// Recounts the dug cells after cells change other than through
     /// `set_cell_depth`.
@@ -3859,19 +4295,33 @@ impl World {
     fn apply_event(&mut self, event: Event) -> Result<()> {
         match event {
             Event::WaterDecay => {
-                // One draw per cell in order; a cell that draws below 0.1
-                // loses water before the next cell draws.
-                let mut index = 0;
-                while let Some(skipped) = self
-                    .random
-                    .various
-                    .first_below(self.cells.len() - index, 0.1)
-                    .map_err(stream_error)?
-                {
-                    index += skipped;
-                    let p = self.cells[index].position;
-                    self.set_water(p, self.cells[index].water * 0.99)?;
-                    index += 1;
+                let count = self.cells.len();
+                if self.wet_cells == 0 {
+                    debug_assert!(self.cells.iter().all(|c| c.water == 0.0));
+                    self.random
+                        .various
+                        .skip_draws(count)
+                        .map_err(stream_error)?;
+                } else {
+                    const WATER_DECAY_LIMIT: i32 = 214_748_365;
+                    debug_assert_eq!(WATER_DECAY_LIMIT, streams::RandomStream::limit_below(0.1));
+                    // One draw per cell in order; a cell that draws below 0.1
+                    // loses water before the next cell draws.
+                    let mut index = 0;
+                    while let Some(skipped) = self
+                        .random
+                        .various
+                        .first_below_limit(count - index, WATER_DECAY_LIMIT)
+                        .map_err(stream_error)?
+                    {
+                        index += skipped;
+                        let water = self.cells[index].water;
+                        if water != 0.0 {
+                            let p = self.cells[index].position;
+                            self.set_water(p, water * 0.99)?;
+                        }
+                        index += 1;
+                    }
                 }
                 self.clock
                     .schedule(Event::WaterDecay, Duration::from_seconds(0.1));
@@ -3956,6 +4406,7 @@ impl World {
             }
         }
         self.count_non_zero_depths();
+        self.wet_cells = self.cells.iter().filter(|c| c.water != 0.0).count();
         self.pumpkin_grid.reset(self.size.height);
         self.clear_grid()
     }
@@ -3996,6 +4447,13 @@ impl World {
         } else {
             volume
         };
+        if (old != 0.0) != (volume != 0.0) {
+            if volume != 0.0 {
+                self.wet_cells += 1;
+            } else {
+                self.wet_cells -= 1;
+            }
+        }
         self.at_mut(position).water = volume;
         if old != volume
             && let Some(id) = self.at(position).entity

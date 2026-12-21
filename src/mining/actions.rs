@@ -1,6 +1,5 @@
 use super::*;
 use crate::{
-    stock::Stock,
     surface::{Outcome, Value, World},
     world::Direction,
 };
@@ -61,9 +60,9 @@ impl World {
                     .get(&name)
                     .ok_or_else(|| Error("unknown_ground".into()))?;
                 let block = self
-                    .catalogue
-                    .item_id("block")
-                    .map_err(|e| Error(e.to_string()))?;
+                    .ids
+                    .block_item
+                    .ok_or_else(|| Error("unknown_item:block".into()))?;
                 if !definition.allowed_to_place_manually || !self.stock.contains_item(block, 1.0) {
                     Value::Bool(false)
                 } else {
@@ -106,15 +105,17 @@ impl World {
                         #[cfg(feature = "ordinary-farm")]
                         let maximum_before = self.underground.maximum_uncovered_depth;
                         self.begin_mining_dig(drone, target, &ground, &mut operations)?;
-                        let cave = self
-                            .catalogue
-                            .design
-                            .object("caveIn")
-                            .map_err(|e| Error(e.to_string()))?;
-                        if cave
-                            .boolean("doCaveins")
-                            .map_err(|e| Error(e.to_string()))?
-                        {
+                        let do_caveins = match self.ids.do_caveins {
+                            Some(value) => value,
+                            None => self
+                                .catalogue
+                                .design
+                                .object("caveIn")
+                                .map_err(|e| Error(e.to_string()))?
+                                .boolean("doCaveins")
+                                .map_err(|e| Error(e.to_string()))?,
+                        };
+                        if do_caveins {
                             self.clear_mining_with_caveins(target, depth)?;
                         } else {
                             self.clear_mining_ground(target, depth)?;
@@ -132,11 +133,11 @@ impl World {
                             }
                         }
                         let next = Point::new(target.x, target.y, depth);
-                        let ground = self.mining_ground(next)?;
-                        if matches!(
-                            ground.definition.as_deref(),
+                        let is_pyramid_block = matches!(
+                            self.mining_ground_ref(next)?.definition.as_deref(),
                             Some("sand" | "block_red" | "block_green" | "block_blue")
-                        ) {
+                        );
+                        if is_pyramid_block {
                             self.complete_mining_pyramid(next)?;
                         }
                     }
@@ -168,21 +169,17 @@ impl World {
             return Ok(p);
         };
         let target = p.offset(direction);
-        let cave = self
-            .catalogue
-            .design
-            .object("caveIn")
-            .map_err(|e| Error(e.to_string()))?;
-        Ok(
-            if cave
-                .boolean("allowWrappingDigAndMeasure")
+        let wrap = match self.ids.allow_wrapping_dig {
+            Some(value) => value,
+            None => self
+                .catalogue
+                .design
+                .object("caveIn")
                 .map_err(|e| Error(e.to_string()))?
-            {
-                self.size.wrap(target)
-            } else {
-                target
-            },
-        )
+                .boolean("allowWrappingDigAndMeasure")
+                .map_err(|e| Error(e.to_string()))?,
+        };
+        Ok(if wrap { self.size.wrap(target) } else { target })
     }
     pub fn mining_place_min_depth(&self) -> Result<i32> {
         let fields = self
@@ -228,35 +225,44 @@ impl World {
         ground: &Ground,
         ops: &mut f64,
     ) -> Result<()> {
-        let definition = ground
-            .definition
-            .as_deref()
-            .and_then(|n| self.catalogue.grounds.get(n))
-            .ok_or_else(|| Error("NullReferenceException".into()))?
-            .clone();
-        let mut drops = Stock::empty(self.stock.items.len());
-        if let Some(item) = if matches!(
-            ground.variant,
-            Variant::TreasureCleared | Variant::TreasureBroken
-        ) {
-            Some(0)
-        } else {
-            definition.drop_item
-        } {
-            let level = self.num_unlocked(&definition.yield_upgrade);
-            let multiplier = if definition.yield_upgrade.is_empty() {
-                1
+        let (drop_pair, controller_kind) = {
+            let definition = ground
+                .definition
+                .as_deref()
+                .and_then(|n| self.catalogue.grounds.get(n))
+                .ok_or_else(|| Error("NullReferenceException".into()))?;
+            let pair = if let Some(item) = if matches!(
+                ground.variant,
+                Variant::TreasureCleared | Variant::TreasureBroken
+            ) {
+                Some(0)
             } else {
-                1_i32
-                    .wrapping_shl(if definition.yield_upgrade == "ore_boost" {
-                        level
-                    } else {
-                        level.wrapping_sub(1)
-                    } as u32)
-                    .max(1)
+                definition.drop_item
+            } {
+                let level = self.num_unlocked(&definition.yield_upgrade);
+                let multiplier = if definition.yield_upgrade.is_empty() {
+                    1
+                } else {
+                    1_i32
+                        .wrapping_shl(if definition.yield_upgrade == "ore_boost" {
+                            level
+                        } else {
+                            level.wrapping_sub(1)
+                        } as u32)
+                        .max(1)
+                };
+                Some((item, definition.drop_amount * multiplier as f64))
+            } else {
+                None
             };
-            drops.items[item] = definition.drop_amount * multiplier as f64;
-        }
+            let kind = match definition.controller.as_str() {
+                "Sweeper" => 1u8,
+                "TreasureMap" | "Mushroom" | "Pyramid" | "" | "Pumpkin" => 0u8,
+                other => return Err(Error(format!("unknown_ground_controller:{other}"))),
+            };
+            (pair, kind)
+        };
+        let mut drop_pair = drop_pair;
         if self
             .at(p)
             .entity
@@ -264,7 +270,7 @@ impl World {
             .is_some_and(|e| self.entity_def(e).name == "dynamite")
         {
             *ops = self.action_ops.min(*ops);
-            drops.items.fill(0.0);
+            drop_pair = None;
             let energy = self.mining_explosion_energy()?;
             self.explode_mining(
                 Point::new(p.x, p.y, self.at(p).depth),
@@ -273,10 +279,8 @@ impl World {
                 false,
             )?;
         }
-        match definition.controller.as_str() {
-            "Sweeper" => self.sweeper_on_dig(drone, p)?,
-            "TreasureMap" | "Mushroom" | "Pyramid" | "" | "Pumpkin" => (),
-            other => return Err(Error(format!("unknown_ground_controller:{other}"))),
+        if controller_kind == 1 {
+            self.sweeper_on_dig(drone, p)?;
         }
         let depth = self.at(self.drones[drone].as_ref().unwrap().position).depth;
         let end = self.clock.now + self.op_duration * (*ops);
@@ -296,9 +300,9 @@ impl World {
         }
         if self.drones[drone].as_ref().unwrap().hat == "explosive_drill" {
             let item = self
-                .catalogue
-                .item_id("dynamite")
-                .map_err(|e| Error(e.to_string()))?;
+                .ids
+                .dynamite_item
+                .ok_or_else(|| Error("unknown_item:dynamite".into()))?;
             if self.stock.remove_item(item, 1.0) {
                 let energy = self.mining_explosion_energy()?;
                 self.explode_mining(
@@ -314,15 +318,19 @@ impl World {
         }
         #[cfg(feature = "ordinary-farm")]
         let petrified = if ground.is("petrified_pumpkin") {
-            self.catalogue
-                .item_id("pumpkin")
-                .ok()
-                .map(|id| drops.items[id])
-                .filter(|&n| n > 0.0)
+            self.catalogue.item_id("pumpkin").ok().and_then(|id| {
+                drop_pair
+                    .filter(|(i, n)| *i == id && *n > 0.0)
+                    .map(|(_, n)| n)
+            })
         } else {
             None
         };
-        self.collect(drops)?;
+        if let Some((item, amount)) = drop_pair
+            && amount != 0.0
+        {
+            self.collect_single(item, amount)?;
+        }
         #[cfg(feature = "ordinary-farm")]
         if let Some(amount) = petrified {
             self.controller_events
@@ -336,21 +344,23 @@ impl World {
         p: Position,
         ground: &Ground,
     ) -> Result<()> {
-        let controller = ground
+        let controller = match ground
             .definition
             .as_deref()
             .and_then(|n| self.catalogue.grounds.get(n))
-            .map(|d| d.controller.clone())
-            .unwrap_or_default();
-        match controller.as_str() {
-            "Sweeper" => {
-                let above = self.mining_ground(Point::new(p.x, p.y, self.at(p).depth - 1))?;
-                if is_mine(&above) {
-                    self.set_entity(p, "dynamite")?;
-                }
+            .map(|d| d.controller.as_str())
+        {
+            Some("Sweeper") => 1u8,
+            Some("TreasureMap") => 2u8,
+            _ => 0u8,
+        };
+        if controller == 1 {
+            let above = self.mining_ground_ref(Point::new(p.x, p.y, self.at(p).depth - 1))?;
+            if is_mine(above) {
+                self.set_entity(p, "dynamite")?;
             }
-            "TreasureMap" => self.map_after_mining_dig(drone, p)?,
-            _ => (),
+        } else if controller == 2 {
+            self.map_after_mining_dig(drone, p)?;
         }
         Ok(())
     }
