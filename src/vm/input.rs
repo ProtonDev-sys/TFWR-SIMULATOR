@@ -47,9 +47,8 @@ fn bits(map: &Map<String, Json>) -> Result<f64> {
     if raw.len() != 16 || !raw.bytes().all(|c| c.is_ascii_hexdigit()) {
         return Err(invalid());
     }
-    Ok(f64::from_bits(
-        u64::from_str_radix(raw, 16).map_err(|_| invalid())?,
-    ))
+    let bits = u64::from_str_radix(raw, 16).map_err(|_| invalid())?;
+    Ok(Value::canonical(f64::from_bits(bits)))
 }
 fn number(value: &Json) -> Result<f64> {
     match value {
@@ -162,8 +161,11 @@ impl<'a, H: Host> Decoder<'a, '_, H> {
                         }
                         "resource" => {
                             fields(map, &["$type", "bag", "name"])?;
-                            self.host
-                                .resource_value(text(map, "bag")?, text(map, "name")?)?;
+                            self.host.resource_value(
+                                text(map, "bag")?,
+                                text(map, "name")?,
+                                self.heap,
+                            )?;
                         }
                         "range" => {
                             fields(map, &["$type", "start", "end", "step"])?;
@@ -286,9 +288,11 @@ impl<'a, H: Host> Decoder<'a, '_, H> {
                         "number" => Value::Number(bits(map)?),
                         "string" => self.heap.text(units(map)?),
                         "direction" => direction(map)?,
-                        "resource" => self
-                            .host
-                            .resource_value(text(map, "bag")?, text(map, "name")?)?,
+                        "resource" => self.host.resource_value(
+                            text(map, "bag")?,
+                            text(map, "name")?,
+                            self.heap,
+                        )?,
                         "range" => self.heap.range(
                             map.get("start").map(number).transpose()?.unwrap_or(0.0),
                             number(&map["end"])?,

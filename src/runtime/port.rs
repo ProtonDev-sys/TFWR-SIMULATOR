@@ -6,7 +6,7 @@ use crate::{
     numeric::{Duration, mono_i32},
     random::MonoRandom,
     surface::{self, Action, Advance, World},
-    value::{Heap, Value},
+    value::{Heap, Is, Value},
     vm::{Host, Location, Request, Thread, Vm},
     world::Direction,
 };
@@ -248,7 +248,7 @@ impl SchedulerWorld for World {
         let (number, operations) = match request.code {
             builtin::GET_TIME => (self.clock.now.seconds(), 0.0),
             builtin::NUM_ITEMS => {
-                let Value::Resource { index, .. } = *request.arguments.first()? else {
+                let Is::Resource { index, .. } = request.arguments.first()?.kind() else {
                     return None;
                 };
                 (*self.stock.items.get(index as usize)?, self.operation_ops)
@@ -488,8 +488,8 @@ impl World {
             .ok_or_else(|| "invalid catalogue index".into())
     }
     pub(crate) fn action_request(&self, code: u16, args: &[Value]) -> Result<Action, String> {
-        let direction = || match args.first() {
-            Some(Value::Direction(value)) => Ok(Direction::ALL[*value as usize]),
+        let direction = || match args.first().map(|value| value.kind()) {
+            Some(Is::Direction(value)) => Ok(Direction::ALL[value as usize]),
             _ => Err("expected direction".to_string()),
         };
         let optional = || {
@@ -520,7 +520,7 @@ impl World {
             builtin::GET_GROUND_TYPE => Action::GetGround(optional()?),
             builtin::GET_WATER => Action::GetWater,
             builtin::USE_ITEM => {
-                let Value::Resource { index, .. } = args[0] else {
+                let Is::Resource { index, .. } = args[0].kind() else {
                     return Err("expected item".into());
                 };
                 Action::UseItem {
@@ -529,13 +529,13 @@ impl World {
                 }
             }
             builtin::NUM_ITEMS => {
-                let Value::Resource { index, .. } = args[0] else {
+                let Is::Resource { index, .. } = args[0].kind() else {
                     return Err("expected item".into());
                 };
                 Action::NumItems(index as usize)
             }
             builtin::GET_COST => {
-                if matches!(args[0], Value::Resource { category: 3, .. }) {
+                if matches!(args[0].kind(), Is::Resource { category: 3, .. }) {
                     Action::UnlockCost {
                         name: self.resource_name(args[0])?,
                         level: if args.len() > 1 {
@@ -576,8 +576,8 @@ impl World {
         policy: EffectPolicy,
     ) -> Result<crate::mining::Action, String> {
         use crate::mining::Action as Mining;
-        let direction = || match args.first() {
-            Some(Value::Direction(value)) => Ok(Direction::ALL[*value as usize]),
+        let direction = || match args.first().map(|value| value.kind()) {
+            Some(Is::Direction(value)) => Ok(Direction::ALL[value as usize]),
             _ => Err("expected direction".to_string()),
         };
         let optional = || {
@@ -642,22 +642,16 @@ impl World {
             surface::Value::Number(value) => Value::Number(value),
             surface::Value::Direction(value) => Value::Direction(value),
             surface::Value::Text(value) => heap.string(&value),
-            surface::Value::Entity(index) => Value::Resource {
-                category: 1,
-                index: index as u32,
-            },
+            surface::Value::Entity(index) => Value::Resource(1, index as u32),
             surface::Value::Ground(name, variant) => {
-                Value::ground(self.catalogue.grounds[&name].id as u32, variant, &name)
+                heap.ground(self.catalogue.grounds[&name].id as u32, variant, &name)
             }
             surface::Value::Position(position) => heap.tuple(vec![
                 Value::Number(position.x as f64),
                 Value::Number(position.y as f64),
             ]),
             surface::Value::Companion(index, position) => {
-                let entity = Value::Resource {
-                    category: 1,
-                    index: index as u32,
-                };
+                let entity = Value::Resource(1, index as u32);
                 let position = heap.tuple(vec![
                     Value::Number(position.x as f64),
                     Value::Number(position.y as f64),
@@ -669,10 +663,7 @@ impl World {
                 for id in stock.ids() {
                     heap.dict_insert(
                         dict,
-                        Value::Resource {
-                            category: 0,
-                            index: id as u32,
-                        },
+                        Value::Resource(0, id as u32),
                         Value::Number(stock.items[id]),
                     )
                     .map_err(|error| format!("cost dictionary: {error:?}"))?;

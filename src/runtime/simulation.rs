@@ -5,7 +5,7 @@ use crate::{
     numeric::mono_i32,
     stock::Stock,
     surface::World,
-    value::{Heap, ObjId, Object, Value, ValueError},
+    value::{Heap, Is, ObjId, Object, Value, ValueError},
 };
 use serde_json::{Map, Value as Json, json};
 use std::collections::HashSet;
@@ -130,7 +130,7 @@ fn encode(
         return Err("simulation global exceeds graph depth".into());
     }
     if let Some((category, index)) = value.resource() {
-        if matches!(value,Value::Ground{variant,..} if variant!=0) {
+        if matches!(value.kind(), Is::Ground { variant, .. } if variant != 0) {
             return Err("unsupported simulation ground variant".into());
         }
         let c = &world.catalogue;
@@ -149,11 +149,11 @@ fn encode(
     if let Some(s) = heap.string_view(value) {
         return Ok(json!({"$type":"string","units":s.as_slice()}));
     }
-    match value {
-        Value::None => return Ok(Json::Null),
-        Value::Number(n) => return Ok(number(n)),
-        Value::Bool(b) => return Ok(Json::Bool(b)),
-        Value::Direction(index) => return Ok(json!({"$type":"direction","index":index})),
+    match value.kind() {
+        Is::None => return Ok(Json::Null),
+        Is::Number(n) => return Ok(number(n)),
+        Is::Bool(b) => return Ok(Json::Bool(b)),
+        Is::Direction(index) => return Ok(json!({"$type":"direction","index":index})),
         _ => {}
     }
     let id = value.object().ok_or("unsupported simulation global")?;

@@ -6,7 +6,7 @@ use crate::{
     parse,
     random::MonoRandom,
     value::{
-        self, Collation, Function, Heap, Implementation, Object, StoreId, Value, ValueError,
+        self, Collation, Function, Heap, Implementation, Is, Object, StoreId, Value, ValueError,
         ValueFormatter, ValueIterator,
     },
 };
@@ -74,7 +74,7 @@ pub trait Host: Collation + ValueFormatter {
     fn tap_charge(&mut self, _drone: usize) -> Result<Option<f64>> {
         Ok(None)
     }
-    fn resource_value(&self, bag: &str, name: &str) -> Result<Value>;
+    fn resource_value(&self, bag: &str, name: &str, heap: &mut Heap) -> Result<Value>;
     fn constant_bag(&self, name: &str, heap: &mut Heap) -> Result<Value>;
     fn pow(&self, left: f64, right: f64) -> Result<f64>;
     fn output(&mut self, text: &[u16]) -> Result<()>;
@@ -1212,7 +1212,7 @@ impl Vm {
                 let name = name.clone();
                 host.constant_bag(&name, &mut self.heap)?
             }
-            Literal::Resource { bag, name } => host.resource_value(bag, name)?,
+            Literal::Resource { bag, name } => host.resource_value(bag, name, &mut self.heap)?,
         };
         self.codes[origin].literals[slot] = value;
         Ok(value)
@@ -1383,7 +1383,7 @@ for i in range(3):
         fn tap_charge(&mut self, _: usize) -> Result<Option<f64>> {
             Ok(self.tap_ops)
         }
-        fn resource_value(&self, _: &str, _: &str) -> Result<Value> {
+        fn resource_value(&self, _: &str, _: &str, _: &mut Heap) -> Result<Value> {
             Err(ValueError::new("unused_resource"))
         }
         fn constant_bag(&self, _: &str, _: &mut Heap) -> Result<Value> {

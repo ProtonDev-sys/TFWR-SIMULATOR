@@ -266,8 +266,10 @@ impl Engine {
         round: Round,
     ) -> Fallible<Reply> {
         match (code, arguments) {
-            (builtin::NUM_ITEMS, &[Value::Resource { category: 0, index }]) => {
-                if let Some(&amount) = self.world.stock.items.get(index as usize) {
+            (builtin::NUM_ITEMS, &[item]) => {
+                if let Is::Resource { category: 0, index } = item.kind()
+                    && let Some(&amount) = self.world.stock.items.get(index as usize)
+                {
                     return Ok(Reply::read(Value::Number(amount)));
                 }
             }

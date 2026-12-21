@@ -574,7 +574,7 @@ struct Lower<'a, H> {
     ops: Vec<Op>,
     zeros: Vec<u8>,
     constants: Vec<Value>,
-    constant_numbers: FxHashMap<(u8, u64), u16>,
+    constant_numbers: FxHashMap<u64, u16>,
     names: Vec<GlobalName>,
     name_numbers: FxHashMap<u32, u16>,
     operators: Vec<Operator>,
@@ -826,13 +826,15 @@ impl<'a, H: Host> Lower<'a, H> {
         }
     }
     /// The value of a literal that needs no heap object.
-    fn plain(&self, literal: &Literal) -> Option<Value> {
+    fn plain(&mut self, literal: &Literal) -> Option<Value> {
         Some(match literal {
             Literal::Number(number) => Value::Number(*number),
             Literal::Bool(truth) => Value::Bool(*truth),
             Literal::None => Value::None,
             Literal::Direction(direction) => Value::Direction(*direction),
-            Literal::Resource { bag, name } => self.host.resource_value(bag, name).ok()?,
+            Literal::Resource { bag, name } => {
+                self.host.resource_value(bag, name, self.heap).ok()?
+            }
             Literal::Text(_) | Literal::Bag(_) => return None,
         })
     }
@@ -941,20 +943,10 @@ impl<'a, H: Host> Lower<'a, H> {
         Ok(base)
     }
     fn constant(&mut self, value: Value) -> Lowered<u16> {
-        let key = match value {
-            Value::Null => (0, 0),
-            Value::None => (1, 0),
-            Value::Number(number) => (2, number.to_bits()),
-            Value::Bool(truth) => (3, u64::from(truth)),
-            Value::Direction(direction) => (4, u64::from(direction)),
-            Value::Resource { category, index } => {
-                (5, (u64::from(category) << 32) | u64::from(index))
-            }
-            Value::Ground { index, variant, .. } => {
-                (6, (u64::from(variant) << 32) | u64::from(index))
-            }
-            _ => return Err(Unsupported),
-        };
+        if matches!(value.kind(), Is::Object(_) | Is::Unassigned) {
+            return Err(Unsupported);
+        }
+        let key = value.word();
         let next = self.constants.len() as u16;
         let number = *self.constant_numbers.entry(key).or_insert(next);
         if number == next {

@@ -189,7 +189,7 @@ impl Vm {
         }
         macro_rules! call_arguments {
             ($node:expr) => {
-                let Some(Value::Bool(is_static)) = thread.stack.pop() else {
+                let Some(Is::Bool(is_static)) = thread.stack.pop().map(Value::kind) else {
                     unreachable!()
                 };
                 let value = thread.stack.pop().unwrap();
@@ -244,7 +244,7 @@ impl Vm {
                 let left = $left;
                 let right = thread.active.value;
                 // Plain numbers: the original arithmetic at one step.
-                let fast = if let (Value::Number(a), Value::Number(b)) = (left, right) {
+                let fast = if let (Is::Number(a), Is::Number(b)) = (left.kind(), right.kind()) {
                     match op {
                         Operator::Add => Some(a + b),
                         Operator::Sub => Some(a - b),
@@ -682,8 +682,8 @@ impl Vm {
                             (thread.stack[base + index], thread.stack[base + index + 1]);
                         let op = unit.comparisons[start as usize + index];
                         // Plain numbers: equality and ordering each add one step.
-                        let truth = match (left, right) {
-                            (Value::Number(a), Value::Number(b)) if steps <= 1000 => match op {
+                        let truth = match (left.kind(), right.kind()) {
+                            (Is::Number(a), Is::Number(b)) if steps <= 1000 => match op {
                                 Operator::Eq => Some(a == b),
                                 Operator::Ne => Some(a != b),
                                 Operator::Gt => Some(number_compare(a, b) > 0),
@@ -968,10 +968,10 @@ impl Vm {
                         Condition::Literal(value) => value,
                         Condition::Lazy(node) => check!(self.literal(module, node, host)),
                     };
-                    let truth = match value {
-                        Value::Bool(truth) => truth,
-                        Value::Number(number) => number != 0.0,
-                        Value::None => false,
+                    let truth = match value.kind() {
+                        Is::Bool(truth) => truth,
+                        Is::Number(number) => number != 0.0,
+                        Is::None => false,
                         _ => check!(self.heap.truth_with(value, self.error_forgot_call)),
                     };
                     pc = if truth { then } else { otherwise } as usize;
@@ -1048,8 +1048,8 @@ impl Vm {
                     charge!(0.0);
                 }
                 Op::ImportNext { node, depth } => {
-                    let index = match thread.stack.last() {
-                        Some(Value::Number(index)) => *index as usize,
+                    let index = match thread.stack.last().map(|top| top.kind()) {
+                        Some(Is::Number(index)) => index as usize,
                         _ => unreachable!(),
                     };
                     let Form::Import { modules, .. } =
@@ -1138,10 +1138,11 @@ impl Vm {
                             node: node as usize,
                         };
                         self.import_loaded(thread, location, loaded)?;
-                        let Some(Value::Number(index)) = thread.stack.last_mut() else {
+                        let Some(Is::Number(index)) = thread.stack.last().map(|top| top.kind())
+                        else {
                             unreachable!()
                         };
-                        *index += 1.0;
+                        *thread.stack.last_mut().unwrap() = Value::Number(index + 1.0);
                     }
                     resume_frame!();
                 }

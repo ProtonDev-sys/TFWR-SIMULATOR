@@ -168,7 +168,7 @@ impl Rounds {
             }
             while offsets != 0 {
                 let offset = (word * 64) as i32 + offsets.trailing_zeros() as i32;
-                let bit = offsets & offsets.wrapping_neg();
+                let bit = offsets.isolate_lowest_one();
                 offsets ^= bit;
                 for repeat in 0..=self.repeats {
                     let round = offset * REPEATS + repeat;

@@ -162,7 +162,7 @@ impl Vm {
                     return Err(ValueError::new("error_wrong_number_args"));
                 }
                 let units = if let Some(value) = arguments.first() {
-                    if matches!(value, Value::Null) {
+                    if matches!(*value, Value::Null) {
                         return Err(ValueError::new("error_wrong_args"));
                     }
                     self.heap.nice_string(*value, host)?
@@ -300,7 +300,7 @@ impl Vm {
                 .resource()
                 .is_some_and(|(actual, _)| actual == category)
         };
-        let direction = |value: Value| matches!(value, Value::Direction(_));
+        let direction = |value: Value| matches!(value.kind(), Is::Direction(_));
         match code {
             builtin::HARVEST
             | builtin::CAN_HARVEST
@@ -406,8 +406,8 @@ impl Vm {
             builtin::NUM_UNLOCKED => {
                 length(arguments, 1)?;
                 if !matches!(
-                    arguments[0],
-                    Value::Resource {
+                    arguments[0].kind(),
+                    Is::Resource {
                         category: 0 | 1 | 3 | 5,
                         ..
                     }
@@ -457,7 +457,7 @@ impl Vm {
                 let dict = matches!(self.heap.get(arguments[1]), Some(Object::Dict(_)));
                 while let Some(value) = self.heap.next(&mut iterator)? {
                     if dict {
-                        let Value::Resource { category: 3, index } = value else {
+                        let Is::Resource { category: 3, index } = value.kind() else {
                             return Err(ValueError::new("error_invalid_sim_unlocks"));
                         };
                         let _max = host.unlock_max_level(index)?;
@@ -472,7 +472,7 @@ impl Vm {
                         if values.len() != 2 {
                             return Err(ValueError::new("error_invalid_sim_unlocks"));
                         }
-                        let Value::Resource { category: 3, index } = values[0] else {
+                        let Is::Resource { category: 3, index } = values[0].kind() else {
                             return Err(ValueError::new("error_invalid_sim_unlocks"));
                         };
                         let max = host.unlock_max_level(index)?;

@@ -26,16 +26,16 @@ impl Heap {
                 }
             ));
         }
-        Ok(match value {
-            Value::Null => "Q".into(),
-            Value::None => "Z".into(),
-            Value::Number(number) => format!("N{:016X}", number.to_bits()),
-            Value::Bool(value) => format!("B{}", u8::from(value)),
-            Value::Direction(direction) => format!("D{direction}"),
-            Value::Unassigned => "U".into(),
-            Value::Resource { category, index } => format!("A{category}:{index}"),
-            Value::Ground { index, .. } => format!("A2:{index}"),
-            Value::Object(id) => {
+        Ok(match value.kind() {
+            Is::Null => "Q".into(),
+            Is::None => "Z".into(),
+            Is::Number(number) => format!("N{:016X}", number.to_bits()),
+            Is::Bool(value) => format!("B{}", u8::from(value)),
+            Is::Direction(direction) => format!("D{direction}"),
+            Is::Unassigned => "U".into(),
+            Is::Resource { category, index } => format!("A{category}:{index}"),
+            Is::Ground { index, .. } => format!("A2:{index}"),
+            Is::Object(id) => {
                 match self.get(value).unwrap() {
                     Object::Range(range) => {
                         let (a, b, c) = range.parameters();
@@ -127,7 +127,7 @@ impl Heap {
                     _ => unreachable!(),
                 }
             }
-            Value::Char(_) => unreachable!(),
+            Is::Char(_) => unreachable!(),
         })
     }
     pub fn nice_string(&self, value: Value, formatter: &impl ValueFormatter) -> Result<Vec<u16>> {
@@ -157,24 +157,24 @@ impl Heap {
             }
             return Ok(text);
         }
-        let simple = match value {
-            Value::Null | Value::None => "None".into(),
-            Value::Unassigned => "PyUnassigned".into(),
-            Value::Bool(value) => {
+        let simple = match value.kind() {
+            Is::Null | Is::None => "None".into(),
+            Is::Unassigned => "PyUnassigned".into(),
+            Is::Bool(value) => {
                 if value {
                     "True".into()
                 } else {
                     "False".into()
                 }
             }
-            Value::Number(value) => return formatter.number(value),
-            Value::Direction(value) => ["North", "East", "South", "West"]
+            Is::Number(value) => return formatter.number(value),
+            Is::Direction(value) => ["North", "East", "South", "West"]
                 .get(value as usize)
                 .unwrap_or(&"")
                 .to_string(),
-            Value::Resource { category, index } => return formatter.resource(category, index),
-            Value::Ground { index, .. } => return formatter.resource(2, index),
-            Value::Object(id) => match self.get(value).unwrap() {
+            Is::Resource { category, index } => return formatter.resource(category, index),
+            Is::Ground { index, .. } => return formatter.resource(2, index),
+            Is::Object(id) => match self.get(value).unwrap() {
                 Object::List(values) | Object::Tuple(values) => {
                     let list = matches!(self.get(value), Some(Object::List(_)));
                     if list {
@@ -238,7 +238,7 @@ impl Heap {
                 Object::Sequence(_) => "InternalPySequence".into(),
                 Object::Text(_) => unreachable!(),
             },
-            Value::Char(_) => unreachable!(),
+            Is::Char(_) => unreachable!(),
         };
         Ok(simple.encode_utf16().collect())
     }

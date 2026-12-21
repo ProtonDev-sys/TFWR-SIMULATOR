@@ -28,7 +28,7 @@ impl ValueFormatter for FixtureHost {
     }
 }
 impl Host for FixtureHost {
-    fn resource_value(&self, _: &str, _: &str) -> crate::value::Result<Value> {
+    fn resource_value(&self, _: &str, _: &str, _: &mut Heap) -> crate::value::Result<Value> {
         Err(ValueError::new("unsupported_fixture_resource"))
     }
     fn constant_bag(&self, name: &str, heap: &mut Heap) -> crate::value::Result<Value> {

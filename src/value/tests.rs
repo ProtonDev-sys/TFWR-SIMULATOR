@@ -171,7 +171,7 @@ fn ground_name_hash_and_managed_identity_tuple_hash_are_distinct() {
     // Original Core/Utils/Unity probe: 32 distinct GroundSO wrappers sharing one
     // objectName collapse as direct keys, but remain 32 tuple and nested keys.
     let mut heap = Heap::new();
-    let first = Value::ground(7, 0, "mushroom");
+    let first = heap.ground(7, 0, "mushroom");
     let first_tuple = heap.tuple(vec![first]);
     let first_nested = heap.tuple(vec![first_tuple]);
     let direct = heap.dict();
@@ -185,7 +185,7 @@ fn ground_name_hash_and_managed_identity_tuple_hash_are_distinct() {
     heap.dict_insert(nested, first_nested, Value::Number(1.))
         .unwrap();
     for variant in 0..32 {
-        let ground = Value::ground(7, variant, "mushroom");
+        let ground = heap.ground(7, variant, "mushroom");
         let tuple = heap.tuple(vec![ground]);
         let outer = heap.tuple(vec![tuple]);
         let mut steps = 0;
@@ -209,7 +209,7 @@ fn ground_name_hash_and_managed_identity_tuple_hash_are_distinct() {
     }
     assert_eq!(heap.count(direct_set).unwrap(), 1);
     assert_eq!(heap.count(tuple_set).unwrap(), 32);
-    assert_eq!(std::mem::size_of::<Value>(), 16);
+    assert_eq!(std::mem::size_of::<Value>(), 8);
 }
 
 /// What copying a table did before it was built in one pass: a new table,

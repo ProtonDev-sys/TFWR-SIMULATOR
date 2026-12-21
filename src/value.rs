@@ -52,8 +52,16 @@ pub struct ObjId(pub u32);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StoreId(pub u32);
 
+/// A script value in one word. Numbers are themselves; every other kind is a
+/// number no arithmetic produces, a NaN whose upper bits name the kind.
+///
+/// `==` compares the words: it is identity, not the script's equality.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Value(u64);
+
+/// What a `Value` is.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Value {
+pub enum Is {
     Null,
     None,
     Number(f64),
@@ -69,40 +77,152 @@ pub enum Value {
     Ground {
         index: u32,
         variant: u32,
-        name_hash: i32,
     },
     Object(ObjId),
     Unassigned,
 }
 
+/// Values from here on are not numbers. The processor's own NaN is below.
+const KINDS: u64 = 0xFFF9 << 48;
+const PLAIN: u64 = 0xFFF9 << 48;
+const CHAR: u64 = PLAIN | 1 << 32;
+const BOOL: u64 = 0xFFFA << 48;
+const NONE: u64 = 0xFFFB << 48;
+const DIRECTION: u64 = 0xFFFC << 48;
+const RESOURCE: u64 = 0xFFFD << 48;
+const GROUND: u64 = 0xFFFE << 48;
+const OBJECT: u64 = 0xFFFF << 48;
+
+/// Constructors are named after the kinds they make.
+#[allow(non_snake_case, non_upper_case_globals)]
 impl Value {
-    pub fn ground(index: u32, variant: u32, name: &str) -> Self {
-        Self::Ground {
-            index,
-            variant,
-            name_hash: string_hash_units(name.encode_utf16()),
+    pub const Null: Self = Self(PLAIN);
+    pub const None: Self = Self(NONE);
+    pub const Unassigned: Self = Self(PLAIN | 1);
+    /// `number` must be a result of arithmetic or go through `canonical`.
+    #[inline(always)]
+    pub fn Number(number: f64) -> Self {
+        debug_assert!(number.to_bits() < KINDS);
+        Self(number.to_bits())
+    }
+    #[inline(always)]
+    pub fn Bool(truth: bool) -> Self {
+        Self(BOOL | truth as u64)
+    }
+    #[inline(always)]
+    pub fn Char(unit: u16) -> Self {
+        Self(CHAR | unit as u64)
+    }
+    #[inline(always)]
+    pub fn Direction(direction: u8) -> Self {
+        Self(DIRECTION | direction as u64)
+    }
+    #[inline(always)]
+    pub fn Resource(category: u8, index: u32) -> Self {
+        Self(RESOURCE | (category as u64) << 32 | index as u64)
+    }
+    #[inline(always)]
+    pub fn Object(id: ObjId) -> Self {
+        Self(OBJECT | id.0 as u64)
+    }
+    /// A ground. Scripts hash it by its name: see `Heap::ground`.
+    fn Ground(index: u32, variant: u32) -> Self {
+        assert!(index < 1 << 16, "ground index");
+        Self(GROUND | (index as u64) << 32 | variant as u64)
+    }
+}
+
+impl Value {
+    /// Reduces a number from outside to one `Number` accepts.
+    pub fn canonical(number: f64) -> f64 {
+        if number.is_nan() {
+            f64::NAN.copysign(number)
+        } else {
+            number
         }
     }
-    pub fn resource(self) -> Option<(u8, u32)> {
-        match self {
-            Self::Resource { category, index } => Some((category, index)),
-            Self::Ground { index, .. } => Some((2, index)),
-            _ => None,
+    #[inline(always)]
+    pub fn kind(self) -> Is {
+        if self.0 < KINDS {
+            return Is::Number(f64::from_bits(self.0));
+        }
+        match self.0 & KINDS_MASK {
+            BOOL => Is::Bool(self.0 & 1 != 0),
+            NONE => Is::None,
+            DIRECTION => Is::Direction(self.0 as u8),
+            RESOURCE => Is::Resource {
+                category: (self.0 >> 32) as u8,
+                index: self.0 as u32,
+            },
+            GROUND => Is::Ground {
+                index: (self.0 >> 32) as u32 & 0xFFFF,
+                variant: self.0 as u32,
+            },
+            OBJECT => Is::Object(ObjId(self.0 as u32)),
+            _ => match self {
+                Self::Null => Is::Null,
+                Self::Unassigned => Is::Unassigned,
+                _ => Is::Char(self.0 as u16),
+            },
         }
     }
-    pub fn number(self) -> Option<f64> {
-        match self {
-            Self::Number(x) => Some(x),
-            Self::Bool(x) => Some(f64::from(x)),
-            _ => None,
-        }
-    }
-    pub fn object(self) -> Option<ObjId> {
-        if let Self::Object(id) = self {
-            Some(id)
+    /// The number, if this is one. A bool is not.
+    #[inline(always)]
+    pub fn plain_number(self) -> Option<f64> {
+        if self.0 < KINDS {
+            Some(f64::from_bits(self.0))
         } else {
             None
         }
+    }
+    /// Whether two values are equal to a script when that is certain without
+    /// a heap: identity decides unless one is an object, a character, a
+    /// ground or unassigned, or they mix a number and a bool. Such a
+    /// comparison is one step. Numbers must be compared as such.
+    #[inline(always)]
+    pub(crate) fn plain_equals(self, other: Self) -> Option<bool> {
+        let fixed = |value: Self| (NONE..GROUND).contains(&value.0);
+        let simple = |value: Self| value.0 < KINDS || (BOOL..GROUND).contains(&value.0);
+        let bools = (BOOL..NONE).contains(&self.0) && (BOOL..NONE).contains(&other.0);
+        if fixed(other) && simple(self) || fixed(self) && simple(other) || bools {
+            Some(self == other)
+        } else {
+            None
+        }
+    }
+    /// The word itself, which tells values apart.
+    pub(crate) fn word(self) -> u64 {
+        self.0
+    }
+    #[inline]
+    pub fn resource(self) -> Option<(u8, u32)> {
+        match self.kind() {
+            Is::Resource { category, index } => Some((category, index)),
+            Is::Ground { index, .. } => Some((2, index)),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    pub fn number(self) -> Option<f64> {
+        match self.kind() {
+            Is::Number(x) => Some(x),
+            Is::Bool(x) => Some(f64::from(x)),
+            _ => None,
+        }
+    }
+    #[inline(always)]
+    pub fn object(self) -> Option<ObjId> {
+        if self.0 >= OBJECT {
+            Some(ObjId(self.0 as u32))
+        } else {
+            None
+        }
+    }
+}
+const KINDS_MASK: u64 = 0xFFFF << 48;
+impl std::fmt::Debug for Value {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.kind().fmt(formatter)
     }
 }
 
@@ -423,13 +543,13 @@ pub struct ResourceHashKey {
 }
 impl ResourceHashKey {
     pub fn of(value: Value) -> Option<Self> {
-        match value {
-            Value::Resource { category, index } => Some(Self {
+        match value.kind() {
+            Is::Resource { category, index } => Some(Self {
                 category,
                 index,
                 variant: 0,
             }),
-            Value::Ground { index, variant, .. } => Some(Self {
+            Is::Ground { index, variant } => Some(Self {
                 category: 2,
                 index,
                 variant,
@@ -451,9 +571,7 @@ mod native_hash_tests {
     fn exact_table_hydration_keeps_collisions_capacity_and_free_stack() {
         let mut heap = Heap::new();
         let dict = heap.dict_with_capacity(17);
-        let keys: Vec<_> = (0..4)
-            .map(|index| Value::Resource { category: 1, index })
-            .collect();
+        let keys: Vec<_> = (0..4).map(|index| Value::Resource(1, index)).collect();
         for key in &keys {
             heap.set_resource_hashes(
                 ResourceHashKey::of(*key).unwrap(),
@@ -529,7 +647,7 @@ mod native_hash_tests {
     fn native_resource_hashes_cover_kinds_variants_and_tuple_collisions() {
         let mut heap = Heap::new();
         for category in 0..6 {
-            let value = Value::Resource { category, index: 5 };
+            let value = Value::Resource(category, 5);
             heap.set_resource_hashes(
                 ResourceHashKey::of(value).unwrap(),
                 ResourceHashes {
@@ -541,8 +659,8 @@ mod native_hash_tests {
             assert_eq!(heap.hash(value).unwrap(), 73);
             assert_eq!(heap.clr_hash(value).unwrap(), -91);
         }
-        let a = Value::ground(8, 1, "stone");
-        let b = Value::ground(8, 2, "stone");
+        let a = heap.ground(8, 1, "stone");
+        let b = heap.ground(8, 2, "stone");
         for value in [a, b] {
             heap.set_resource_hashes(
                 ResourceHashKey::of(value).unwrap(),
@@ -568,10 +686,7 @@ mod native_hash_tests {
             .is_err()
         );
         assert_eq!(heap.hash(a).unwrap(), 42);
-        let other = Value::Resource {
-            category: 0,
-            index: 6,
-        };
+        let other = Value::Resource(0, 6);
         assert_eq!(heap.hash(other).unwrap(), 6);
     }
 }
@@ -597,6 +712,8 @@ pub struct Heap {
     resource_hashes: Option<Box<HashMap<ResourceHashKey, ResourceHashes>>>,
     symbols: Symbols,
     sharing: Option<Box<Sharing>>,
+    /// Script hashes of ground names by ground index.
+    ground_hashes: Vec<i32>,
 }
 
 /// Optimistic sharing for deep copies.
@@ -755,6 +872,17 @@ impl Heap {
         }
         Value::Object(id)
     }
+    /// The value of a ground.
+    pub fn ground(&mut self, index: u32, variant: u32, name: &str) -> Value {
+        let slot = index as usize;
+        if self.ground_hashes.get(slot).is_none_or(|hash| *hash == 0) {
+            if self.ground_hashes.len() <= slot {
+                self.ground_hashes.resize(slot + 1, 0);
+            }
+            self.ground_hashes[slot] = string_hash_units(name.encode_utf16());
+        }
+        Value::Ground(index, variant)
+    }
     /// Turns optimistic sharing on for a new run (see `Sharing`).
     pub fn enable_sharing(&mut self, mut sharing: Sharing) {
         // Objects that already exist are never shared.
@@ -833,9 +961,9 @@ impl Heap {
             let mut nested: Option<Vec<ObjId>> = None;
             let mut ok = true;
             let mut check = |child: Value| -> bool {
-                match child {
-                    Value::Null => false,
-                    Value::Object(child) => match self.get(Value::Object(child)) {
+                match child.kind() {
+                    Is::Null => false,
+                    Is::Object(child) => match self.get(Value::Object(child)) {
                         Some(
                             Object::Text(_)
                             | Object::Range(_)
@@ -1178,8 +1306,8 @@ impl Heap {
         self.string_view(value).map(|view| view.as_slice().to_vec())
     }
     pub fn string_view(&self, value: Value) -> Option<Utf16<'_>> {
-        match value {
-            Value::Char(unit) => Some(Utf16::Unit([unit])),
+        match value.kind() {
+            Is::Char(unit) => Some(Utf16::Unit([unit])),
             _ => match self.get(value) {
                 Some(Object::Text(units)) => Some(Utf16::Slice(units)),
                 _ => None,
@@ -1190,15 +1318,15 @@ impl Heap {
         self.text_units(value)
     }
     pub fn type_name(&self, value: Value) -> &'static str {
-        match value {
-            Value::Null => "null",
-            Value::None => "PyNone",
-            Value::Number(_) => "PyNumber",
-            Value::Bool(_) => "PyBool",
-            Value::Char(_) => "PyString",
-            Value::Direction(_) => "PyGridDirection",
-            Value::Ground { .. } => "GroundSO",
-            Value::Resource { category, .. } => match category {
+        match value.kind() {
+            Is::Null => "null",
+            Is::None => "PyNone",
+            Is::Number(_) => "PyNumber",
+            Is::Bool(_) => "PyBool",
+            Is::Char(_) => "PyString",
+            Is::Direction(_) => "PyGridDirection",
+            Is::Ground { .. } => "GroundSO",
+            Is::Resource { category, .. } => match category {
                 0 => "ItemSO",
                 1 => "EntitySO",
                 2 => "GroundSO",
@@ -1207,8 +1335,8 @@ impl Heap {
                 5 => "HatSO",
                 _ => "UnknownResource",
             },
-            Value::Unassigned => "PyUnassigned",
-            Value::Object(_) => match self.get(value).expect("live value") {
+            Is::Unassigned => "PyUnassigned",
+            Is::Object(_) => match self.get(value).expect("live value") {
                 Object::Text(_) => "PyString",
                 Object::List(_) => "PyList",
                 Object::Tuple(_) => "PyTuple",
@@ -1224,10 +1352,10 @@ impl Heap {
         }
     }
     pub fn is_string(&self, value: Value) -> bool {
-        matches!(value, Value::Char(_)) || matches!(self.get(value), Some(Object::Text(_)))
+        matches!(value.kind(), Is::Char(_)) || matches!(self.get(value), Some(Object::Text(_)))
     }
     pub fn is_sequence(&self, value: Value) -> bool {
-        matches!(value, Value::Char(_))
+        matches!(value.kind(), Is::Char(_))
             || matches!(
                 self.get(value),
                 Some(
@@ -1240,8 +1368,8 @@ impl Heap {
             )
     }
     pub fn sequence_count(&self, value: Value) -> Result<i32> {
-        Ok(match value {
-            Value::Char(_) => 1,
+        Ok(match value.kind() {
+            Is::Char(_) => 1,
             _ => match self.get(value) {
                 Some(Object::Text(x)) => x.len() as i32,
                 Some(Object::List(x) | Object::Tuple(x) | Object::Sequence(x)) => x.len() as i32,
@@ -1254,8 +1382,8 @@ impl Heap {
         if index < 0 || index >= self.sequence_count(value)? {
             return Err(ValueError::new("IndexOutOfRangeException"));
         }
-        Ok(match value {
-            Value::Char(unit) => Value::Char(unit),
+        Ok(match value.kind() {
+            Is::Char(_) => value,
             _ => match self.get(value) {
                 Some(Object::Text(x)) => Value::Char(x[index as usize]),
                 Some(Object::List(x) | Object::Tuple(x) | Object::Sequence(x)) => x[index as usize],
@@ -1358,16 +1486,15 @@ impl Heap {
                 Ok(false)
             };
         }
-        Ok(match left {
-            Value::None => matches!(right, Value::None),
-            Value::Unassigned => false,
-            Value::Direction(a) => matches!(right,Value::Direction(b) if a==b),
-            Value::Resource {
+        Ok(match left.kind() {
+            Is::None | Is::Direction(_) => left == right,
+            Is::Unassigned => false,
+            Is::Resource {
                 category: a,
                 index: b,
             } => right.resource().is_some_and(|(c, d)| a == c && b == d),
-            Value::Ground { index, .. } => right.resource() == Some((2, index)),
-            Value::Object(id) => match self.get(left).unwrap() {
+            Is::Ground { index, .. } => right.resource() == Some((2, index)),
+            Is::Object(id) => match self.get(left).unwrap() {
                 Object::List(_) | Object::Sequence(_) => {
                     return if self.is_sequence(right) {
                         self.sequence_equals(left, right, steps)
@@ -1452,7 +1579,7 @@ impl Heap {
                 Object::Function(_) | Object::Module(_) => right == Value::Object(id),
                 Object::Text(_) => unreachable!(),
             },
-            Value::Null | Value::Number(_) | Value::Bool(_) | Value::Char(_) => unreachable!(),
+            Is::Null | Is::Number(_) | Is::Bool(_) | Is::Char(_) => unreachable!(),
         })
     }
     pub fn compare(&self, left: Value, right: Value, steps: &mut i32) -> Result<i32> {
@@ -1538,13 +1665,13 @@ impl Heap {
         if self.is_string(value) {
             return Ok(string_hash(self.string_view(value).unwrap().as_slice()));
         }
-        Ok(match value {
-            Value::None => 12903874,
-            Value::Unassigned => 12903875,
-            Value::Direction(x) => i32::from(x),
-            Value::Resource { category, index } => ((u32::from(category) << 24) ^ index) as i32,
-            Value::Ground { name_hash, .. } => name_hash,
-            Value::Object(id) => match self.get(value).unwrap() {
+        Ok(match value.kind() {
+            Is::None => 12903874,
+            Is::Unassigned => 12903875,
+            Is::Direction(x) => i32::from(x),
+            Is::Resource { category, index } => ((u32::from(category) << 24) ^ index) as i32,
+            Is::Ground { index, .. } => self.ground_hashes[index as usize],
+            Is::Object(id) => match self.get(value).unwrap() {
                 Object::Tuple(elements) => {
                     let mut hash = 1430287_i32;
                     for child in elements {
@@ -1567,7 +1694,7 @@ impl Heap {
                 Object::Drone(drone) => drone.generation,
                 _ => id.0 as i32,
             },
-            Value::Null | Value::Number(_) | Value::Bool(_) | Value::Char(_) => unreachable!(),
+            Is::Null | Is::Number(_) | Is::Bool(_) | Is::Char(_) => unreachable!(),
         })
     }
     /// PyTuple calls each element's CLR GetHashCode, rather than PyGetHashCode.
@@ -1578,7 +1705,7 @@ impl Heap {
         if let Some(hashes) = self.resource_hash_override(value) {
             return Ok(hashes.clr);
         }
-        if let Value::Ground { index, variant, .. } = value {
+        if let Is::Ground { index, variant } = value.kind() {
             Ok(0x2000_0000_i32
                 .wrapping_add((index as i32).wrapping_mul(0x20000))
                 .wrapping_add(variant as i32))

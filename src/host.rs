@@ -121,7 +121,7 @@ impl Host for Services {
         );
         Ok(())
     }
-    fn resource_value(&self, bag: &str, name: &str) -> Result<Value> {
+    fn resource_value(&self, bag: &str, name: &str, heap: &mut Heap) -> Result<Value> {
         let category = ast::BAGS
             .iter()
             .position(|candidate| *candidate == bag)
@@ -161,12 +161,9 @@ impl Host for Services {
         }
         .ok_or_else(|| ValueError::new("error_invalid_const"))?;
         if category == 2 {
-            return Ok(Value::ground(index as u32, 0, name));
+            return Ok(heap.ground(index as u32, 0, name));
         }
-        Ok(Value::Resource {
-            category,
-            index: index as u32,
-        })
+        Ok(Value::Resource(category, index as u32))
     }
     fn constant_bag(&self, name: &str, heap: &mut Heap) -> Result<Value> {
         let category = ast::BAGS
@@ -200,19 +197,12 @@ impl Host for Services {
             } else {
                 fields
             };
-            heap.store_set(
-                target,
-                key.into(),
-                if category == 2 {
-                    Value::ground(index as u32, 0, key)
-                } else {
-                    Value::Resource {
-                        category,
-                        index: index as u32,
-                    }
-                },
-                true,
-            );
+            let value = if category == 2 {
+                heap.ground(index as u32, 0, key)
+            } else {
+                Value::Resource(category, index as u32)
+            };
+            heap.store_set(target, key.into(), value, true);
         }
         Ok(heap.alloc(Object::Bag {
             name: name.into(),

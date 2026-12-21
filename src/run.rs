@@ -14,7 +14,7 @@ use crate::{
     stock::Stock,
     streams::{Entropy, StreamFactory},
     surface::World,
-    value::Sharing,
+    value::{Sharing, Value},
     vm::{CodeCache, Vm, fast},
 };
 
@@ -136,9 +136,8 @@ fn amount(value: &Json) -> Result<f64, String> {
         if bits.len() != 16 {
             return Err("binary64 input must contain 16 hex digits".into());
         }
-        Ok(f64::from_bits(
-            u64::from_str_radix(bits, 16).map_err(|error| error.to_string())?,
-        ))
+        let bits = u64::from_str_radix(bits, 16).map_err(|error| error.to_string())?;
+        Ok(Value::canonical(f64::from_bits(bits)))
     } else {
         value.as_f64().ok_or_else(|| "invalid numeric input".into())
     }

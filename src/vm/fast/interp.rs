@@ -34,52 +34,20 @@ enum Named {
     Other(Value, Value),
 }
 
-/// `left == right` for values that are not objects; None leaves it to the
-/// heap. Such a comparison is always one step.
-#[inline(always)]
-fn scalar_equals(left: Value, right: Value) -> Option<bool> {
-    match (left, right) {
-        (Value::Number(a), Value::Number(b)) => Some(a == b),
-        (
-            Value::Resource {
-                category: a,
-                index: b,
-            },
-            Value::Resource {
-                category: c,
-                index: d,
-            },
-        ) => Some(a == c && b == d),
-        (Value::Ground { index: a, .. }, Value::Ground { index: b, .. }) => Some(a == b),
-        (Value::Direction(a), Value::Direction(b)) => Some(a == b),
-        (Value::Bool(a), Value::Bool(b)) => Some(a == b),
-        (Value::None, Value::None) => Some(true),
-        (
-            Value::None | Value::Resource { .. } | Value::Direction(_),
-            Value::None | Value::Number(_) | Value::Bool(_) | Value::Direction(_),
-        )
-        | (
-            Value::None | Value::Number(_) | Value::Bool(_) | Value::Direction(_),
-            Value::None | Value::Resource { .. } | Value::Direction(_),
-        ) => Some(false),
-        _ => None,
-    }
-}
-
 impl Engine {
     #[inline(always)]
     fn truth(&self, value: Value) -> Fallible<bool> {
-        Ok(match value {
-            Value::Bool(truth) => truth,
-            Value::Number(number) => number != 0.0,
-            Value::None => false,
+        Ok(match value.kind() {
+            Is::Bool(truth) => truth,
+            Is::Number(number) => number != 0.0,
+            Is::None => false,
             _ => self.vm.heap.truth_with(value, self.vm.error_forgot_call)?,
         })
     }
     /// One comparison and its steps.
     #[inline(always)]
     fn compare(&self, op: Operator, left: Value, right: Value) -> Fallible<(bool, i32)> {
-        if let (Value::Number(a), Value::Number(b)) = (left, right) {
+        if let (Some(a), Some(b)) = (left.plain_number(), right.plain_number()) {
             let truth = match op {
                 Operator::Eq => a == b,
                 Operator::Ne => a != b,
@@ -92,7 +60,7 @@ impl Engine {
             return Ok((truth, 1));
         }
         if matches!(op, Operator::Eq | Operator::Ne)
-            && let Some(equal) = scalar_equals(left, right)
+            && let Some(equal) = left.plain_equals(right)
         {
             return Ok((equal == (op == Operator::Eq), 1));
         }
@@ -114,7 +82,7 @@ impl Engine {
     /// The value and steps of an augmented assignment.
     #[inline(always)]
     fn updated(&mut self, op: Operator, before: Value, right: Value) -> Fallible<(Value, i32)> {
-        if let (Value::Number(a), Value::Number(b)) = (before, right) {
+        if let (Some(a), Some(b)) = (before.plain_number(), right.plain_number()) {
             // Division by zero is only an error in plain expressions.
             let value = match op {
                 Operator::Add => a + b,
@@ -245,7 +213,7 @@ impl Engine {
                 return Ok((value, is_static, Some(object), 0));
             }
         };
-        let Value::Bool(is_static) = flag else {
+        let Is::Bool(is_static) = flag.kind() else {
             return abort("unknown static flag");
         };
         Ok((
@@ -416,7 +384,7 @@ impl Engine {
                 macro_rules! arithmetic {
                     ($op:expr, $to:expr, $left:expr, $right:expr, |$a:ident, $b:ident| $value:expr, $valid:expr) => {{
                         let (left, right) = (get!($left), get!($right));
-                        if let (Value::Number($a), Value::Number($b)) = (left, right)
+                        if let (Some($a), Some($b)) = (left.plain_number(), right.plain_number())
                             && $valid
                         {
                             set!($to, Value::Number($value));
@@ -437,8 +405,8 @@ impl Engine {
                         let Some(Object::Function(function)) = self.vm.heap.get(value) else {
                             return abort("error_not_a_function");
                         };
-                        let free = match $flag {
-                            Value::Bool(is_static) => is_static,
+                        let free = match $flag.kind() {
+                            Is::Bool(is_static) => is_static,
                             _ => return abort("unknown static flag"),
                         };
                         let receiver = if $bound { None } else { function.method_object };
@@ -671,17 +639,17 @@ impl Engine {
                             drone.paid = false;
                             served!(round, made, cost, cost - excluded);
                         }
-                        let (value, steps) = match (index, first, second) {
-                            (builtin::GET_TICK_COUNT, ..) if count == 0 => {
+                        let (value, steps) = match (index, first.kind()) {
+                            (builtin::GET_TICK_COUNT, _) if count == 0 => {
                                 (Value::Number((ops - drone.start_ops) as f64), 0)
                             }
-                            (builtin::RANDOM, ..) if count == 0 => {
+                            (builtin::RANDOM, _) if count == 0 => {
                                 (Value::Number(drone.random.next_double()), 1)
                             }
-                            (builtin::ABS, Value::Number(number), _) if count == 1 => {
+                            (builtin::ABS, Is::Number(number)) if count == 1 => {
                                 (Value::Number(number.abs()), 1)
                             }
-                            (builtin::GET_TICK_COUNT | builtin::RANDOM, ..) => {
+                            (builtin::GET_TICK_COUNT | builtin::RANDOM, _) => {
                                 return abort("error_expected_no_args");
                             }
                             _ => {
@@ -861,9 +829,10 @@ impl Engine {
                         charge!(i64::from(steps));
                     }
                     Op::Negate { to, from } => {
-                        let value = match get!(from) {
-                            Value::Number(number) => Value::Number(-number),
-                            value => self.vm.unary_value("-", value)?,
+                        let value = get!(from);
+                        let value = match value.plain_number() {
+                            Some(number) => Value::Number(-number),
+                            None => self.vm.unary_value("-", value)?,
                         };
                         set!(to, value);
                     }

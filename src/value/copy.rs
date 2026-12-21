@@ -199,7 +199,7 @@ impl Heap {
             HeapObject::Owned(Object::List(v) | Object::Tuple(v))
                 if !v.is_empty()
                     && v.iter()
-                        .all(|v| !matches!(v, Value::Object(_) | Value::Null)) =>
+                        .all(|v| !matches!(v.kind(), Is::Object(_) | Is::Null)) =>
             {
                 let slot = &mut self.objects[id.0 as usize];
                 let Some(HeapObject::Owned(object)) = slot.take() else {
@@ -350,9 +350,9 @@ impl Heap {
                         }
                         _ => unreachable!(),
                     };
-                    let key_hash_stable = match orig_key {
-                        Value::Null => false,
-                        Value::Object(kid) => matches!(
+                    let key_hash_stable = match orig_key.kind() {
+                        Is::Null => false,
+                        Is::Object(kid) => matches!(
                             self.objects[kid.0 as usize],
                             Some(HeapObject::Shared(ref obj))
                                 if matches!(obj.as_ref(), Object::Tuple(_))

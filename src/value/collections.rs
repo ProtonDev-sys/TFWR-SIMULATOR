@@ -109,7 +109,7 @@ impl Table {
             let Some(entry) = entry else {
                 return false;
             };
-            let scalar = |value: Value| !matches!(value, Value::Object(_) | Value::Null);
+            let scalar = |value: Value| !matches!(value.kind(), Is::Object(_) | Is::Null);
             let value_copies = if self.is_set {
                 matches!(entry.value, Value::None)
             } else {
@@ -520,7 +520,7 @@ impl Heap {
         steps: &mut i32,
         set: Option<Value>,
     ) -> Result<Value> {
-        let set = set.filter(|value| !matches!(value, Value::Null));
+        let set = set.filter(|value| !matches!(*value, Value::Null));
         if matches!(self.get(container), Some(Object::Dict(_))) {
             if indices.len() != 1 {
                 return Err(ValueError::new("error_slice_dict"));
@@ -546,7 +546,7 @@ impl Heap {
         }
         if !indices
             .iter()
-            .all(|value| value.number().is_some() || matches!(value, Value::None))
+            .all(|value| value.number().is_some() || matches!(*value, Value::None))
             && (indices.len() < 3 || !matches!(indices[2], Value::None))
         {
             return Err(ValueError::new("error_index"));

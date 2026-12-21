@@ -120,10 +120,10 @@ pub fn construct(
     let mut items = vec![0.; catalogue.items.len()];
     for (name, value) in fixture["items"].as_object().ok_or("missing items")? {
         let value = if let Some(text) = value.as_str() {
-            f64::from_bits(
+            crate::value::Value::canonical(f64::from_bits(
                 u64::from_str_radix(text.strip_prefix("$f64:").unwrap_or(text), 16)
                     .map_err(|error| error.to_string())?,
-            )
+            ))
         } else {
             value.as_f64().ok_or("invalid item amount")?
         };

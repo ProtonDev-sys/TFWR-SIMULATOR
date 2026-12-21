@@ -627,9 +627,9 @@ impl Engine {
             return abort("not an import");
         };
         loop {
-            let position = match window[index] {
-                Value::Number(position) => position as usize,
-                _ => return abort("import position"),
+            let position = match window[index].plain_number() {
+                Some(position) => position as usize,
+                None => return abort("import position"),
             };
             let Some(name) = modules.get(position) else {
                 return Ok(None);
