@@ -14,8 +14,8 @@ use crate::ast::builtin;
 use crate::fxhash::FxHashMap;
 use crate::host::Services;
 use crate::numeric::Duration;
-use crate::runtime::Progress;
 use crate::runtime::port::{EffectPolicy, SchedulerWorld};
+use crate::runtime::{Execution, Progress};
 use crate::surface::{Advance, World};
 use crate::value::DroneHandle;
 use code::{GlobalName, ProgramCode, Target, Unit};
@@ -263,11 +263,41 @@ pub(crate) struct Engine {
 
 impl Engine {
     pub fn new(
+        mut world: World,
+        vm: Vm,
+        host: Services,
+        entry: &str,
+        program: &Arc<Program>,
+    ) -> Fallible<Self> {
+        match SchedulerWorld::script_random(&mut world, 0)? {
+            Some(random) => Self::with_random(world, vm, host, entry, program, random),
+            None => abort("external random"),
+        }
+    }
+    /// Takes over an execution that has not advanced.
+    pub fn take_over(execution: Execution, host: Services, entry: &str) -> Fallible<Self> {
+        let Some((world, mut vm, thread)) = execution.into_unstarted() else {
+            return abort("already started");
+        };
+        let program = vm.parsed(entry)?;
+        // Functions refer to this engine's modules, not to the reference's.
+        vm.codes.clear();
+        Self::with_random(world, vm, host, entry, &program, thread.random)
+    }
+    /// The finished run as a reference execution.
+    pub fn into_execution(self) -> (Execution, Services) {
+        let slots = self.drones.len();
+        let execution =
+            Execution::finished(self.world, self.vm, slots, self.global_ops, self.next_time);
+        (execution, self.host)
+    }
+    fn with_random(
         world: World,
         mut vm: Vm,
         host: Services,
         entry: &str,
         program: &Arc<Program>,
+        random: MonoRandom,
     ) -> Fallible<Self> {
         if !world.current_game_rules() || world.external_random() {
             return abort("older game rules");
@@ -318,7 +348,6 @@ impl Engine {
             policy,
         };
         engine.refresh_unlocks();
-        let random = engine.script_random(0)?;
         let module = engine.insert_module(entry, Arc::clone(program))?;
         let frame = engine.module_frame(module, "__main__")?;
         let drone = Self::drone(0, 0.0, random, frame);
@@ -566,10 +595,10 @@ impl Engine {
     #[inline(always)]
     fn finish_round(&mut self, at: f64, next: f64, consumed: f64) {
         self.use_power(consumed);
-        if next > self.target {
+        if next > self.target || !self.integral {
             self.sync_clock();
             self.next_time = self.world.clock.now + self.world.op_duration * (next - at);
-            self.pass(self.target - at);
+            self.pass(next.min(self.target) - at);
         } else {
             self.pass(next - at);
         }
@@ -636,7 +665,8 @@ impl Engine {
                     self.minimum()
                 };
                 let at = target.min(minimum);
-                self.pass(at - self.global_ops);
+                let elapsed = at - self.global_ops;
+                self.pass(elapsed);
                 self.global_ops = minimum;
                 let mut consumed = self.consume_all();
                 if minimum <= target {
@@ -658,6 +688,11 @@ impl Engine {
                 }
                 if self.stopped {
                     self.use_power(consumed);
+                    if self.integral {
+                        // What the previous round scheduled.
+                        self.sync_clock();
+                        self.next_time = self.world.clock.now - self.world.op_duration * elapsed;
+                    }
                     break;
                 }
                 let next = if self.running == 0 {

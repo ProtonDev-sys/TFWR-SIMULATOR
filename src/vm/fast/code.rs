@@ -1669,12 +1669,12 @@ impl<'a, H: Host> Lower<'a, H> {
             return Err(Unsupported);
         }
         let top = self.next;
-        self.into_here(id, to)?;
+        self.lower_into(id, to)?;
         self.next = top;
         self.depth -= 1;
         Ok(())
     }
-    fn into_here(&mut self, id: Id, to: u16) -> Lowered<()> {
+    fn lower_into(&mut self, id: Id, to: u16) -> Lowered<()> {
         let program = self.program;
         let node = &program.nodes[id];
         let form = &node.form;

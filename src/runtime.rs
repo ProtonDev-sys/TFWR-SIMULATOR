@@ -135,6 +135,28 @@ impl<W: SchedulerWorld> Execution<W> {
             schedule: Schedule::default(),
         }
     }
+    /// The world, VM and main thread of an execution that has not advanced.
+    pub(crate) fn into_unstarted(self) -> Option<(W, Vm, Box<Thread>)> {
+        if self.steps != 0 {
+            return None;
+        }
+        let state = self.states.into_iter().next()??;
+        Some((self.world, self.vm, state))
+    }
+    /// A finished execution, as one that ran elsewhere left it.
+    pub(crate) fn finished(
+        world: W,
+        vm: Vm,
+        slots: usize,
+        global_ops: f64,
+        next_time: Duration,
+    ) -> Self {
+        let states = std::iter::repeat_with(|| None).take(slots).collect();
+        Self {
+            stopped: true,
+            ..Self::from_states(world, vm, states, global_ops, next_time)
+        }
+    }
     /// Every drone's thread, by drone slot.
     pub fn states(&self) -> &[Option<Box<Thread>>] {
         &self.states

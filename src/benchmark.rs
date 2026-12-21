@@ -5,6 +5,7 @@ use crate::{
     board::{Goal, RunConfig},
     numeric::Duration,
     runtime::Progress,
+    vm::fast::Engine,
 };
 use serde_json::{Value as Json, json};
 use std::{path::Path, time::Instant};
@@ -43,6 +44,10 @@ pub fn execute(assets: &Path, binding: &Path, fixture_path: &Path) -> Result<Jso
     let run_goal = if unbounded { Duration(i64::MAX) } else { goal };
     let mut banned = crate::fxhash::FxHashSet::default();
     let mut retries = 0usize;
+    // The run's own engine choice: the fast engine unless it cannot run the
+    // fixture, then the reference.
+    let mut fast = fixture["allow_locked_features"] != true && fixture.get("globals").is_none();
+    let entry = fixture["entry"].as_str().unwrap_or("entry");
     let (execution, host, initial, performed, initialization, elapsed) = loop {
         let overall = Instant::now();
         let (mut execution, mut host) =
@@ -60,7 +65,23 @@ pub fn execute(assets: &Path, binding: &Path, fixture_path: &Path) -> Result<Jso
         let initialization = overall.elapsed().as_secs_f64();
         let began = Instant::now();
         let mut performed = 0_u64;
-        while !execution.stopped
+        if fast {
+            let run = Engine::take_over(execution, host, entry).and_then(|mut engine| {
+                let end = engine.run(run_goal)?;
+                Ok((engine, end))
+            });
+            let Ok((engine, (progress, events))) = run else {
+                fast = false;
+                continue;
+            };
+            performed = events;
+            (execution, host) = engine.into_execution();
+            if progress == Progress::Goal || events > maximum {
+                return Err("benchmark exceeded its fixture's bounds".into());
+            }
+        }
+        while !fast
+            && !execution.stopped
             && !execution.world.clock.paused
             && execution.world.clock.now < run_goal
         {
