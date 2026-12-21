@@ -430,8 +430,7 @@ impl LiveGame {
         let execution = Execution::new(world, vm, entry).and_then(|mut execution| {
             if let Some(globals) = &self.simulation_globals {
                 execution
-                    .vm
-                    .initialize_globals(execution.states[0].as_mut().unwrap(), globals, &self.host)
+                    .initialize_globals(globals, &self.host)
                     .map_err(|error| format!("initial globals: {error:?}"))?;
             }
             Ok(execution)

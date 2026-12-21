@@ -79,7 +79,7 @@ pub fn execute(assets: &Path, binding: &Path, fixture_path: &Path) -> Result<Jso
     };
     let completion = json!({"executing":!execution.stopped,"paused":execution.world.clock.paused,
         "goal_met":execution.stopped && board_goal.met(&execution.world),
-        "live_states":execution.states.iter().flatten().count(),"time":execution.world.clock.now.0});
+        "live_states":execution.states().iter().flatten().count(),"time":execution.world.clock.now.0});
     let elapsed = began.elapsed().as_secs_f64();
     if completion["executing"] != false
         || completion["paused"] != false

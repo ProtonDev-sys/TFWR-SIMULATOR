@@ -39,7 +39,9 @@ use port::{
 pub struct Execution<W = World> {
     pub world: W,
     pub vm: Vm,
-    pub states: Vec<Option<Box<Thread>>>,
+    /// Each drone's thread. Outside the runtime, change one only through
+    /// `thread_mut`, which tells the schedule to reread its rows.
+    states: Vec<Option<Box<Thread>>>,
     pub global_ops: f64,
     pub next_time: Duration,
     pub stopped: bool,
@@ -133,6 +135,25 @@ impl<W: SchedulerWorld> Execution<W> {
             schedule: Schedule::default(),
         }
     }
+    /// Every drone's thread, by drone slot.
+    pub fn states(&self) -> &[Option<Box<Thread>>] {
+        &self.states
+    }
+    /// Sets the main drone's starting globals.
+    pub fn initialize_globals(
+        &mut self,
+        globals: &serde_json::Map<String, serde_json::Value>,
+        host: &impl Host,
+    ) -> crate::value::Result<()> {
+        self.schedule.stale = true;
+        let main = self.states[0].as_deref_mut().expect("main drone");
+        self.vm.initialize_globals(main, globals, host)
+    }
+    /// One live drone's thread, for a change made outside the scheduler.
+    pub fn thread_mut(&mut self, id: usize) -> Option<&mut Thread> {
+        self.schedule.stale = true;
+        self.states.get_mut(id)?.as_deref_mut()
+    }
     pub fn advance(&mut self, goal: Duration, host: &mut impl Host) -> Result<Progress, String>
     where
         W: SimulationDriver,
@@ -222,7 +243,15 @@ impl<W: SchedulerWorld> Execution<W> {
         self.vm.allow_locked_features = self.allow_locked_features;
         let target =
             (self.global_ops + 199.0_f64.min(budget.ratio(self.world.op_duration()))).floor();
-        self.schedule.refresh_all(&self.states);
+        // The rounds keep every row current, and changes from outside mark
+        // the schedule stale.
+        if self.schedule.stale || self.schedule.len() != self.states.len() {
+            self.schedule.refresh_all(&self.states);
+        }
+        debug_assert!(
+            self.schedule.matches(&self.states),
+            "schedule rows differ from the threads"
+        );
         loop {
             let round = self.vm_round(target, host);
             if !self.commit_round(round, host)? {

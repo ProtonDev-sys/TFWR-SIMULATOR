@@ -93,6 +93,27 @@ impl Schedule {
         }
         self.stale = false;
     }
+    /// Whether every row holds what rereading `states` would give.
+    pub(super) fn matches(&self, states: &[Option<Box<Thread>>]) -> bool {
+        let mut fresh = Schedule {
+            due_target: self.due_target,
+            ..Default::default()
+        };
+        fresh.refresh_all(states);
+        let bits = |values: &[f64]| {
+            values
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        };
+        bits(&self.ops) == bits(&fresh.ops)
+            && bits(&self.running_ops) == bits(&fresh.running_ops)
+            && self.running == fresh.running
+            && self.pending == fresh.pending
+            && self.due == fresh.due
+            && self.unconsumed == fresh.unconsumed
+            && self.odd == fresh.odd
+    }
     #[inline]
     pub(super) fn refresh(&mut self, id: usize, states: &[Option<Box<Thread>>]) {
         if self.stale || self.ops.len() != states.len() {

@@ -286,6 +286,15 @@ impl BufferedCrypto {
     pub fn next_double(&mut self) -> Result<f64> {
         Ok(self.next_i32()? as f64 * (1.0 / i32::MAX as f64))
     }
+    /// `RandomStream::first_below` for this stream.
+    fn first_below(&mut self, count: usize, threshold: f64) -> Result<Option<usize>> {
+        for index in 0..count {
+            if self.next_double()? < threshold {
+                return Ok(Some(index));
+            }
+        }
+        Ok(None)
+    }
     pub fn below(&mut self, max: i32) -> Result<i32> {
         if max < 0 {
             return Err(StreamError::InvalidRange);
@@ -362,6 +371,15 @@ impl RandomStream {
         match self {
             Self::Seeded(random) => Ok(random.next_double()),
             Self::Crypto(random) => random.next_double(),
+        }
+    }
+    /// Draws up to `count` doubles and stops after the first below
+    /// `threshold`, returning its index: the same draws as calling
+    /// `next_double` until then.
+    pub fn first_below(&mut self, count: usize, threshold: f64) -> Result<Option<usize>> {
+        match self {
+            Self::Seeded(random) => Ok((0..count).find(|_| random.next_double() < threshold)),
+            Self::Crypto(random) => random.first_below(count, threshold),
         }
     }
     pub fn below(&mut self, max: i32) -> Result<i32> {
@@ -580,6 +598,23 @@ mod tests {
         let mut remaining = [0; 7];
         entropy.fill(&mut remaining).unwrap();
         assert_eq!(remaining, [1, 2, 3, 4, 5, 6, 7]);
+    }
+    #[test]
+    fn first_below_draws_like_next_double() {
+        let streams = || {
+            [
+                RandomStream::Seeded(MonoRandom::new(7)),
+                RandomStream::Crypto(BufferedCrypto::new(11, 64, 1, Entropy::seeded(5)).unwrap()),
+            ]
+        };
+        for (mut fast, mut slow) in streams().into_iter().zip(streams()) {
+            for (count, threshold) in [(1000, 0.1), (3, 0.01), (50, 0.5), (0, 0.9), (400, 0.0)] {
+                let found = fast.first_below(count, threshold).unwrap();
+                let expected = (0..count).find(|_| slow.next_double().unwrap() < threshold);
+                assert_eq!(found, expected);
+                assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
+            }
+        }
     }
     #[test]
     fn failed_constructor_does_not_consume_an_instance_identity() {

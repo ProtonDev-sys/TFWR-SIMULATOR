@@ -67,7 +67,7 @@ impl ErrorView {
                 if error.end >= 0 { error.end } else { node.end },
             ));
         }
-        if let Some(state) = execution.states.get(error.drone).and_then(Option::as_ref) {
+        if let Some(state) = execution.states().get(error.drone).and_then(Option::as_ref) {
             for scope in &state.active.calls {
                 let scope = &execution.vm.scopes[*scope as usize];
                 if let Some(location) = scope.function {

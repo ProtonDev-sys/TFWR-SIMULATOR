@@ -293,7 +293,7 @@ impl World {
                 false,
             );
         }
-        self.at_mut(p).depth += amount;
+        self.set_cell_depth(p, depth + amount);
         if let Some(id) = self.at(p).entity
             && let Some(entity) = self.entity_mut(id)
         {
@@ -356,8 +356,8 @@ impl World {
             .chunk_mut(to.z)
             .unwrap()
             .set_present(to, size, true);
-        self.at_mut(p).depth += 1;
-        self.at_mut(target).depth -= 1;
+        self.set_cell_depth(p, self.at(p).depth + 1);
+        self.set_cell_depth(target, self.at(target).depth - 1);
         self.sync_mining_column(p)?;
         self.sync_mining_column(target)?;
         self.remove_entity(p, false)?;

@@ -784,10 +784,8 @@ impl Prepared {
             Box::new(OriginalFormat),
         );
         if let Some(globals) = &self.globals {
-            let main = execution.states[0].as_mut().unwrap();
             execution
-                .vm
-                .initialize_globals(main, globals, &host)
+                .initialize_globals(globals, &host)
                 .map_err(|error| format!("initial globals: {error:?}"))?;
         }
         let initialized = Instant::now();
@@ -889,7 +887,7 @@ fn failure(execution: &Execution) -> Json {
         json!({"module": code.name, "position": position(&vm.sources[&code.name], start, end)})
     });
     let stack: Vec<_> = execution
-        .states
+        .states()
         .get(error.drone)
         .and_then(Option::as_ref)
         .into_iter()

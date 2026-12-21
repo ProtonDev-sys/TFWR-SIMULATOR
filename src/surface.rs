@@ -897,7 +897,7 @@ impl World {
             }
             Action::Clear => {
                 self.remove_spawned_drones()?;
-                self.non_zero_depth_cells = 0;
+                self.count_non_zero_depths();
                 self.pumpkin_grid.reset(self.size.height);
                 self.clear_grid()?;
                 self.reset_drone(0)?;
@@ -1742,6 +1742,10 @@ impl World {
             .target
             .as_ref()
             .is_some_and(|apple| apple.position == position || apple.next == position);
+        debug_assert_eq!(
+            self.non_zero_depth_cells,
+            self.cells.iter().filter(|cell| cell.depth != 0).count()
+        );
         let all_same_depth = (depth == 0 && self.non_zero_depth_cells == 0)
             || self.cells.iter().all(|cell| cell.depth == depth);
         let (same_surface, has_free_cell) =
@@ -3607,6 +3611,13 @@ impl World {
     pub fn set_unbounded_goal(&mut self, value: bool) {
         self.unbounded_goal = value;
     }
+    /// Recounts the dug cells after cells change other than through
+    /// `set_cell_depth`.
+    fn count_non_zero_depths(&mut self) {
+        self.non_zero_depth_cells = self.cells.iter().filter(|cell| cell.depth != 0).count();
+    }
+    /// Every change to a cell's depth goes through here, which keeps the
+    /// count of dug cells.
     #[inline]
     pub(crate) fn set_cell_depth(&mut self, p: Position, new_depth: i32) {
         let cell = self.at_mut(p);
@@ -3848,11 +3859,19 @@ impl World {
     fn apply_event(&mut self, event: Event) -> Result<()> {
         match event {
             Event::WaterDecay => {
-                for index in 0..self.cells.len() {
-                    if self.random.various.next_double().map_err(stream_error)? < 0.1 {
-                        let p = self.cells[index].position;
-                        self.set_water(p, self.cells[index].water * 0.99)?;
-                    }
+                // One draw per cell in order; a cell that draws below 0.1
+                // loses water before the next cell draws.
+                let mut index = 0;
+                while let Some(skipped) = self
+                    .random
+                    .various
+                    .first_below(self.cells.len() - index, 0.1)
+                    .map_err(stream_error)?
+                {
+                    index += skipped;
+                    let p = self.cells[index].position;
+                    self.set_water(p, self.cells[index].water * 0.99)?;
+                    index += 1;
                 }
                 self.clock
                     .schedule(Event::WaterDecay, Duration::from_seconds(0.1));
@@ -3936,7 +3955,7 @@ impl World {
                 });
             }
         }
-        self.non_zero_depth_cells = 0;
+        self.count_non_zero_depths();
         self.pumpkin_grid.reset(self.size.height);
         self.clear_grid()
     }

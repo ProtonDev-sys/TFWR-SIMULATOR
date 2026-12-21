@@ -20,7 +20,7 @@ fn read(path: &Path) -> Result<Json, String> {
 }
 pub fn snapshot(execution: &Execution) -> Result<Json, String> {
     let mut states = vec![];
-    for state in &execution.states {
+    for state in execution.states() {
         let Some(state) = state else {
             states.push(Json::Null);
             continue;
@@ -222,8 +222,7 @@ pub fn construct(
     if let Some(globals) = fixture.get("globals") {
         let globals = globals.as_object().ok_or("globals must be an object")?;
         execution
-            .vm
-            .initialize_globals(execution.states[0].as_mut().unwrap(), globals, &services)
+            .initialize_globals(globals, &services)
             .map_err(|error| format!("initial globals: {error:?}"))?;
     }
     Ok((execution, services))
@@ -301,7 +300,7 @@ pub fn verify(
         } else {
             crate::board::Goal::Simulation
         };
-        let completion = json!({"executing":!execution.stopped,"paused":execution.world.clock.paused,"goal_met":execution.stopped&&goal.met(&execution.world),"live_states":execution.states.iter().flatten().count(),"time":execution.world.clock.now.0});
+        let completion = json!({"executing":!execution.stopped,"paused":execution.world.clock.paused,"goal_met":execution.stopped&&goal.met(&execution.world),"live_states":execution.states().iter().flatten().count(),"time":execution.world.clock.now.0});
         if let Some(error) = difference("completion", &reference["completion"], &completion) {
             return Err(error);
         }
@@ -321,7 +320,7 @@ pub(crate) fn detailed_snapshot(
         );
     }
     if fixture["thread_random_trace"] == true {
-        for (index, state) in execution.states.iter().enumerate() {
+        for (index, state) in execution.states().iter().enumerate() {
             if let Some(state) = state {
                 let (next, pair, values) = state.random.snapshot();
                 result["states"][index]["random"] =

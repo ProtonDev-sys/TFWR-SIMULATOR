@@ -101,7 +101,7 @@ impl LiveGame {
                 self.child = None;
                 let parent = self.execution.as_mut().unwrap();
                 let main = parent.world.main_drone;
-                parent.states[main].as_mut().unwrap().active.value = Value::Number(elapsed);
+                parent.thread_mut(main).unwrap().active.value = Value::Number(elapsed);
                 parent.world.clock.paused = false;
             }
             Status::Error => {
