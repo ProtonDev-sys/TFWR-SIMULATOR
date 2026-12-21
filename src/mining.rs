@@ -17,54 +17,89 @@ mod treasure;
 
 /// Stack-backed FIFO queue for mining flood-fills and cave-in propagation.
 /// Avoids heap allocation when the queue stays at or below 64 items.
-pub(crate) struct PosQueue {
-    buf: [Position; 64],
+pub(crate) struct Queue<T> {
+    buf: [T; 64],
     len: usize,
     head: usize,
-    overflow: Option<Vec<Position>>,
+    overflow: Option<Vec<T>>,
 }
-impl PosQueue {
+impl<T: Copy + Default> Queue<T> {
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
-            buf: [Position::default(); 64],
+            buf: [T::default(); 64],
             len: 0,
             head: 0,
             overflow: None,
         }
     }
     #[inline]
-    pub(crate) fn push(&mut self, pos: Position) {
+    pub(crate) fn push(&mut self, item: T) {
         if let Some(vec) = &mut self.overflow {
-            vec.push(pos);
+            vec.push(item);
         } else if self.len < self.buf.len() {
-            self.buf[self.len] = pos;
+            self.buf[self.len] = item;
             self.len += 1;
         } else {
-            let mut vec = Vec::with_capacity(128);
-            vec.extend_from_slice(&self.buf[self.head..]);
-            vec.push(pos);
-            self.head = 0;
-            self.overflow = Some(vec);
+            self.spill(item);
         }
     }
+    #[cold]
+    fn spill(&mut self, item: T) {
+        let mut vec = Vec::with_capacity(128);
+        vec.extend_from_slice(&self.buf[self.head..]);
+        vec.push(item);
+        self.head = 0;
+        self.overflow = Some(vec);
+    }
     #[inline]
-    pub(crate) fn pop(&mut self) -> Option<Position> {
-        if let Some(vec) = &self.overflow {
-            if self.head >= vec.len() {
-                None
-            } else {
-                let pos = vec[self.head];
-                self.head += 1;
-                Some(pos)
-            }
-        } else if self.head >= self.len {
-            None
-        } else {
-            let pos = self.buf[self.head];
-            self.head += 1;
-            Some(pos)
+    pub(crate) fn pop(&mut self) -> Option<T> {
+        let items = match &self.overflow {
+            Some(vec) => vec,
+            None => &self.buf[..self.len],
+        };
+        let item = *items.get(self.head)?;
+        self.head += 1;
+        Some(item)
+    }
+}
+
+/// The depth of every column, with a border around the farm: what is up to
+/// two steps away can be read without looking for the edge.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Relief {
+    row: i32,
+    depths: Vec<i32>,
+}
+impl Relief {
+    /// The depth of columns outside the farm.
+    const OUTSIDE: i32 = i32::MIN;
+    pub(crate) fn new(size: Size, depths: impl Iterator<Item = (Position, i32)>) -> Self {
+        let row = size.width + 4;
+        let mut relief = Self {
+            row,
+            depths: vec![Self::OUTSIDE; (row * (size.height + 4)) as usize],
+        };
+        for (position, depth) in depths {
+            relief.set(position, depth);
         }
+        relief
+    }
+    #[inline]
+    fn index(&self, p: Position) -> i32 {
+        (p.y + 2) * self.row + p.x + 2
+    }
+    fn position(&self, index: i32) -> Position {
+        Position::new(index % self.row - 2, index / self.row - 2)
+    }
+    #[inline]
+    pub(crate) fn set(&mut self, p: Position, depth: i32) {
+        let index = self.index(p) as usize;
+        self.depths[index] = depth;
+    }
+    #[inline]
+    fn at(&self, index: i32) -> i32 {
+        self.depths[index as usize]
     }
 }
 

@@ -186,7 +186,7 @@ impl World {
             } else {
                 visited_set.as_mut().unwrap().insert(point);
             }
-            let mut queue = PosQueue::new();
+            let mut queue = Queue::new();
             for neighbor in neighbors8(p) {
                 if size.contains(neighbor) {
                     queue.push(neighbor);

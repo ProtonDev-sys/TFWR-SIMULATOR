@@ -531,7 +531,7 @@ impl World {
             let entity = field.entity(field_id(index), position, self.ids);
             self.allocate_entity(position, entity.def_id, 0, entity.kind, false);
         }
-        self.maze_treasure = Some((field.corner, field.size, field.treasure));
+        self.saw_treasure(field.corner, field.treasure);
         self.recycle_field(index, field);
     }
     /// Keeps the allocations of a field for the next one.

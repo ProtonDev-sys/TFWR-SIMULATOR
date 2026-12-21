@@ -5,6 +5,7 @@ use crate::{
     crops::{Growth, planting_multiplier, yield_factor},
     drone::Drone,
     farm::{Error, Math, Result, Unlocks},
+    mining::Relief,
     name::Name,
     numeric::{Duration, operation_duration},
     stock::Stock,
@@ -269,6 +270,7 @@ pub struct World {
     retired: crate::fxhash::FxHashMap<EntityId, (Entity, usize)>,
     unbounded_goal: bool,
     non_zero_depth_cells: usize,
+    pub(crate) relief: Relief,
     wet_cells: usize,
     snake_occupied_count: usize,
     /// One bit per cell, set where an apple or a piece of a dinosaur stands.
@@ -276,7 +278,8 @@ pub struct World {
     sunflower_petals: [u32; 32],
     sunflower_overflow: BTreeMap<i32, u32>,
     sunflower_count: usize,
-    maze_treasure: Option<(Position, i32, Position)>,
+    /// Where the treasure of the maze at each corner was seen last.
+    treasure_seen: Vec<Position>,
     maze_scratch: MazeScratch,
     fields: field::Fields,
     pub(crate) ids: CachedIds,
@@ -2522,13 +2525,6 @@ impl World {
             Kind::Sunflower { number, .. } => {
                 self.remove_sunflower_petal(number);
             }
-            Kind::Treasure { .. }
-                if self
-                    .maze_treasure
-                    .is_some_and(|(_, _, pos)| pos == position) =>
-            {
-                self.maze_treasure = None;
-            }
             _ => (),
         }
         let has_live_reposition = matches!(
@@ -3126,13 +3122,6 @@ impl World {
                     {
                         // Overwrite the hedge/treasure slot in place with grass
                         // without touching `free_entities`.
-                        let was_treasure = matches!(
-                            self.entities[id.slot].value.as_ref().unwrap().kind,
-                            Kind::Treasure { .. }
-                        );
-                        if was_treasure && self.maze_treasure.is_some_and(|(_, _, pos)| pos == p) {
-                            self.maze_treasure = None;
-                        }
                         let new_gen = self.entities[id.slot].generation.wrapping_add(1);
                         self.entities[id.slot].generation = new_gen;
                         let new_id = EntityId {
@@ -3256,11 +3245,6 @@ impl World {
                     let slot_val = self.entities[id.slot].value.take().unwrap();
                     self.cells[cell_idx].entity = None;
                     self.free_entities.push(id.slot);
-                    if matches!(slot_val.kind, Kind::Treasure { .. })
-                        && self.maze_treasure.is_some_and(|(_, _, pos)| pos == p)
-                    {
-                        self.maze_treasure = None;
-                    }
                     let has_live_reposition = matches!(
                         slot_val.kind,
                         Kind::Treasure {
@@ -3340,7 +3324,7 @@ impl World {
             next: following,
             repositioning: false,
         };
-        self.maze_treasure = Some((corner, size, next));
+        self.saw_treasure(corner, next);
         #[cfg(feature = "ordinary-farm")]
         if factor.wrapping_add(1) >= 300 {
             self.controller_events.achievement("RECYCLING");
@@ -3622,7 +3606,7 @@ impl World {
                         generation: self.entities[old_slot].generation,
                     };
                     let kind = if is_treasure {
-                        self.maze_treasure = Some((corner, size, position));
+                        self.saw_treasure(corner, position);
                         Kind::Treasure {
                             walls,
                             corner,
@@ -3657,7 +3641,7 @@ impl World {
                         if is_treasure { treasure_id } else { hedge_id },
                     )?;
                     let kind = if is_treasure {
-                        self.maze_treasure = Some((corner, size, position));
+                        self.saw_treasure(corner, position);
                         Kind::Treasure {
                             walls,
                             corner,
@@ -4000,6 +3984,13 @@ impl World {
             }
         }
     }
+    /// Notes where the treasure of the maze at `corner` is.
+    fn saw_treasure(&mut self, corner: Position, treasure: Position) {
+        let index = self.size.index(corner);
+        self.treasure_seen
+            .resize(self.cells.len(), Position::default());
+        self.treasure_seen[index] = treasure;
+    }
     pub(crate) fn measure(&mut self, drone: usize, position: Position) -> Result<Value> {
         if self.at(position).entity.is_none()
             && let Some(value) = self.measure_mining(drone, position)?
@@ -4019,35 +4010,31 @@ impl World {
             | Kind::Pumpkin { number } => Value::Number(number as f64),
             Kind::Treasure { .. } => Value::Position(position),
             Kind::Hedge { corner, size, .. } => {
-                if let Some((cached_corner, cached_size, pos)) = self.maze_treasure
-                    && cached_corner == corner
-                    && cached_size == size
-                    && self.size.contains(pos)
-                    && self
-                        .at(pos)
-                        .entity
-                        .and_then(|id| self.entity(id))
-                        .is_some_and(|e| matches!(e.kind, Kind::Treasure { .. }))
-                {
-                    return Ok(Value::Position(pos));
-                }
-                let mut found = None;
-                for x in corner.x..corner.x + size {
-                    for y in corner.y..corner.y + size {
-                        let p = Position::new(x, y);
-                        if self
+                let is_treasure = |p: Position| {
+                    self.size.contains(p)
+                        && self
                             .at(p)
                             .entity
                             .and_then(|id| self.entity(id))
                             .is_some_and(|entity| matches!(entity.kind, Kind::Treasure { .. }))
-                        {
-                            found = Some(p);
-                            break;
-                        }
-                    }
-                    if found.is_some() {
-                        break;
-                    }
+                };
+                let inside = |p: Position| {
+                    (corner.x..corner.x + size).contains(&p.x)
+                        && (corner.y..corner.y + size).contains(&p.y)
+                };
+                // A maze has one treasure.
+                let index = self.size.index(corner);
+                if let Some(&seen) = self.treasure_seen.get(index)
+                    && inside(seen)
+                    && is_treasure(seen)
+                {
+                    return Ok(Value::Position(seen));
+                }
+                let found = (corner.x..corner.x + size)
+                    .flat_map(|x| (corner.y..corner.y + size).map(move |y| Position::new(x, y)))
+                    .find(|p| is_treasure(*p));
+                if let Some(found) = found {
+                    self.saw_treasure(corner, found);
                 }
                 found.map_or(Value::None, Value::Position)
             }
@@ -4209,13 +4196,14 @@ impl World {
             retired: Default::default(),
             unbounded_goal: false,
             non_zero_depth_cells: 0,
+            relief: Relief::default(),
             wet_cells: 0,
             snake_occupied_count: 0,
             snake_cells: vec![],
             sunflower_petals: [0; 32],
             sunflower_overflow: BTreeMap::new(),
             sunflower_count: 0,
-            maze_treasure: None,
+            treasure_seen: vec![],
             maze_scratch: MazeScratch::default(),
             fields: Default::default(),
             ids,
@@ -4323,10 +4311,12 @@ impl World {
         self.unbounded_goal = value;
         self.clock.set_defer_enabled(value);
     }
-    /// Recounts the dug cells after cells change other than through
+    /// Takes stock of the cells' depths after they change other than through
     /// `set_cell_depth`.
     fn count_non_zero_depths(&mut self) {
         self.non_zero_depth_cells = self.cells.iter().filter(|cell| cell.depth != 0).count();
+        let depths = self.cells.iter().map(|cell| (cell.position, cell.depth));
+        self.relief = Relief::new(self.size, depths);
     }
     /// Every change to a cell's depth goes through here, which keeps the
     /// count of dug cells.
@@ -4338,6 +4328,7 @@ impl World {
             return;
         }
         cell.depth = new_depth;
+        self.relief.set(p, new_depth);
         if old == 0 {
             self.non_zero_depth_cells += 1;
         } else if new_depth == 0 {

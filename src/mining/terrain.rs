@@ -212,30 +212,37 @@ impl World {
             self.clear_mining_ground(p, depth - 1)?;
             ensured = i32::MIN;
         }
-        let mut queue = PosQueue::new();
-        for &p in &non_auto[..non_auto_len] {
-            queue.push(p);
-        }
-        for p in diagonals(around) {
-            if self.size.contains(p) {
-                queue.push(p);
-            }
-        }
-        let dirs = [
-            Position::new(1, 0),
-            Position::new(0, 1),
-            Position::new(-1, 0),
-            Position::new(0, -1),
+        /// Where cave-ins may start besides the four neighbors.
+        const START: [(i32, i32); 18] = [
+            (1, 1),
+            (1, -1),
+            (-1, -1),
+            (-1, 1),
+            (-1, -2),
+            (0, -2),
+            (1, -2),
+            (2, -2),
+            (2, -1),
+            (2, 0),
+            (2, 1),
+            (1, 2),
+            (0, 2),
+            (-1, 2),
+            (-2, 2),
+            (-2, 1),
+            (-2, 0),
+            (-2, -1),
         ];
-        for d in 0..4 {
-            for i in 0..4 {
-                let p = Position::new(
-                    around.x - 2 * dirs[d].x - 2 * dirs[(d + 1) % 4].x + i * dirs[d].x,
-                    around.y - 2 * dirs[d].y - 2 * dirs[(d + 1) % 4].y + i * dirs[d].y,
-                );
-                if self.size.contains(p) && p.x - around.x != p.y - around.y {
-                    queue.push(p);
-                }
+        let mut queue = Queue::new();
+        for &p in &non_auto[..non_auto_len] {
+            queue.push(self.relief.index(p));
+        }
+        let row = self.relief.row;
+        let center = self.relief.index(around);
+        for (x, y) in START {
+            let index = center + y * row + x;
+            if self.relief.at(index) != Relief::OUTSIDE {
+                queue.push(index);
             }
         }
         let eight = match self.ids.cave_in_eight {
@@ -251,67 +258,30 @@ impl World {
                     == 1
             }
         };
-        let w = self.size.width;
-        let h = self.size.height;
-        while let Some(p) = queue.pop() {
-            let p_depth = self.cells[(p.y * w + p.x) as usize].depth;
-            let maximum = if p.x > 0 && p.x + 1 < w && p.y > 0 && p.y + 1 < h {
-                let r0 = ((p.y - 1) * w) as usize;
-                let r1 = (p.y * w) as usize;
-                let r2 = ((p.y + 1) * w) as usize;
-                let x = p.x as usize;
-                let m4 = self.cells[r0 + x]
-                    .depth
-                    .max(self.cells[r2 + x].depth)
-                    .max(self.cells[r1 + x - 1].depth)
-                    .max(self.cells[r1 + x + 1].depth)
-                    .max(0);
-                if eight {
-                    m4.max(self.cells[r0 + x - 1].depth)
-                        .max(self.cells[r0 + x + 1].depth)
-                        .max(self.cells[r2 + x - 1].depth)
-                        .max(self.cells[r2 + x + 1].depth)
-                } else {
-                    m4
-                }
-            } else {
-                let mut m = 0;
-                let mut positions = [Position::default(); 8];
-                let count = if eight {
-                    for (slot, neighbor) in positions.iter_mut().zip(neighbors8(p)) {
-                        *slot = neighbor;
-                    }
-                    8
-                } else {
-                    for (slot, neighbor) in positions.iter_mut().zip(neighbors4(p)) {
-                        *slot = neighbor;
-                    }
-                    4
-                };
-                for &n in &positions[..count] {
-                    if self.size.contains(n) {
-                        m = m.max(self.cells[(n.y * w + n.x) as usize].depth);
-                    }
-                }
-                m
-            };
-            if p_depth >= maximum {
+        // In the order of `neighbors4` and `neighbors8`.
+        let four = [row, 1, -row, -1];
+        let all = [row, row + 1, 1, 1 - row, -row, -row - 1, -1, row - 1];
+        let beside: &[i32] = if eight { &all } else { &four };
+        while let Some(index) = queue.pop() {
+            let depth = self.relief.at(index);
+            let maximum = beside
+                .iter()
+                .fold(0, |most, offset| most.max(self.relief.at(index + offset)));
+            if depth >= maximum {
                 continue;
             }
-            let Some(z) = self.unstable_depth(p, p_depth, maximum, &mut ensured)? else {
+            let p = self.relief.position(index);
+            let Some(z) = self.unstable_depth(p, depth, maximum, &mut ensured)? else {
                 continue;
             };
             self.clear_mining_ground(p, z + 1)?;
             ensured = i32::MIN;
-            let mut spread = |n: Position| {
-                if self.size.contains(n) && self.cells[(n.y * w + n.x) as usize].depth < z + 1 {
-                    queue.push(n);
+            for offset in beside {
+                let index = index + offset;
+                let depth = self.relief.at(index);
+                if depth != Relief::OUTSIDE && depth < z + 1 {
+                    queue.push(index);
                 }
-            };
-            if eight {
-                neighbors8(p).for_each(&mut spread);
-            } else {
-                neighbors4(p).for_each(&mut spread);
             }
         }
         Ok(())
