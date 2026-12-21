@@ -1,0 +1,1386 @@
+//! Runs a drone's register code until it suspends.
+//!
+//! Every instruction charges operations and yields where the reference
+//! interpreter does. While the drone is below its step target only the sums
+//! matter. Whatever reaches the target leaves the loop with its charges
+//! still owed, and `Drone::settle` performs them one by one. The `EDGE`
+//! build runs a drone that is exactly at the target, where charges of zero
+//! operations also count as yields.
+use super::super::compile::Operator;
+use super::code::{CONSTANT, Collect, DYNAMIC, Op, SHADOWED, UNKNOWN};
+use super::*;
+use crate::script::{floor_division, modulo, number_compare};
+
+/// The callee of a builtin's name that no longer means the builtin.
+enum Named {
+    /// The original; calls to it cost at least one operation.
+    Charged,
+    Original,
+    Other(Value, Value),
+}
+
+/// `left == right` for values that are not objects; None leaves it to the
+/// heap. Such a comparison is always one step.
+#[inline(always)]
+fn scalar_equals(left: Value, right: Value) -> Option<bool> {
+    match (left, right) {
+        (Value::Number(a), Value::Number(b)) => Some(a == b),
+        (
+            Value::Resource {
+                category: a,
+                index: b,
+            },
+            Value::Resource {
+                category: c,
+                index: d,
+            },
+        ) => Some(a == c && b == d),
+        (Value::Ground { index: a, .. }, Value::Ground { index: b, .. }) => Some(a == b),
+        (Value::Direction(a), Value::Direction(b)) => Some(a == b),
+        (Value::Bool(a), Value::Bool(b)) => Some(a == b),
+        (Value::None, Value::None) => Some(true),
+        (
+            Value::None | Value::Resource { .. } | Value::Direction(_),
+            Value::None | Value::Number(_) | Value::Bool(_) | Value::Direction(_),
+        )
+        | (
+            Value::None | Value::Number(_) | Value::Bool(_) | Value::Direction(_),
+            Value::None | Value::Resource { .. } | Value::Direction(_),
+        ) => Some(false),
+        _ => None,
+    }
+}
+
+impl Engine {
+    #[inline(always)]
+    fn truth(&self, value: Value) -> Fallible<bool> {
+        Ok(match value {
+            Value::Bool(truth) => truth,
+            Value::Number(number) => number != 0.0,
+            Value::None => false,
+            _ => self.vm.heap.truth_with(value, self.vm.error_forgot_call)?,
+        })
+    }
+    /// One comparison and its steps.
+    #[inline(always)]
+    fn compare(&self, op: Operator, left: Value, right: Value) -> Fallible<(bool, i32)> {
+        if let (Value::Number(a), Value::Number(b)) = (left, right) {
+            let truth = match op {
+                Operator::Eq => a == b,
+                Operator::Ne => a != b,
+                Operator::Gt => a > b,
+                Operator::Lt => a < b,
+                Operator::Ge => number_compare(a, b) >= 0,
+                Operator::Le => number_compare(a, b) <= 0,
+                _ => return self.compare_any(op, left, right),
+            };
+            return Ok((truth, 1));
+        }
+        if matches!(op, Operator::Eq | Operator::Ne)
+            && let Some(equal) = scalar_equals(left, right)
+        {
+            return Ok((equal == (op == Operator::Eq), 1));
+        }
+        self.compare_any(op, left, right)
+    }
+    #[inline(never)]
+    fn compare_any(&self, op: Operator, left: Value, right: Value) -> Fallible<(bool, i32)> {
+        let mut steps = 0;
+        let truth = self
+            .vm
+            .pair(left, right, op, &mut steps, &self.host, true)?;
+        Ok((truth, steps))
+    }
+    #[inline(never)]
+    fn binary_any(&mut self, op: Operator, left: Value, right: Value) -> Fallible<(Value, f64)> {
+        let result = self.vm.binary_value(left, right, op, &self.host)?;
+        Ok((result.value, f64::from(result.steps)))
+    }
+    /// The value and steps of an augmented assignment.
+    #[inline(always)]
+    fn updated(&mut self, op: Operator, before: Value, right: Value) -> Fallible<(Value, i32)> {
+        if let (Value::Number(a), Value::Number(b)) = (before, right) {
+            // Division by zero is only an error in plain expressions.
+            let value = match op {
+                Operator::Add => a + b,
+                Operator::Sub => a - b,
+                Operator::Mul => a * b,
+                Operator::Div => a / b,
+                Operator::Floor => floor_division(a, b),
+                _ => modulo(a, b),
+            };
+            return Ok((Value::Number(value), 1));
+        }
+        self.updated_any(op, before, right)
+    }
+    #[inline(never)]
+    fn updated_any(&mut self, op: Operator, before: Value, right: Value) -> Fallible<(Value, i32)> {
+        let text = match op {
+            Operator::Add => "+=",
+            Operator::Sub => "-=",
+            Operator::Mul => "*=",
+            Operator::Div => "/=",
+            Operator::Floor => "//=",
+            Operator::Mod => "%=",
+            _ => return abort("assignment operator"),
+        };
+        let result = self.vm.assigned_value(Some(before), right, text)?;
+        Ok((result.value, result.steps))
+    }
+    /// What a builtin's name means where it may not be the builtin.
+    #[cold]
+    fn named(&mut self, globals: StoreId, name: &GlobalName, code: usize) -> Fallible<Named> {
+        let binding = global(&self.vm.heap, globals, name)?;
+        let (value, is_static) = (binding.value, binding.is_static);
+        if value != self.vm.builtins[code] {
+            return Ok(Named::Other(value, Value::Bool(is_static)));
+        }
+        if !self.unlocked[code] {
+            return abort("locked builtin");
+        }
+        let free = matches!(
+            code as u16,
+            builtin::GET_TIME | builtin::GET_TICK_COUNT | builtin::QUICK_PRINT
+        );
+        Ok(if free && !is_static {
+            Named::Charged
+        } else {
+            Named::Original
+        })
+    }
+    fn build(
+        &mut self,
+        kind: Collect,
+        module: u32,
+        node: u32,
+        values: Vec<Value>,
+    ) -> Fallible<(Value, f64)> {
+        let heap = &mut self.vm.heap;
+        if let Some(sharing) = heap.sharing_mut() {
+            sharing.set_site(module.wrapping_mul(0x9E37_79B1) ^ node.wrapping_add(1));
+        }
+        let (value, steps) = match kind {
+            Collect::List => {
+                let count = values.len().max(1);
+                (heap.list(values), count)
+            }
+            Collect::Tuple => (heap.tuple(values), 1),
+            Collect::Dict => {
+                let dict = heap.dict_with_capacity(values.len() / 2);
+                for pair in values.as_chunks::<2>().0 {
+                    heap.dict_insert(dict, pair[0], pair[1])?;
+                }
+                (dict, 1 + heap.count(dict)? as usize)
+            }
+            Collect::Set => {
+                let set = heap.set_with_capacity(values.len());
+                for value in values {
+                    heap.set_insert(set, value)?;
+                }
+                (set, heap.size(set)?.max(1) as usize)
+            }
+        };
+        if let Some(sharing) = heap.sharing_mut() {
+            sharing.set_site(0);
+        }
+        heap.constructed(value);
+        Ok((value, steps as f64))
+    }
+    #[inline(never)]
+    fn define(&mut self, module: u32, scope: u32, name: &GlobalName, function: u32) -> Value {
+        self.vm.heap.function(Function {
+            name: Rc::clone(&name.text),
+            implementation: Implementation::Script {
+                module,
+                node: (self.modules[module as usize].first + function) as usize,
+            },
+            lexical_scope: Some(scope),
+            method_object: None,
+            is_free: false,
+        })
+    }
+    /// `object.member`: the value, its flag, a receiver when it is a method,
+    /// and the charge.
+    #[inline(never)]
+    fn attribute(
+        &mut self,
+        globals: StoreId,
+        object: Value,
+        name: &GlobalName,
+        shadowed: bool,
+        flag: Value,
+    ) -> Fallible<(Value, bool, Option<Value>, f64)> {
+        let binding = match self.vm.heap.get(object) {
+            Some(Object::Module(module)) => {
+                match self.vm.heap.field(module.fields, name.symbol, &name.hint) {
+                    Some(binding) => (binding.value, binding.is_static),
+                    None => return abort("error_invalid_const"),
+                }
+            }
+            Some(Object::Bag { .. }) => self.vm.heap.namespace_lookup(object, &name.text)?,
+            _ => {
+                if shadowed {
+                    return abort("method named like a local");
+                }
+                let binding = global(&self.vm.heap, globals, name)?;
+                let (value, is_static) = (binding.value, binding.is_static);
+                if !matches!(self.vm.heap.get(value), Some(Object::Function(_))) {
+                    return abort("error_unknown_method");
+                }
+                return Ok((value, is_static, Some(object), 0.0));
+            }
+        };
+        let Value::Bool(is_static) = flag else {
+            return abort("unknown static flag");
+        };
+        Ok((
+            binding.0,
+            is_static && binding.1,
+            None,
+            f64::from(!is_static),
+        ))
+    }
+
+    /// Runs `drone` until its charges reach the target, it makes a request
+    /// that cannot run inline, or it ends. `others` is the smallest counter
+    /// of the other drones, or negative infinity to forbid inline requests.
+    pub(super) fn interpret<const EDGE: bool>(
+        &mut self,
+        drone: &mut Drone,
+        others: f64,
+    ) -> Fallible<Exit> {
+        let target = self.target;
+        let mut registers = std::mem::take(&mut drone.registers);
+        let mut ops = drone.ops;
+        let mut yields = drone.yields;
+        'frame: loop {
+            let unit = Rc::clone(&drone.frame.unit);
+            let unit = &*unit;
+            let code = &*unit.ops;
+            let constants = &*unit.constants;
+            let base = drone.frame.base as usize;
+            let globals = drone.frame.globals;
+            let module = drone.frame.module;
+            let end = base + unit.size as usize;
+            if registers.len() < end {
+                registers.resize(end * 2, Value::Null);
+            }
+            let window = &mut registers[base..end];
+            let mut pc = drone.frame.pc as usize;
+            macro_rules! get {
+                ($operand:expr) => {{
+                    let operand = $operand;
+                    if operand & CONSTANT == 0 {
+                        window[operand as usize]
+                    } else {
+                        constants[(operand & !CONSTANT) as usize]
+                    }
+                }};
+            }
+            macro_rules! set {
+                ($register:expr, $value:expr) => {{
+                    let value = $value;
+                    window[$register as usize] = value;
+                }};
+            }
+            macro_rules! leave {
+                ($exit:expr) => {{
+                    drone.frame.pc = pc as u32;
+                    drone.ops = ops;
+                    drone.yields = yields;
+                    drone.registers = registers;
+                    return Ok($exit);
+                }};
+            }
+            loop {
+                let at = pc;
+                pc += 1;
+                // One charge, then on to the next instruction.
+                macro_rules! charge {
+                    ($ops:expr) => {{
+                        let charge: f64 = $ops;
+                        let next = ops + charge;
+                        if next < target {
+                            ops = next;
+                        } else {
+                            drone.pending = Pending {
+                                charge: Some(charge),
+                                units: 0,
+                                yields: 0,
+                                zeros: u32::from(unit.zeros[at]),
+                            };
+                            leave!(Exit::Settle);
+                        }
+                    }};
+                }
+                // One charge if any, then charges of one, then a jump.
+                macro_rules! branch {
+                    ($first:expr, $units:expr, $target:expr) => {{
+                        let first: Option<f64> = $first;
+                        let units = u32::from($units);
+                        pc = $target as usize;
+                        let mut next = match first {
+                            Some(first) => ops + first,
+                            None => ops,
+                        };
+                        for _ in 0..units {
+                            next += 1.0;
+                        }
+                        if next < target {
+                            ops = next;
+                            continue;
+                        }
+                        if EDGE && first.is_none() && units == 0 {
+                            continue;
+                        }
+                        drone.pending = Pending {
+                            charge: first,
+                            units,
+                            yields: 0,
+                            zeros: 0,
+                        };
+                        leave!(Exit::Settle);
+                    }};
+                }
+                macro_rules! yield_times {
+                    ($count:expr) => {{
+                        let count: u32 = $count;
+                        if yields + count < YIELDS {
+                            yields += count;
+                        } else {
+                            drone.pending = Pending {
+                                charge: None,
+                                units: 0,
+                                yields: count,
+                                zeros: 0,
+                            };
+                            leave!(Exit::Settle);
+                        }
+                    }};
+                }
+                macro_rules! arithmetic {
+                    ($op:expr, $to:expr, $left:expr, $right:expr, |$a:ident, $b:ident| $value:expr, $valid:expr) => {{
+                        let (left, right) = (get!($left), get!($right));
+                        if let (Value::Number($a), Value::Number($b)) = (left, right)
+                            && $valid
+                        {
+                            set!($to, Value::Number($value));
+                            charge!(1.0);
+                        } else {
+                            let (value, steps) = self.binary_any($op, left, right)?;
+                            set!($to, value);
+                            charge!(steps);
+                        }
+                    }};
+                }
+                // Calls the function `value` whose arguments, with any
+                // receiver, start at `first` in this window.
+                macro_rules! enter {
+                    ($value:expr, $flag:expr, $bound:expr, $first:expr, $count:expr, $to:expr) => {{
+                        let (value, first) = ($value, $first as usize);
+                        let mut count = $count as usize;
+                        let Some(Object::Function(function)) = self.vm.heap.get(value) else {
+                            return abort("error_not_a_function");
+                        };
+                        if !$bound && let Some(receiver) = function.method_object {
+                            // Every window has room for one more argument.
+                            window.copy_within(first..first + count, first + 1);
+                            window[first] = receiver;
+                            count += 1;
+                        }
+                        let free = match $flag {
+                            Value::Bool(is_static) => is_static,
+                            _ => return abort("unknown static flag"),
+                        };
+                        let (index, lexical) = match function.implementation {
+                            Implementation::Script { node, .. } => (node, function.lexical_scope),
+                            Implementation::Builtin { index } => {
+                                let charged = !free && function.is_free;
+                                if !self.unlocked[index as usize] {
+                                    return abort("locked builtin");
+                                }
+                                call_builtin!(index, charged, count, $to, |position: usize| window
+                                    [first + position]);
+                                // Only reached when the builtin finished here.
+                                after!();
+                                continue;
+                            }
+                        };
+                        let Some(lexical) = lexical else {
+                            return abort("function without a scope");
+                        };
+                        if drone.depth >= CALL_DEPTH {
+                            return abort("error_max_stack_size_reached");
+                        }
+                        let callee = self.function_unit(index)?;
+                        let start = base + first;
+                        let size = callee.size as usize;
+                        if registers.len() < start + size {
+                            registers.resize((start + size) * 2, Value::Null);
+                        }
+                        let (scope, fields) = if count == callee.parameters as usize
+                            && callee.cleared.is_empty()
+                            && !callee.captures
+                            && callee.hops == 0
+                        {
+                            (lexical, self.vm.scopes[lexical as usize].fields)
+                        } else {
+                            self.enter(
+                                &callee,
+                                lexical,
+                                &mut registers[start..start + size],
+                                count,
+                            )?
+                        };
+                        let owed = 1 + u32::from(callee.yields);
+                        let frame = Frame {
+                            unit: callee,
+                            pc: 0,
+                            base: start as u32,
+                            scope,
+                            globals: fields,
+                            module: self.functions[index].module,
+                            iterators: drone.iterators.len() as u32,
+                            to: $to,
+                        };
+                        drone.frame.pc = pc as u32;
+                        let caller = std::mem::replace(&mut drone.frame, frame);
+                        drone.frames.push(caller);
+                        drone.depth += 1;
+                        let charge = if free { 0.0 } else { 1.0 };
+                        let next = ops + charge;
+                        if next < target && yields + owed < YIELDS {
+                            ops = next;
+                            yields += owed;
+                            continue 'frame;
+                        }
+                        drone.pending = Pending {
+                            charge: Some(charge),
+                            units: 0,
+                            yields: owed,
+                            zeros: 0,
+                        };
+                        pc = 0;
+                        leave!(Exit::Settle);
+                    }};
+                }
+                // Zero charges behind this instruction.
+                macro_rules! after {
+                    () => {
+                        if EDGE && unit.zeros[at] != 0 {
+                            drone.pending = Pending {
+                                zeros: u32::from(unit.zeros[at]),
+                                ..Pending::default()
+                            };
+                            leave!(Exit::Settle);
+                        }
+                    };
+                }
+                // Calls an original, unlocked builtin.
+                macro_rules! call_builtin {
+                    ($code:expr, $charged:expr, $count:expr, $to:expr, |$position:ident: usize| $argument:expr) => {{
+                        let index: u16 = $code;
+                        let charged: bool = $charged;
+                        let count: usize = $count;
+                        let to: u16 = $to;
+                        let first = if count > 0 {
+                            let $position = 0_usize;
+                            $argument
+                        } else {
+                            Value::Null
+                        };
+                        let second = if count > 1 {
+                            let $position = 1_usize;
+                            $argument
+                        } else {
+                            Value::Null
+                        };
+                        if BUILTIN_KIND[index as usize] == Kind::Request {
+                            // The call's own charge, then the request.
+                            let made = if charged { ops + 1.0 } else { ops };
+                            if made < others && made <= target && Self::is_plain(index) {
+                                let pair = [first, second];
+                                let value = if count <= 2 {
+                                    self.inline_request(drone, others, made, index, &pair[..count])?
+                                } else {
+                                    let mut arguments = vec![];
+                                    for $position in 0..count {
+                                        arguments.push($argument);
+                                    }
+                                    self.inline_request(drone, others, made, index, &arguments)?
+                                };
+                                window[to as usize] = value;
+                                ops = drone.ops;
+                                yields = 0;
+                                if ops >= target {
+                                    drone.pending = Pending {
+                                        zeros: u32::from(unit.zeros[at]),
+                                        ..Pending::default()
+                                    };
+                                    leave!(Exit::Settle);
+                                }
+                                if EDGE {
+                                    leave!(Exit::Settle);
+                                }
+                                continue;
+                            }
+                            drone.request = Pended {
+                                code: index,
+                                count: count as u8,
+                                to,
+                                first,
+                                second,
+                            };
+                            if count > 2 {
+                                drone.arguments.clear();
+                                for $position in 0..count {
+                                    drone.arguments.push($argument);
+                                }
+                            }
+                            ops = made;
+                            drone.pending = Pending {
+                                zeros: u32::from(unit.zeros[at]),
+                                ..Pending::default()
+                            };
+                            leave!(Exit::Request);
+                        }
+                        let (value, steps) = match (index, first, second) {
+                            (builtin::GET_TICK_COUNT, ..) if count == 0 => {
+                                (Value::Number(ops - drone.start_ops), 0.0)
+                            }
+                            (builtin::RANDOM, ..) if count == 0 => {
+                                (Value::Number(drone.random.next_double()), 1.0)
+                            }
+                            (builtin::ABS, Value::Number(number), _) if count == 1 => {
+                                (Value::Number(number.abs()), 1.0)
+                            }
+                            (builtin::GET_TICK_COUNT | builtin::RANDOM, ..) => {
+                                return abort("error_expected_no_args");
+                            }
+                            _ => {
+                                let pair = [first, second];
+                                let result = if count <= 2 {
+                                    self.vm.compute(index, &pair[..count], &mut self.host)?
+                                } else {
+                                    let mut arguments = vec![];
+                                    for $position in 0..count {
+                                        arguments.push($argument);
+                                    }
+                                    self.vm.compute(index, &arguments, &mut self.host)?
+                                };
+                                let Some(result) = result else {
+                                    return abort("unknown builtin");
+                                };
+                                (result.value, f64::from(result.steps))
+                            }
+                        };
+                        window[to as usize] = value;
+                        charge!(if charged && steps < 1.0 { 1.0 } else { steps });
+                    }};
+                }
+                macro_rules! finish_call {
+                    ($value:expr) => {{
+                        let value = $value;
+                        let floor = drone.frame.iterators as usize;
+                        if drone.iterators.len() > floor {
+                            drone.iterators.truncate(floor);
+                        }
+                        let Some(caller) = drone.frames.pop() else {
+                            drone.result = value;
+                            leave!(Exit::Finished);
+                        };
+                        drone.depth -= 1;
+                        let to = drone.frame.to as usize;
+                        registers[caller.base as usize + to] = value;
+                        if EDGE {
+                            let zeros = caller.unit.zeros[caller.pc as usize - 1];
+                            pc = caller.pc as usize;
+                            drone.frame = caller;
+                            drone.pending = Pending {
+                                zeros: u32::from(zeros),
+                                ..Pending::default()
+                            };
+                            leave!(Exit::Settle);
+                        }
+                        drone.frame = caller;
+                        continue 'frame;
+                    }};
+                }
+                match code[at] {
+                    Op::Abort => return abort("unsupported construct"),
+                    Op::Nop => {}
+                    Op::Require { features } => {
+                        if self.features & features != features {
+                            return abort("locked feature");
+                        }
+                    }
+                    Op::Rebind { code } => self.rebind(code as usize),
+                    Op::Yield { count } => yield_times!(u32::from(count)),
+                    Op::Pass => charge!(1.0),
+                    Op::Charge { count, target } => branch!(None, count, target),
+                    Op::Jump { target } => {
+                        pc = target as usize;
+                        continue;
+                    }
+                    Op::Repeat => yield_times!(1),
+                    Op::Move { to, from } => set!(to, get!(from)),
+                    Op::Check { register } => {
+                        if window[register as usize] == Value::Unassigned {
+                            return abort("error_use_before_assign");
+                        }
+                    }
+                    Op::LoadGlobal { to, name } => {
+                        let binding = global(&self.vm.heap, globals, &unit.names[name as usize])?;
+                        set!(to, binding.value);
+                    }
+                    Op::LoadGlobalFlag { to, name } => {
+                        let binding = global(&self.vm.heap, globals, &unit.names[name as usize])?;
+                        set!(to, binding.value);
+                        set!(to + 1, Value::Bool(binding.is_static));
+                    }
+                    Op::StoreGlobal { name, from } => {
+                        let name = &unit.names[name as usize];
+                        let value = get!(from);
+                        self.vm
+                            .heap
+                            .set_field(globals, name.symbol, &name.hint, value, false);
+                    }
+                    Op::MoveGlobal { to, from } => {
+                        let value =
+                            global(&self.vm.heap, globals, &unit.names[from as usize])?.value;
+                        let name = &unit.names[to as usize];
+                        self.vm
+                            .heap
+                            .set_field(globals, name.symbol, &name.hint, value, false);
+                    }
+                    Op::LoadScope { to, hops, slot } | Op::LoadScopeFlag { to, hops, slot } => {
+                        let scope = self.vm.hop(drone.frame.scope, hops);
+                        let local = self.vm.scopes[scope as usize].locals[slot as usize];
+                        if local.value == Value::Unassigned {
+                            return abort("error_use_before_assign");
+                        }
+                        set!(to, local.value);
+                        if let Op::LoadScopeFlag { .. } = code[at] {
+                            set!(to + 1, Value::Bool(local.is_static));
+                        }
+                    }
+                    Op::StoreScope { hops, slot, from } => {
+                        let value = get!(from);
+                        let scope = self.vm.hop(drone.frame.scope, hops);
+                        self.vm.scopes[scope as usize].locals[slot as usize] = Local {
+                            value,
+                            is_static: false,
+                        };
+                    }
+                    Op::Lazy { to, slot, node } => {
+                        let known = self.modules[module as usize].literals.get(slot as usize);
+                        let value = match known {
+                            Some(&value) if value != Value::Null => value,
+                            _ => self.literal(module, slot as usize, node as usize)?,
+                        };
+                        set!(to, value);
+                    }
+                    Op::Add { to, left, right } => {
+                        arithmetic!(Operator::Add, to, left, right, |a, b| a + b, true)
+                    }
+                    Op::Sub { to, left, right } => {
+                        arithmetic!(Operator::Sub, to, left, right, |a, b| a - b, true)
+                    }
+                    Op::Mul { to, left, right } => {
+                        arithmetic!(Operator::Mul, to, left, right, |a, b| a * b, true)
+                    }
+                    Op::Mod { to, left, right } => {
+                        arithmetic!(
+                            Operator::Mod,
+                            to,
+                            left,
+                            right,
+                            |a, b| modulo(a, b),
+                            b != 0.0
+                        )
+                    }
+                    Op::Floor { to, left, right } => {
+                        arithmetic!(
+                            Operator::Floor,
+                            to,
+                            left,
+                            right,
+                            |a, b| floor_division(a, b),
+                            b != 0.0
+                        )
+                    }
+                    Op::Binary {
+                        op,
+                        to,
+                        left,
+                        right,
+                    } => {
+                        let (value, steps) = self.binary_any(op, get!(left), get!(right))?;
+                        set!(to, value);
+                        charge!(steps);
+                    }
+                    Op::Update {
+                        op,
+                        to,
+                        left,
+                        right,
+                    } => {
+                        let (value, steps) = self.updated(op, get!(left), get!(right))?;
+                        set!(to, value);
+                        charge!(f64::from(steps));
+                    }
+                    Op::Negate { to, from } => {
+                        let value = match get!(from) {
+                            Value::Number(number) => Value::Number(-number),
+                            value => self.vm.unary_value("-", value)?,
+                        };
+                        set!(to, value);
+                    }
+                    Op::Plus { to, from } => set!(to, self.vm.unary_value("+", get!(from))?),
+                    Op::Not { to, from } => set!(to, Value::Bool(!self.truth(get!(from))?)),
+                    Op::Compare {
+                        op,
+                        to,
+                        left,
+                        right,
+                    } => {
+                        let (truth, steps) = self.compare(op, get!(left), get!(right))?;
+                        set!(to, Value::Bool(truth));
+                        charge!(f64::from(steps));
+                    }
+                    Op::CompareChain {
+                        to,
+                        base,
+                        count,
+                        operators,
+                    } => {
+                        let mut steps = 0;
+                        let mut result = true;
+                        for index in 0..count as usize - 1 {
+                            result = self.vm.pair(
+                                window[base as usize + index],
+                                window[base as usize + index + 1],
+                                unit.operators[operators as usize + index],
+                                &mut steps,
+                                &self.host,
+                                true,
+                            )?;
+                            if !result {
+                                break;
+                            }
+                        }
+                        set!(to, Value::Bool(result));
+                        charge!(f64::from(steps));
+                    }
+                    Op::CompareJump {
+                        op,
+                        then_charges,
+                        else_charges,
+                        left,
+                        right,
+                        then,
+                        otherwise,
+                    } => {
+                        let (truth, steps) = self.compare(op, get!(left), get!(right))?;
+                        let (units, to) = if truth {
+                            (then_charges, then)
+                        } else {
+                            (else_charges, otherwise)
+                        };
+                        branch!(Some(f64::from(steps)), units, to);
+                    }
+                    Op::TestJump {
+                        then_charges,
+                        else_charges,
+                        from,
+                        then,
+                        otherwise,
+                    } => {
+                        let (units, to) = if self.truth(get!(from))? {
+                            (then_charges, then)
+                        } else {
+                            (else_charges, otherwise)
+                        };
+                        branch!(None, units, to);
+                    }
+                    Op::Decide { and, to, from, end } => {
+                        let value = get!(from);
+                        if self.truth(value)? != and {
+                            set!(to, value);
+                            branch!(None, 1_u8, end);
+                        }
+                    }
+                    Op::Build {
+                        kind,
+                        to,
+                        base,
+                        count,
+                        node,
+                    } => {
+                        let start = base as usize;
+                        let values = window[start..start + count as usize].to_vec();
+                        let (value, steps) = self.build(kind, module, node, values)?;
+                        set!(to, value);
+                        charge!(steps);
+                    }
+                    Op::BuildConstant {
+                        tuple,
+                        to,
+                        template,
+                        node,
+                    } => {
+                        let kind = if tuple { Collect::Tuple } else { Collect::List };
+                        let values = unit.templates[template as usize].to_vec();
+                        let (value, steps) = self.build(kind, module, node, values)?;
+                        set!(to, value);
+                        charge!(steps);
+                    }
+                    Op::SequenceBegin { to, capacity } => {
+                        let values = Vec::with_capacity(capacity as usize);
+                        set!(to, self.vm.heap.alloc(Object::Sequence(values)));
+                    }
+                    Op::SequencePush { sequence, from } => {
+                        let value = get!(from);
+                        match self.vm.heap.sequence_mut(window[sequence as usize]) {
+                            Some(values) => values.push(value),
+                            None => return abort("sequence"),
+                        }
+                    }
+                    Op::BuildSequence {
+                        kind,
+                        to,
+                        sequence,
+                        node,
+                    } => {
+                        let values = match self.vm.heap.sequence_mut(window[sequence as usize]) {
+                            Some(values) => std::mem::take(values),
+                            None => return abort("sequence"),
+                        };
+                        let (value, steps) = self.build(kind, module, node, values)?;
+                        set!(to, value);
+                        charge!(steps);
+                    }
+                    Op::Index { to, object, key } => {
+                        let (object, key) = (get!(object), get!(key));
+                        if let Some((value, steps)) = self.vm.heap.subscript(object, key) {
+                            set!(to, value);
+                            charge!(f64::from(steps));
+                        } else {
+                            let mut steps = 0;
+                            let value = self.vm.heap.index(object, &[key], &mut steps, None)?;
+                            set!(to, value);
+                            charge!(f64::from(steps));
+                        }
+                    }
+                    Op::Slice {
+                        to,
+                        object,
+                        base,
+                        count,
+                    } => {
+                        let mut steps = 0;
+                        let object = get!(object);
+                        let start = base as usize;
+                        let value = self.vm.heap.index(
+                            object,
+                            &window[start..start + count as usize],
+                            &mut steps,
+                            None,
+                        )?;
+                        set!(to, value);
+                        charge!(f64::from(steps));
+                    }
+                    Op::SetIndex { object, key, from } => {
+                        let mut steps = 0;
+                        self.vm.heap.index(
+                            get!(object),
+                            &[get!(key)],
+                            &mut steps,
+                            Some(get!(from)),
+                        )?;
+                        charge!(f64::from(steps));
+                    }
+                    Op::UpdateIndex {
+                        op,
+                        object,
+                        key,
+                        from,
+                    } => {
+                        let (object, key) = (get!(object), get!(key));
+                        let mut ignored = 0;
+                        let before = self.vm.heap.index(object, &[key], &mut ignored, None)?;
+                        let (value, extra) = self.updated(op, before, get!(from))?;
+                        let mut steps = 0;
+                        self.vm
+                            .heap
+                            .index(object, &[key], &mut steps, Some(value))?;
+                        charge!(f64::from(steps + extra));
+                    }
+                    Op::Attribute {
+                        flagged,
+                        to,
+                        object,
+                        member,
+                        flag,
+                    } => {
+                        let name = &unit.names[(member & !SHADOWED) as usize];
+                        let flag = match flag {
+                            DYNAMIC => Value::Bool(false),
+                            UNKNOWN => Value::None,
+                            register => window[register as usize],
+                        };
+                        let (mut value, is_static, receiver, charge) = self.attribute(
+                            globals,
+                            get!(object),
+                            name,
+                            member & SHADOWED != 0,
+                            flag,
+                        )?;
+                        if let Some(receiver) = receiver {
+                            let Some(Object::Function(function)) = self.vm.heap.get(value) else {
+                                return abort("error_unknown_method");
+                            };
+                            let mut function = function.clone();
+                            function.method_object = Some(receiver);
+                            value = self.vm.heap.function(function);
+                        }
+                        set!(to, value);
+                        if flagged {
+                            set!(to + 1, Value::Bool(is_static));
+                        }
+                        charge!(charge);
+                    }
+                    Op::SetAttribute {
+                        object,
+                        member,
+                        from,
+                        flag,
+                    } => {
+                        let is_static = match flag {
+                            DYNAMIC => false,
+                            UNKNOWN => return abort("unknown static flag"),
+                            register => window[register as usize] == Value::Bool(true),
+                        };
+                        let name = &unit.names[member as usize];
+                        self.vm.heap.namespace_set(
+                            get!(object),
+                            name.text.to_string(),
+                            get!(from),
+                        )?;
+                        charge!(f64::from(!is_static));
+                    }
+                    Op::UpdateAttribute {
+                        op,
+                        object,
+                        member,
+                        from,
+                        flag,
+                    } => {
+                        let is_static = match flag {
+                            DYNAMIC => false,
+                            UNKNOWN => return abort("unknown static flag"),
+                            register => window[register as usize] == Value::Bool(true),
+                        };
+                        let name = &unit.names[member as usize];
+                        let object = get!(object);
+                        if !matches!(self.vm.heap.get(object), Some(Object::Module(_))) {
+                            return abort("error_attribute_on_non_module");
+                        }
+                        let before = self.vm.heap.namespace_lookup(object, &name.text)?.0;
+                        let (value, steps) = self.updated(op, before, get!(from))?;
+                        self.vm
+                            .heap
+                            .namespace_set(object, name.text.to_string(), value)?;
+                        charge!(f64::from(steps + i32::from(!is_static)));
+                    }
+                    Op::Method {
+                        base,
+                        object,
+                        member,
+                        flag,
+                    } => {
+                        let name = &unit.names[(member & !SHADOWED) as usize];
+                        let flag = match flag {
+                            DYNAMIC => Value::Bool(false),
+                            UNKNOWN => Value::None,
+                            register => window[register as usize],
+                        };
+                        let (value, is_static, receiver, charge) = self.attribute(
+                            globals,
+                            get!(object),
+                            name,
+                            member & SHADOWED != 0,
+                            flag,
+                        )?;
+                        set!(base, value);
+                        set!(base + 1, Value::Bool(is_static));
+                        set!(base + 2, receiver.unwrap_or(Value::Null));
+                        charge!(charge);
+                    }
+                    Op::Call {
+                        base: start,
+                        count,
+                        to,
+                    } => {
+                        let function = window[start as usize];
+                        let flag = window[start as usize + 1];
+                        if window[start as usize + 2] == Value::Null {
+                            // A function bound to a receiver passes it first.
+                            let receiver = match self.vm.heap.get(function) {
+                                Some(Object::Function(function)) => function.method_object,
+                                _ => return abort("error_not_a_function"),
+                            };
+                            if let Some(receiver) = receiver {
+                                window[start as usize + 2] = receiver;
+                            }
+                        }
+                        let method = window[start as usize + 2] != Value::Null;
+                        let (first, count) = if method {
+                            (start + 2, count + 1)
+                        } else {
+                            (start + 3, count)
+                        };
+                        enter!(function, flag, true, first, count, to);
+                    }
+                    Op::CallGlobal {
+                        name,
+                        base: first,
+                        count,
+                        to,
+                    } => {
+                        let binding = global(&self.vm.heap, globals, &unit.names[name as usize])?;
+                        let (value, flag) = (binding.value, Value::Bool(binding.is_static));
+                        enter!(value, flag, false, first, count, to);
+                    }
+                    Op::Builtin {
+                        code,
+                        count,
+                        late,
+                        to,
+                        name,
+                        first,
+                        second,
+                    } => {
+                        let mut charged = false;
+                        if !self.ready[code as usize] {
+                            let name = &unit.names[name as usize];
+                            match self.named(globals, name, code as usize)? {
+                                Named::Original => {}
+                                Named::Charged if !late => charged = true,
+                                Named::Other(value, flag) if !late => {
+                                    let spare = unit.size - 4;
+                                    if count > 0 {
+                                        set!(spare, get!(first));
+                                    }
+                                    if count > 1 {
+                                        set!(spare + 1, get!(second));
+                                    }
+                                    enter!(value, flag, false, spare, count, to);
+                                }
+                                _ => return abort("rebound builtin with late arguments"),
+                            }
+                        }
+                        call_builtin!(
+                            u16::from(code),
+                            charged,
+                            count as usize,
+                            to,
+                            |position: usize| if position == 0 {
+                                get!(first)
+                            } else {
+                                get!(second)
+                            }
+                        );
+                    }
+                    Op::BuiltinFlag { code, to, name } => {
+                        let is_static = self.ready[code as usize] || {
+                            let binding =
+                                global(&self.vm.heap, globals, &unit.names[name as usize])?;
+                            if binding.value != self.vm.builtins[code as usize] {
+                                return abort("rebound builtin's flag");
+                            }
+                            binding.is_static
+                        };
+                        set!(to, Value::Bool(is_static));
+                    }
+                    Op::BuiltinMany {
+                        code,
+                        late,
+                        to,
+                        name,
+                        base: first,
+                        count,
+                    } => {
+                        let mut charged = false;
+                        if !self.ready[code as usize] {
+                            let name = &unit.names[name as usize];
+                            match self.named(globals, name, code as usize)? {
+                                Named::Original => {}
+                                Named::Charged if !late => charged = true,
+                                Named::Other(value, flag) if !late => {
+                                    enter!(value, flag, false, first, count, to);
+                                }
+                                _ => return abort("rebound builtin with late arguments"),
+                            }
+                        }
+                        call_builtin!(
+                            u16::from(code),
+                            charged,
+                            count as usize,
+                            to,
+                            |position: usize| window[first as usize + position]
+                        );
+                    }
+                    Op::ForRange {
+                        count,
+                        late,
+                        name,
+                        base,
+                    } => {
+                        if !self.ready[builtin::RANGE as usize] {
+                            let name = &unit.names[name as usize];
+                            let named = self.named(globals, name, builtin::RANGE as usize)?;
+                            if late || matches!(named, Named::Other(..)) {
+                                return abort("rebound range");
+                            }
+                        }
+                        let number =
+                            |position: u16| match window[(base + position) as usize].number() {
+                                Some(number) => Ok(number),
+                                None => abort("error_wrong_args"),
+                            };
+                        let (start, end, step) = match count {
+                            1 => (0.0, number(0)?, 1.0),
+                            2 => (number(0)?, number(1)?, 1.0),
+                            _ => (number(0)?, number(1)?, number(2)?),
+                        };
+                        drone
+                            .iterators
+                            .push(ValueIterator::range(start, end, step)?);
+                        // The call to range, then the loop's setup.
+                        branch!(None, 2_u8, pc);
+                    }
+                    Op::For { from } => {
+                        let iterator = self.vm.heap.iterator(get!(from))?;
+                        drone.iterators.push(iterator);
+                        charge!(1.0);
+                    }
+                    Op::Next { to, exit } => {
+                        let Some(iterator) = drone.iterators.last_mut() else {
+                            return abort("iterator");
+                        };
+                        let value = match iterator.next_in_range() {
+                            Some(number) => number.map(Value::Number),
+                            None => self.vm.heap.next(iterator)?,
+                        };
+                        match value {
+                            Some(value) => set!(to, value),
+                            None => {
+                                drone.iterators.pop();
+                                pc = exit as usize;
+                                continue;
+                            }
+                        }
+                    }
+                    Op::NextPair {
+                        first,
+                        second,
+                        exit,
+                    } => {
+                        let Some(iterator) = drone.iterators.last_mut() else {
+                            return abort("iterator");
+                        };
+                        let Some(value) = self.vm.heap.next(iterator)? else {
+                            drone.iterators.pop();
+                            pc = exit as usize;
+                            continue;
+                        };
+                        let (a, b, charge) = self.pair_of(value)?;
+                        set!(first, a);
+                        set!(second, b);
+                        if charge {
+                            charge!(1.0);
+                        }
+                    }
+                    Op::Break { leave, target } => {
+                        if leave {
+                            drone.iterators.pop();
+                        }
+                        pc = target as usize;
+                        if EDGE {
+                            drone.pending = Pending {
+                                zeros: 1,
+                                ..Pending::default()
+                            };
+                            leave!(Exit::Settle);
+                        }
+                        continue;
+                    }
+                    Op::Unpack { from, base, count } => {
+                        let value = get!(from);
+                        let start = base as usize;
+                        let charge =
+                            self.unpack(value, &mut window[start..start + count as usize])?;
+                        if charge {
+                            charge!(1.0);
+                        }
+                    }
+                    Op::UnpackPair {
+                        from,
+                        first,
+                        second,
+                    } => {
+                        let (a, b, charge) = self.pair_of(get!(from))?;
+                        set!(first, a);
+                        set!(second, b);
+                        if charge {
+                            charge!(1.0);
+                        }
+                    }
+                    Op::DefineGlobal {
+                        stable,
+                        name,
+                        function,
+                    } => {
+                        let name = &unit.names[name as usize];
+                        let value = self.define(module, drone.frame.scope, name, function);
+                        self.vm
+                            .heap
+                            .set_field(globals, name.symbol, &name.hint, value, stable);
+                        charge!(1.0);
+                    }
+                    Op::DefineScope {
+                        stable,
+                        slot,
+                        name,
+                        function,
+                    } => {
+                        let scope = drone.frame.scope;
+                        let value =
+                            self.define(module, scope, &unit.names[name as usize], function);
+                        self.vm.scopes[scope as usize].locals[slot as usize] = Local {
+                            value,
+                            is_static: stable,
+                        };
+                        charge!(1.0);
+                    }
+                    Op::Return { from } => {
+                        // Its zero charge comes before it leaves the function.
+                        if EDGE && !std::mem::take(&mut drone.skip) {
+                            drone.skip = true;
+                            pc = at;
+                            drone.pending = Pending {
+                                zeros: 1,
+                                ..Pending::default()
+                            };
+                            leave!(Exit::Settle);
+                        }
+                        drone.skip = false;
+                        finish_call!(get!(from));
+                    }
+                    Op::End => finish_call!(Value::None),
+                    Op::Import { site, index } => {
+                        match self.import(drone, window, site as usize, index as usize)? {
+                            None => {}
+                            Some(mut frame) => {
+                                frame.base = end as u32;
+                                frame.iterators = drone.iterators.len() as u32;
+                                // The statement runs again afterwards.
+                                drone.frame.pc = at as u32;
+                                let caller = std::mem::replace(&mut drone.frame, frame);
+                                drone.frames.push(caller);
+                                continue 'frame;
+                            }
+                        }
+                    }
+                    Op::RootEnd => {
+                        let Some(caller) = drone.frames.pop() else {
+                            drone.result = Value::None;
+                            leave!(Exit::Finished);
+                        };
+                        if let Some(module) = drone.importing.pop()
+                            && let Some(Object::Module(module)) = self.vm.heap.get_mut(module)
+                        {
+                            module.fully_initialized = true;
+                        }
+                        drone.iterators.truncate(drone.frame.iterators as usize);
+                        drone.frame = caller;
+                        continue 'frame;
+                    }
+                }
+                after!();
+            }
+        }
+    }
+    /// The elements of a pair being unpacked, and whether that costs an
+    /// operation.
+    #[inline(always)]
+    fn pair_of(&self, value: Value) -> Fallible<(Value, Value, bool)> {
+        match self.vm.heap.get(value) {
+            Some(Object::Tuple(values)) if values.len() == 2 => Ok((values[0], values[1], false)),
+            Some(Object::List(values)) if values.len() == 2 => Ok((values[0], values[1], true)),
+            _ => {
+                let mut pair = [Value::Null; 2];
+                let charge = self.unpack(value, &mut pair)?;
+                Ok((pair[0], pair[1], charge))
+            }
+        }
+    }
+    fn unpack(&self, value: Value, targets: &mut [Value]) -> Fallible<bool> {
+        let heap = &self.vm.heap;
+        match heap.get(value) {
+            Some(Object::Tuple(values)) if values.len() == targets.len() => {
+                targets.copy_from_slice(values);
+                Ok(false)
+            }
+            Some(Object::List(values)) if values.len() == targets.len() => {
+                targets.copy_from_slice(values);
+                Ok(true)
+            }
+            _ => {
+                if !heap.is_sequence(value) || heap.sequence_count(value)? as usize != targets.len()
+                {
+                    return abort("cannot unpack");
+                }
+                targets.copy_from_slice(&heap.materialize(value)?);
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// Finishes in the interpreter.
+    Local,
+    /// Goes through the scheduler.
+    Request,
+}
+const BUILTIN_KIND: [Kind; ast::BUILTINS.len()] = {
+    let mut kinds = [Kind::Request; ast::BUILTINS.len()];
+    let local = [
+        builtin::RANGE,
+        builtin::LEN,
+        builtin::ABS,
+        builtin::GET_TICK_COUNT,
+        builtin::RANDOM,
+        builtin::LIST,
+        builtin::SET,
+        builtin::DICT,
+        builtin::STR,
+        builtin::QUICK_PRINT,
+        builtin::MIN,
+        builtin::MAX,
+        builtin::APPEND,
+        builtin::ADD,
+        builtin::REMOVE,
+        builtin::INSERT,
+        builtin::POP,
+    ];
+    let mut index = 0;
+    while index < local.len() {
+        kinds[local[index] as usize] = Kind::Local;
+        index += 1;
+    }
+    kinds
+};

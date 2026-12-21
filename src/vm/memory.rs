@@ -33,6 +33,10 @@ struct ScopeGraph<'a> {
 }
 impl ScopeGraph<'_> {
     fn push_code_values(&mut self, id: u32, out: &mut Vec<Value>) -> Result<()> {
+        // The fast engine keeps no code instances.
+        if self.codes.is_empty() {
+            return Ok(());
+        }
         let code = self
             .codes
             .get(id as usize)
@@ -148,6 +152,9 @@ impl ScopeCloner for ScopeCopies<'_> {
         let Implementation::Script { module, node } = implementation else {
             return Ok(implementation);
         };
+        if self.codes.is_empty() {
+            return Ok(implementation);
+        }
         let target = if self.last_code.0 == module {
             self.last_code.1
         } else if let Some(target) = self.code_copies.get(&module) {
@@ -286,7 +293,6 @@ impl Vm {
         extra: &[Value],
     ) -> Result<Collection> {
         let mut values = extra.to_vec();
-        values.extend(self.builtins.iter().copied());
         for code in &self.codes {
             if code.live {
                 values.extend(
@@ -302,6 +308,17 @@ impl Vm {
         for thread in threads {
             thread.roots(&mut values, &mut roots, &mut codes);
         }
+        self.collect_roots(values, roots, vec![], codes)
+    }
+    /// Frees everything the roots do not reach.
+    pub(super) fn collect_roots(
+        &mut self,
+        mut values: Vec<Value>,
+        roots: Vec<u32>,
+        mut stores: Vec<StoreId>,
+        codes: Vec<u32>,
+    ) -> Result<Collection> {
+        values.extend(self.builtins.iter().copied());
         let mut graph = ScopeGraph {
             scopes: &self.scopes,
             codes: &self.codes,
@@ -309,7 +326,6 @@ impl Vm {
             marked_scopes: vec![0; self.scopes.len()],
             marked_value_scopes: vec![false; self.scopes.len()],
         };
-        let mut stores = vec![];
         for scope in roots {
             graph.push_scope_stores(scope, &mut stores)?;
             graph.push_scope_values(scope, &mut values)?;

@@ -276,7 +276,7 @@ impl Vm {
                     thread.active.value = value;
                     charge!(f64::from(steps));
                 } else {
-                    let result = check!(self.binary_value(left, right, op.text(), host));
+                    let result = check!(self.binary_value(left, right, op, host));
                     thread.active.value = result.value;
                     charge!(f64::from(result.steps));
                 }
@@ -698,7 +698,7 @@ impl Vm {
                             steps += 1;
                             truth
                         } else {
-                            check!(self.pair(left, right, op.text(), &mut steps, host, true))
+                            check!(self.pair(left, right, op, &mut steps, host, true))
                         };
                         if !truth {
                             result = false;

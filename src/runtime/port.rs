@@ -487,7 +487,7 @@ impl World {
         name.cloned()
             .ok_or_else(|| "invalid catalogue index".into())
     }
-    fn action_request(&self, code: u16, args: &[Value]) -> Result<Action, String> {
+    pub(crate) fn action_request(&self, code: u16, args: &[Value]) -> Result<Action, String> {
         let direction = || match args.first() {
             Some(Value::Direction(value)) => Ok(Direction::ALL[*value as usize]),
             _ => Err("expected direction".to_string()),
@@ -569,7 +569,7 @@ impl World {
             }
         })
     }
-    fn mining_request(
+    pub(crate) fn mining_request(
         &self,
         code: u16,
         args: &[Value],
@@ -631,7 +631,11 @@ impl World {
             }
         })
     }
-    fn world_value(&self, heap: &mut Heap, value: surface::Value) -> Result<Value, String> {
+    pub(crate) fn world_value(
+        &self,
+        heap: &mut Heap,
+        value: surface::Value,
+    ) -> Result<Value, String> {
         Ok(match value {
             surface::Value::None => Value::None,
             surface::Value::Bool(value) => Value::Bool(value),

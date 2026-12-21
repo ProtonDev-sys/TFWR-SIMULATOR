@@ -705,6 +705,30 @@ pub struct ValueIterator {
     pub end: i32,
 }
 
+impl ValueIterator {
+    /// Iterates over a range that has no object.
+    #[inline]
+    pub(crate) fn range(start: f64, end: f64, step: f64) -> Result<Self> {
+        let range = ScriptRange::new(start, end, step)
+            .map_err(|_| ValueError::new("error_zero_step_size"))?;
+        Ok(Self {
+            source: Value::Null,
+            index: -1,
+            kind: IterKind::Range(range.iter()),
+            start: -1,
+            end: -1,
+        })
+    }
+    /// The next number of a range iterator; None for any other iterator.
+    #[inline(always)]
+    pub(crate) fn next_in_range(&mut self) -> Option<Option<f64>> {
+        match &mut self.kind {
+            IterKind::Range(range) => Some(range.next()),
+            _ => None,
+        }
+    }
+}
+
 impl Heap {
     pub fn new() -> Self {
         Self::default()
@@ -1040,6 +1064,56 @@ impl Heap {
         let binding = &mut store.fields[position];
         binding.value = value;
         binding.is_static = is_static;
+    }
+    /// The binding of `symbol`, found through a position hint that later
+    /// lookups at the same place reuse.
+    #[inline(always)]
+    pub(crate) fn field(
+        &self,
+        id: StoreId,
+        symbol: u32,
+        hint: &std::cell::Cell<u32>,
+    ) -> Option<&Binding> {
+        let store = self.stores[id.0 as usize].as_ref()?;
+        if let Some(binding) = store.fields.get(hint.get() as usize)
+            && binding.symbol == symbol
+        {
+            return Some(binding);
+        }
+        let position = *store.index.get(&symbol)?;
+        hint.set(position as u32);
+        store.fields.get(position)
+    }
+    /// Sets the binding of `symbol`, looked up like `field`.
+    #[inline(always)]
+    pub(crate) fn set_field(
+        &mut self,
+        id: StoreId,
+        symbol: u32,
+        hint: &std::cell::Cell<u32>,
+        value: Value,
+        is_static: bool,
+    ) {
+        if let Some(store) = self.stores[id.0 as usize].as_mut()
+            && let Some(binding) = store.fields.get_mut(hint.get() as usize)
+            && binding.symbol == symbol
+        {
+            binding.value = value;
+            binding.is_static = is_static;
+            store.version = store.version.wrapping_add(1);
+            return;
+        }
+        self.store_set_symbol(id, symbol, value, is_static);
+        if let Some(position) = self.store_position(id, symbol, hint.get() as usize) {
+            hint.set(position as u32);
+        }
+    }
+    /// A new store with the same fields as `template`.
+    pub(crate) fn new_store_like(&mut self, template: StoreId) -> StoreId {
+        let namespace = self.store(template).clone();
+        let id = self.new_store();
+        self.stores[id.0 as usize] = Some(namespace);
+        id
     }
     pub fn store_set_symbol(&mut self, id: StoreId, symbol: u32, value: Value, is_static: bool) {
         let store = self.stores[id.0 as usize].as_mut().expect("live namespace");

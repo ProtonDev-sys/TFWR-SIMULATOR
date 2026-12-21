@@ -1,3 +1,4 @@
+use super::compile::Operator;
 use super::*;
 
 impl Vm {
@@ -21,11 +22,12 @@ impl Vm {
             _ => return Err(ValueError::new("unsupported_unary_operator")),
         })
     }
-    fn function_operator(&self, left: Value, right: Value, op: &str) -> Result<()> {
+    fn function_operator(&self, left: Value, right: Value, op: Operator) -> Result<()> {
+        use Operator::{And, Dot, Eq, In, Ne, NotIn, Or};
         if (matches!(self.heap.get(left), Some(Object::Function(_)))
             || matches!(self.heap.get(right), Some(Object::Function(_))))
-            && ((!matches!(op, "and" | "or" | "." | "==" | "!=" | "in" | "not in"))
-                || (self.error_forgot_call && matches!(op, "==" | "!=" | "in" | "not in")))
+            && ((!matches!(op, And | Or | Dot | Eq | Ne | In | NotIn))
+                || (self.error_forgot_call && matches!(op, Eq | Ne | In | NotIn)))
         {
             return Err(ValueError::new("error_function_in_operator"));
         }
@@ -35,20 +37,20 @@ impl Vm {
         &self,
         left: Value,
         right: Value,
-        op: &str,
+        op: Operator,
         steps: &mut i32,
         host: &impl Host,
         chain: bool,
     ) -> Result<bool> {
         self.function_operator(left, right, op)?;
         Ok(match op {
-            "==" => self.heap.py_equals(left, right, steps)?,
-            "!=" => !self.heap.py_equals(left, right, steps)?,
-            ">=" => self.heap.compare_with(left, right, steps, host)? >= 0,
-            "<=" => self.heap.compare_with(left, right, steps, host)? <= 0,
-            ">" => self.heap.compare_with(left, right, steps, host)? > 0,
-            "<" => self.heap.compare_with(left, right, steps, host)? < 0,
-            "in" | "not in" => {
+            Operator::Eq => self.heap.py_equals(left, right, steps)?,
+            Operator::Ne => !self.heap.py_equals(left, right, steps)?,
+            Operator::Ge => self.heap.compare_with(left, right, steps, host)? >= 0,
+            Operator::Le => self.heap.compare_with(left, right, steps, host)? <= 0,
+            Operator::Gt => self.heap.compare_with(left, right, steps, host)? > 0,
+            Operator::Lt => self.heap.compare_with(left, right, steps, host)? < 0,
+            Operator::In | Operator::NotIn => {
                 let found =
                     if matches!(self.heap.get(right), Some(Object::Dict(_) | Object::Set(_))) {
                         let mut ignored = -1;
@@ -63,7 +65,7 @@ impl Vm {
                     } else {
                         self.heap.contains(right, left, steps)?
                     };
-                if op == "not in" { !found } else { found }
+                if op == Operator::NotIn { !found } else { found }
             }
             _ => {
                 if left.number().is_none() || right.number().is_none() {
@@ -77,31 +79,41 @@ impl Vm {
         &mut self,
         left: Value,
         right: Value,
-        op: &str,
+        op: Operator,
         host: &impl Host,
     ) -> Result<value::Costed> {
         self.function_operator(left, right, op)?;
-        if op == "+" && (left.number().is_none() || right.number().is_none()) {
+        if op == Operator::Add && (left.number().is_none() || right.number().is_none()) {
             return self.heap.concat(left, right);
         }
-        if op == "[]" {
+        if op == Operator::Index {
             let indices = self.sequence(right)?;
             let mut steps = 0;
             let value = self.heap.index(left, &indices, &mut steps, None)?;
             return Ok(value::Costed { value, steps });
         }
-        if matches!(op, "==" | "!=" | ">=" | "<=" | ">" | "<" | "in" | "not in") {
+        if matches!(
+            op,
+            Operator::Eq
+                | Operator::Ne
+                | Operator::Ge
+                | Operator::Le
+                | Operator::Gt
+                | Operator::Lt
+                | Operator::In
+                | Operator::NotIn
+        ) {
             let mut steps = 0;
             let value = Value::Bool(self.pair(left, right, op, &mut steps, host, false)?);
             return Ok(value::Costed { value, steps });
         }
-        if matches!(op, "and" | "or") {
+        if matches!(op, Operator::And | Operator::Or) {
             return Ok(value::Costed {
                 value: right,
                 steps: 1,
             });
         }
-        if op == "." {
+        if op == Operator::Dot {
             let Some(Object::Function(function)) = self.heap.get(right) else {
                 return Err(ValueError::new("error_unknown_method"));
             };
@@ -112,7 +124,9 @@ impl Vm {
                 steps: 0,
             });
         }
-        if right.number() == Some(0.0) && matches!(op, "/" | "//" | "%") {
+        if right.number() == Some(0.0)
+            && matches!(op, Operator::Div | Operator::Floor | Operator::Mod)
+        {
             return Err(ValueError::new("error_division_by_zero"));
         }
         let lhs = left
@@ -122,13 +136,13 @@ impl Vm {
             .number()
             .ok_or_else(|| ValueError::new("error_bad_bin_operator"))?;
         let value = match op {
-            "+" => lhs + rhs,
-            "-" => lhs - rhs,
-            "*" => lhs * rhs,
-            "/" => lhs / rhs,
-            "//" => crate::script::floor_division(lhs, rhs),
-            "%" => crate::script::modulo(lhs, rhs),
-            "**" => host.pow(lhs, rhs)?,
+            Operator::Add => lhs + rhs,
+            Operator::Sub => lhs - rhs,
+            Operator::Mul => lhs * rhs,
+            Operator::Div => lhs / rhs,
+            Operator::Floor => crate::script::floor_division(lhs, rhs),
+            Operator::Mod => crate::script::modulo(lhs, rhs),
+            Operator::Pow => host.pow(lhs, rhs)?,
             _ => return Err(ValueError::new("unsupported_binary_operator")),
         };
         Ok(value::Costed {

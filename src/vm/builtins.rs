@@ -33,8 +33,80 @@ impl Vm {
             }
         }
         let result = match code {
+            builtin::GET_TICK_COUNT => {
+                if !arguments.is_empty() {
+                    return Err(ValueError::new("error_expected_no_args"));
+                }
+                value::Costed {
+                    value: Value::Number(thread.op_count - thread.start_ops),
+                    steps: 0,
+                }
+            }
+            builtin::RANDOM => {
+                if !arguments.is_empty() {
+                    return Err(ValueError::new("error_expected_no_args"));
+                }
+                value::Costed {
+                    value: Value::Number(host.script_random(thread)?),
+                    steps: 1,
+                }
+            }
+            builtin::PRINT => {
+                let text = self.joined(&arguments, host)?;
+                let text = self.heap.text(text);
+                thread.request = Some(Request {
+                    name,
+                    code,
+                    arguments: vec![text],
+                });
+                return Ok(0.0);
+            }
+            _ => {
+                if let Some(result) = self.compute(code, &arguments, host)? {
+                    thread.active.value = result.value;
+                    thread.recycle_arguments(arguments);
+                    return Ok(f64::from(result.steps));
+                }
+                if code == builtin::SIMULATE && !thread.is_main {
+                    return Err(ValueError::new(
+                        "simulate can only be called from the main execution",
+                    ));
+                }
+                self.validate_request(code, &mut arguments, host)?;
+                thread.request = Some(Request {
+                    name,
+                    code,
+                    arguments,
+                });
+                return Ok(0.0);
+            }
+        };
+        thread.active.value = result.value;
+        thread.recycle_arguments(arguments);
+        Ok(f64::from(result.steps))
+    }
+    /// The printed text of a `print` or `quick_print` call.
+    pub(super) fn joined(&self, arguments: &[Value], host: &impl Host) -> Result<Vec<u16>> {
+        let mut text = vec![];
+        for (index, value) in arguments.iter().enumerate() {
+            if index > 0 {
+                text.push(32);
+            }
+            text.extend(self.heap.nice_string(*value, host)?);
+        }
+        Ok(text)
+    }
+    /// Builtins that touch neither the calling drone nor the world. None for
+    /// any other builtin.
+    pub(super) fn compute(
+        &mut self,
+        code: u16,
+        arguments: &[Value],
+        host: &mut impl Host,
+    ) -> Result<Option<value::Costed>> {
+        Ok(Some(match code {
             builtin::RANGE => {
-                let (start, end, step) = match arguments.as_slice() {
+                let (start, end, step) = match arguments {
                     [end] => (0.0, number(end)?, 1.0),
                     [start, end] => (number(start)?, number(end)?, 1.0),
                     [start, end, step] => (number(start)?, number(end)?, number(step)?),
@@ -57,7 +129,7 @@ impl Vm {
                         steps: 1,
                     }
                 } else {
-                    length(&arguments, 1)?;
+                    length(arguments, 1)?;
                     if !self.heap.is_sequence(arguments[0]) {
                         return Err(ValueError::new("error_wrong_args"));
                     }
@@ -68,27 +140,9 @@ impl Vm {
                 }
             }
             builtin::ABS => {
-                length(&arguments, 1)?;
+                length(arguments, 1)?;
                 value::Costed {
                     value: Value::Number(number(&arguments[0])?.abs()),
-                    steps: 1,
-                }
-            }
-            builtin::GET_TICK_COUNT => {
-                if !arguments.is_empty() {
-                    return Err(ValueError::new("error_expected_no_args"));
-                }
-                value::Costed {
-                    value: Value::Number(thread.op_count - thread.start_ops),
-                    steps: 0,
-                }
-            }
-            builtin::RANDOM => {
-                if !arguments.is_empty() {
-                    return Err(ValueError::new("error_expected_no_args"));
-                }
-                value::Costed {
-                    value: Value::Number(host.script_random(thread)?),
                     steps: 1,
                 }
             }
@@ -120,28 +174,12 @@ impl Vm {
                     steps: 1,
                 }
             }
-            builtin::QUICK_PRINT | builtin::PRINT => {
-                let mut text = vec![];
-                for (index, value) in arguments.iter().enumerate() {
-                    if index > 0 {
-                        text.push(32);
-                    }
-                    text.extend(self.heap.nice_string(*value, host)?);
-                }
-                if code == builtin::QUICK_PRINT {
-                    host.output(&text)?;
-                    value::Costed {
-                        value: Value::None,
-                        steps: 0,
-                    }
-                } else {
-                    let text = self.heap.text(text);
-                    thread.request = Some(Request {
-                        name,
-                        code,
-                        arguments: vec![text],
-                    });
-                    return Ok(0.0);
+            builtin::QUICK_PRINT => {
+                let text = self.joined(arguments, host)?;
+                host.output(&text)?;
+                value::Costed {
+                    value: Value::None,
+                    steps: 0,
                 }
             }
             builtin::MIN | builtin::MAX => {
@@ -157,9 +195,10 @@ impl Vm {
                     && let Some(value::Object::Range(range)) = self.heap.get(arguments[0])
                     && let Some((value, steps)) = range.bounded_extremum(code == builtin::MAX)
                 {
-                    thread.active.value = Value::Number(value);
-                    thread.recycle_arguments(arguments);
-                    return Ok(f64::from(steps));
+                    return Ok(Some(value::Costed {
+                        value: Value::Number(value),
+                        steps,
+                    }));
                 }
                 let mut iterator = if arguments.len() == 1 {
                     Some(
@@ -202,11 +241,11 @@ impl Vm {
                 }
             }
             builtin::APPEND => {
-                length(&arguments, 2)?;
+                length(arguments, 2)?;
                 self.heap.append(arguments[0], arguments[1])?
             }
             builtin::ADD => {
-                length(&arguments, 2)?;
+                length(arguments, 2)?;
                 self.heap.add(arguments[0], arguments[1])?
             }
             builtin::REMOVE => {
@@ -218,11 +257,11 @@ impl Vm {
                 }) {
                     return Err(ValueError::new("error_remove_on_non_list_or_set"));
                 }
-                length(&arguments, 2)?;
+                length(arguments, 2)?;
                 self.heap.remove(arguments[0], arguments[1])?
             }
             builtin::INSERT => {
-                length(&arguments, 3)?;
+                length(arguments, 3)?;
                 let index = arguments[1]
                     .number()
                     .ok_or_else(|| ValueError::new("error_wrong_args"))?;
@@ -239,34 +278,18 @@ impl Vm {
                 }
                 if matches!(self.heap.get(arguments[0]), Some(Object::List(_))) {
                     if arguments.len() > 1 {
-                        length(&arguments, 2)?;
+                        length(arguments, 2)?;
                     }
                     self.heap.pop(arguments[0], arguments.get(1).copied())?
                 } else {
-                    length(&arguments, 2)?;
+                    length(arguments, 2)?;
                     self.heap.pop(arguments[0], Some(arguments[1]))?
                 }
             }
-            _ => {
-                if code == builtin::SIMULATE && !thread.is_main {
-                    return Err(ValueError::new(
-                        "simulate can only be called from the main execution",
-                    ));
-                }
-                self.validate_request(code, &mut arguments, host)?;
-                thread.request = Some(Request {
-                    name,
-                    code,
-                    arguments,
-                });
-                return Ok(0.0);
-            }
-        };
-        thread.active.value = result.value;
-        thread.recycle_arguments(arguments);
-        Ok(f64::from(result.steps))
+            _ => return Ok(None),
+        }))
     }
-    fn validate_request(
+    pub(super) fn validate_request(
         &self,
         code: u16,
         arguments: &mut Vec<Value>,

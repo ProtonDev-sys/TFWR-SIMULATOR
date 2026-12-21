@@ -13,12 +13,16 @@ use crate::{
     runtime::{Execution, Progress},
     stock::Stock,
     streams::{Entropy, StreamFactory},
+    surface::World,
     value::Sharing,
-    vm::{CodeCache, Vm},
+    vm::{CodeCache, Vm, fast},
 };
 
 /// Distinct sites a batch may ban before it leaves sharing off.
 const MAX_SHARING_VIOLATIONS: u32 = 8;
+/// Runs the fast engine may give up on before a batch that it never finished
+/// a run of goes straight to the reference interpreter.
+const MAX_FAST_ABORTS: u32 = 2;
 use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -26,7 +30,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::Instant,
@@ -447,6 +451,39 @@ pub struct Prepared {
     /// Allocation sites that a run wrote after sharing their objects, learnt
     /// by every worker's seeds together, and how many runs were repeated.
     sharing: Mutex<(FxHashSet<u32>, u32)>,
+    /// Runs the fast engine gave up on. Any finished run clears it.
+    fast_aborts: AtomicU32,
+}
+
+/// One attempt at a seed.
+enum Attempt {
+    Done(Json),
+    /// A shared object from this allocation site was written to.
+    Shared(u32),
+    /// The fast engine gave up.
+    Aborted,
+}
+
+/// What a finished attempt reports.
+struct Finish<'a> {
+    status: &'a str,
+    error: Json,
+    world: &'a World,
+    global_ops: f64,
+    finished: bool,
+    output: &'a [Vec<u16>],
+    events: u64,
+    timing: Json,
+}
+
+/// `TFWR_ENGINE=reference` leaves the fast engine out, and `trace` prints why
+/// it gave up. Results are the same either way.
+fn engine_option(name: &str) -> bool {
+    static OPTION: OnceLock<Option<String>> = OnceLock::new();
+    OPTION
+        .get_or_init(|| std::env::var("TFWR_ENGINE").ok())
+        .as_deref()
+        == Some(name)
 }
 
 impl Prepared {
@@ -659,6 +696,7 @@ impl Prepared {
             compiler: compiler.clone(),
             request_sha256,
             sharing: Mutex::default(),
+            fast_aborts: AtomicU32::new(0),
         })))
     }
 
@@ -722,48 +760,53 @@ impl Prepared {
             Some(key) => Entropy::native_keyed(key),
             None => Entropy::seeded(seed),
         };
+        let mut fast = self.aot_result.is_none()
+            && self.globals.is_none()
+            && !engine_option("reference")
+            && self.fast_aborts.load(Ordering::Relaxed) < MAX_FAST_ABORTS;
         // A violated run stops at the write; the seed runs again with the
         // site banned. Each attempt bans a new site, so after enough distinct
         // sites, sharing is not worth retrying for this script.
         loop {
-            let banned = {
+            let sharing = {
                 let sharing = self.sharing.lock().unwrap();
-                (sharing.1 < MAX_SHARING_VIOLATIONS).then(|| sharing.0.clone())
+                (sharing.1 < MAX_SHARING_VIOLATIONS).then(|| Sharing::new(sharing.0.clone()))
             };
-            let Some(banned) = banned else {
-                break;
+            let attempt = if fast {
+                self.attempt_fast(seed, entropy, source(), sharing, started, cache)?
+            } else {
+                self.attempt(seed, entropy, source(), sharing, started, cache)?
             };
-            let (row, sharing) = self.run_seed_with(
-                seed,
-                entropy,
-                source(),
-                Some(Sharing::new(banned)),
-                started,
-                cache,
-            )?;
-            let Some(site) = sharing.and_then(|sharing| sharing.violation) else {
-                return Ok(row);
-            };
-            let mut sharing = self.sharing.lock().unwrap();
-            // Workers that find the same site together count it once.
-            if sharing.0.insert(site) {
-                sharing.1 += 1;
+            match attempt {
+                Attempt::Done(row) => {
+                    if fast {
+                        self.fast_aborts.store(0, Ordering::Relaxed);
+                    }
+                    return Ok(row);
+                }
+                Attempt::Aborted => {
+                    self.fast_aborts.fetch_add(1, Ordering::Relaxed);
+                    fast = false;
+                }
+                Attempt::Shared(site) => {
+                    let mut sharing = self.sharing.lock().unwrap();
+                    // Workers that find the same site together count it once.
+                    if sharing.0.insert(site) {
+                        sharing.1 += 1;
+                    }
+                }
             }
         }
-        Ok(self
-            .run_seed_with(seed, entropy, source(), None, started, cache)?
-            .0)
     }
 
-    fn run_seed_with(
+    /// The seed's world, and a VM with its sources but no code.
+    fn begin(
         &self,
         seed: i32,
-        entropy: EntropyMode,
         source: Entropy,
         sharing: Option<Sharing>,
-        started: Instant,
         cache: &mut CodeCache,
-    ) -> Result<(Json, Option<Sharing>), String> {
+    ) -> Result<(World, Vm), String> {
         let mut factory = StreamFactory::new(source);
         let mut world = self
             .config
@@ -781,19 +824,97 @@ impl Prepared {
         let mut vm =
             Vm::with_shared_environment(Arc::clone(&self.sources), Arc::clone(&self.environment));
         vm.adopt_cache(std::mem::take(cache));
-        vm.use_prepared_workspace(Arc::clone(&self.workspace));
-        vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
         if let Some(sharing) = sharing {
             vm.heap.enable_sharing(sharing);
         }
-        let mut execution = Execution::new(world, vm, &self.entry)?;
-        let mut host = Services::new(
+        Ok((world, vm))
+    }
+
+    fn services(&self) -> Services {
+        Services::new(
             Arc::clone(&self.catalogue),
             Box::new(OriginalCollation {
                 culture: crate::case::Culture::EnGb,
             }),
             Box::new(OriginalFormat),
+        )
+    }
+
+    fn attempt_fast(
+        &self,
+        seed: i32,
+        entropy: EntropyMode,
+        source: Entropy,
+        sharing: Option<Sharing>,
+        started: Instant,
+        cache: &mut CodeCache,
+    ) -> Result<Attempt, String> {
+        let (world, vm) = self.begin(seed, source, sharing, cache)?;
+        let engine = fast::Engine::new(world, vm, self.services(), &self.entry, &self.program);
+        let initialized = Instant::now();
+        let run = engine.and_then(|mut engine| {
+            let end = engine.run(self.maximum)?;
+            Ok((engine, end))
+        });
+        let (mut engine, (progress, events)) = match run {
+            Ok(run) => run,
+            Err(fast::Abort(reason)) => {
+                if engine_option("trace") {
+                    eprintln!("seed {seed}: the fast engine gave up: {reason}");
+                }
+                return Ok(Attempt::Aborted);
+            }
+        };
+        let execution_wall = initialized.elapsed().as_secs_f64();
+        if let Some(site) = engine
+            .vm
+            .heap
+            .take_sharing()
+            .and_then(|sharing| sharing.violation)
+        {
+            *cache = engine.vm.take_cache();
+            return Ok(Attempt::Shared(site));
+        }
+        let finished = progress == Progress::Finished;
+        let row = self.report(
+            seed,
+            entropy,
+            Finish {
+                status: if finished {
+                    "finished"
+                } else {
+                    "simulation_limit"
+                },
+                error: Json::Null,
+                world: &engine.world,
+                global_ops: engine.global_ops,
+                finished,
+                output: &engine.host.output,
+                events,
+                timing: json!({
+                    "initialization_wall_seconds": (initialized - started).as_secs_f64(),
+                    "execution_wall_seconds": execution_wall,
+                }),
+            },
         );
+        *cache = engine.vm.take_cache();
+        Ok(Attempt::Done(row))
+    }
+
+    fn attempt(
+        &self,
+        seed: i32,
+        entropy: EntropyMode,
+        source: Entropy,
+        sharing: Option<Sharing>,
+        started: Instant,
+        cache: &mut CodeCache,
+    ) -> Result<Attempt, String> {
+        let (world, mut vm) = self.begin(seed, source, sharing, cache)?;
+        vm.use_prepared_workspace(Arc::clone(&self.workspace));
+        vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
+        let mut execution = Execution::new(world, vm, &self.entry)?;
+        let mut host = self.services();
         if let Some(globals) = &self.globals {
             execution
                 .initialize_globals(globals, &host)
@@ -819,28 +940,51 @@ impl Prepared {
             (progress, events)
         };
         let execution_wall = initialized.elapsed().as_secs_f64();
-        let sharing = execution.vm.heap.take_sharing();
-        if sharing
-            .as_ref()
-            .is_some_and(|sharing| sharing.violation.is_some())
+        if let Some(site) = execution
+            .vm
+            .heap
+            .take_sharing()
+            .and_then(|sharing| sharing.violation)
         {
             *cache = execution.vm.take_cache();
-            return Ok((Json::Null, sharing));
+            return Ok(Attempt::Shared(site));
         }
-        let status = match progress {
-            Progress::Finished => "finished",
-            Progress::Goal => "simulation_limit",
-            Progress::Deadlocked => "deadlocked",
-            Progress::Paused => "runtime_error",
-            Progress::Fault => "native_runtime_fault",
-            _ => unreachable!(),
-        };
+        let row = self.report(
+            seed,
+            entropy,
+            Finish {
+                status: match progress {
+                    Progress::Finished => "finished",
+                    Progress::Goal => "simulation_limit",
+                    Progress::Deadlocked => "deadlocked",
+                    Progress::Paused => "runtime_error",
+                    Progress::Fault => "native_runtime_fault",
+                    _ => unreachable!(),
+                },
+                error: failure(&execution),
+                world: &execution.world,
+                global_ops: execution.global_ops,
+                finished: progress == Progress::Finished,
+                output: &host.output,
+                events,
+                timing: json!({
+                    "initialization_wall_seconds": (initialized - started).as_secs_f64(),
+                    "execution_wall_seconds": execution_wall,
+                }),
+            },
+        );
+        *cache = execution.vm.take_cache();
+        Ok(Attempt::Done(row))
+    }
+
+    fn report(&self, seed: i32, entropy: EntropyMode, finish: Finish<'_>) -> Json {
+        let world = finish.world;
         let items: BTreeMap<_, _> = self
             .catalogue
             .items
             .iter()
             .map(|definition| {
-                let value = execution.world.stock.items[definition.id];
+                let value = world.stock.items[definition.id];
                 let bits = format!("{:016x}", value.to_bits());
                 (
                     definition.name.clone(),
@@ -849,39 +993,34 @@ impl Prepared {
             })
             .collect();
         let goal = &self.config.goal;
-        let row = json!({
+        json!({
             "schema": "tfwr-rust-result-v1",
-            "status": status,
-            "error": failure(&execution),
+            "status": finish.status,
+            "error": finish.error,
             "mode": "normal",
             "rng_policies": false,
             "entropy": entropy.name(),
             "entry": self.entry,
             "seed": seed,
             "leaderboard": self.leaderboard,
-            "simulated_ns": execution.world.clock.now.0,
-            "simulated_seconds": execution.world.clock.now.seconds(),
-            "global_operations": execution.global_ops,
-            "global_operations_bits": format!("{:016x}", execution.global_ops.to_bits()),
-            "used_power": execution.world.used_power,
-            "goal_met": progress == Progress::Finished && goal.met(&execution.world),
+            "simulated_ns": world.clock.now.0,
+            "simulated_seconds": world.clock.now.seconds(),
+            "global_operations": finish.global_ops,
+            "global_operations_bits": format!("{:016x}", finish.global_ops.to_bits()),
+            "used_power": world.used_power,
+            "goal_met": finish.finished && goal.met(world),
             "goal_type": match goal {
                 Goal::Simulation => "simulation",
                 Goal::Reset(_) => "reset",
                 Goal::Resources(_) => "resources",
             },
             "items": items,
-            "output": host.output.iter().map(|units| String::from_utf16_lossy(units)).collect::<Vec<_>>(),
-            "output_utf16_units": host.output,
-            "events": events,
-            "timing": {
-                "initialization_wall_seconds": (initialized - started).as_secs_f64(),
-                "execution_wall_seconds": execution_wall,
-            },
-            "final_drones": execution.world.drones.iter().flatten().count(),
-        });
-        *cache = execution.vm.take_cache();
-        Ok((row, sharing))
+            "output": finish.output.iter().map(|units| String::from_utf16_lossy(units)).collect::<Vec<_>>(),
+            "output_utf16_units": finish.output,
+            "events": finish.events,
+            "timing": finish.timing,
+            "final_drones": world.drones.iter().flatten().count(),
+        })
     }
 }
 

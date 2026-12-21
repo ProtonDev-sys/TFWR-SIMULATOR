@@ -44,7 +44,7 @@ impl AssignOp {
 }
 
 /// Binary and comparison operators, decoded once instead of per evaluation.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Operator {
     Add,
     Sub,
@@ -68,7 +68,7 @@ pub(super) enum Operator {
     Other,
 }
 impl Operator {
-    fn of(op: &str) -> Self {
+    pub(super) fn of(op: &str) -> Self {
         match op {
             "+" => Self::Add,
             "-" => Self::Sub,
@@ -90,30 +90,6 @@ impl Operator {
             "in" => Self::In,
             "not in" => Self::NotIn,
             _ => Self::Other,
-        }
-    }
-    pub fn text(self) -> &'static str {
-        match self {
-            Self::Add => "+",
-            Self::Sub => "-",
-            Self::Mul => "*",
-            Self::Div => "/",
-            Self::Floor => "//",
-            Self::Mod => "%",
-            Self::Pow => "**",
-            Self::Index => "[]",
-            Self::Dot => ".",
-            Self::And => "and",
-            Self::Or => "or",
-            Self::Eq => "==",
-            Self::Ne => "!=",
-            Self::Gt => ">",
-            Self::Lt => "<",
-            Self::Ge => ">=",
-            Self::Le => "<=",
-            Self::In => "in",
-            Self::NotIn => "not in",
-            Self::Other => "?",
         }
     }
 }

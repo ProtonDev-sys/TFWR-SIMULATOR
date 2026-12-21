@@ -397,6 +397,8 @@ pub struct CodeCache {
     environment: Option<Arc<Environment>>,
     programs: HashMap<String, Result<Arc<Program>>>,
     compiled: Vec<CachedCompile>,
+    /// The fast engine's code.
+    lowered: fast::Lowered,
 }
 
 struct CachedCompile {
@@ -657,9 +659,11 @@ impl Vm {
                 .is_some_and(|environment| Arc::ptr_eq(environment, &self.environment));
         if !same_sources {
             cache.programs.clear();
+            cache.lowered.clear();
         }
         if !self.heap.adopt_symbols(std::mem::take(&mut cache.symbols)) {
             cache.compiled.clear();
+            cache.lowered.clear();
         }
         cache.sources = Some(Arc::clone(&self.sources));
         cache.environment = Some(Arc::clone(&self.environment));
@@ -1237,6 +1241,7 @@ impl Vm {
 
 mod builtins;
 mod compile;
+pub(crate) mod fast;
 mod input;
 pub mod interp;
 mod memory;
