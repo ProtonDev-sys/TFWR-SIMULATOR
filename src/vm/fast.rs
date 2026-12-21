@@ -322,13 +322,14 @@ impl Engine {
         (execution, self.host)
     }
     fn with_random(
-        world: World,
+        mut world: World,
         mut vm: Vm,
         host: Services,
         entry: &str,
         program: &Arc<Program>,
         random: MonoRandom,
     ) -> Fallible<Self> {
+        world.enable_fields();
         if !world.current_game_rules() || world.external_random() {
             return abort("older game rules");
         }

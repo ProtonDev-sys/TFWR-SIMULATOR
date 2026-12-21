@@ -24,10 +24,26 @@ struct Timer<E> {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Next<E> {
-    Timer { id: TimerId, event: E },
-    Execute { budget: Duration },
+    Timer {
+        id: TimerId,
+        event: E,
+    },
+    Execute {
+        budget: Duration,
+    },
     Idle,
     Paused,
+    /// Held timers may be due: `settle` them and advance again.
+    Held,
+}
+
+/// Timers their owner keeps to itself until one of them may be due. They
+/// belong behind the deferred ones that were there when they were made.
+#[derive(Clone, Copy, Debug)]
+struct Held {
+    key: u32,
+    place: usize,
+    least: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -41,6 +57,7 @@ pub struct Clock<E> {
     deferred: Vec<(i64, u32)>,
     deferred_live: usize,
     deferred_min: i64,
+    held: Vec<Held>,
     defer_enabled: bool,
     event_owner: Option<fn(&E) -> Option<TimerOwner>>,
     owner_counts: crate::fxhash::FxHashMap<TimerOwner, usize>,
@@ -64,6 +81,7 @@ impl<E> Clock<E> {
             deferred: vec![],
             deferred_live: 0,
             deferred_min: i64::MAX,
+            held: vec![],
             defer_enabled: false,
             event_owner: None,
             owner_counts: Default::default(),
@@ -102,12 +120,78 @@ impl<E> Clock<E> {
         if !self.defer_enabled || time.0 <= self.now.0 || self.event_owner.is_some() {
             return self.schedule_at(event, time);
         }
+        let id = self.timer(event, true);
+        self.deferred.push((time.0, id.slot));
+        self.deferred_live += 1;
+        self.deferred_min = self.deferred_min.min(time.0);
+        id
+    }
+
+    /// Announces timers the caller holds as `key`, the first `after` now.
+    pub fn hold(&mut self, key: u32, after: Duration) {
+        debug_assert!(self.defer_enabled && self.event_owner.is_none());
+        self.held.push(Held {
+            key,
+            place: self.deferred.len(),
+            least: (self.now + after).0,
+        });
+        self.deferred_live += 1;
+    }
+    /// The timers held as `key` were all stopped.
+    pub fn release(&mut self, key: u32) {
+        if let Some(index) = self.held.iter().position(|held| held.key == key) {
+            let held = self.held.remove(index);
+            self.deferred_min = self.deferred_min.min(held.least);
+            self.drop_deferred();
+        }
+    }
+    /// The key held last.
+    pub fn last_held(&self) -> Option<u32> {
+        self.held.last().map(|held| held.key)
+    }
+    /// Takes over the timers held last, as `key`, that were not stopped.
+    pub fn settle(&mut self, key: u32, timers: Vec<(Duration, E)>) -> Vec<TimerId> {
+        let held = self.held.pop().expect("held timers");
+        assert_eq!(held.key, key, "held timers settle last first");
+        let mut ids = Vec::with_capacity(timers.len());
+        let mut entries = Vec::with_capacity(timers.len());
+        self.deferred_live += timers.len();
+        for (time, event) in timers {
+            let id = self.timer(event, true);
+            entries.push((time.0, id.slot));
+            ids.push(id);
+        }
+        self.deferred.splice(held.place..held.place, entries);
+        self.deferred_min = self.deferred_min.min(held.least);
+        self.drop_deferred();
+        ids
+    }
+    /// One less deferred timer is live. Without any, recycles the stopped
+    /// ones at once.
+    #[inline]
+    fn drop_deferred(&mut self) {
+        self.deferred_live -= 1;
+        if self.deferred_live == 0 {
+            let mut deferred = std::mem::take(&mut self.deferred);
+            self.deferred_min = i64::MAX;
+            for (_, slot) in deferred.drain(..) {
+                let timer = &mut self.timers[slot as usize];
+                timer.deferred = false;
+                timer.event = None;
+                self.free.push(slot);
+            }
+            self.deferred = deferred;
+        }
+    }
+    /// A slot for a new timer.
+    #[inline]
+    fn timer(&mut self, event: E, deferred: bool) -> TimerId {
         let slot = if let Some(slot) = self.free.pop() {
             let timer = &mut self.timers[slot as usize];
             timer.generation = timer.generation.wrapping_add(1);
             timer.event = Some(event);
             timer.stopped = false;
-            timer.deferred = true;
+            timer.deferred = deferred;
             slot
         } else {
             let slot = self.timers.len() as u32;
@@ -115,15 +199,10 @@ impl<E> Clock<E> {
                 generation: 0,
                 event: Some(event),
                 stopped: false,
-                deferred: true,
+                deferred,
             });
             slot
         };
-        self.deferred.push((time.0, slot));
-        self.deferred_live += 1;
-        if time.0 < self.deferred_min {
-            self.deferred_min = time.0;
-        }
         TimerId {
             slot,
             generation: self.timers[slot as usize].generation,
@@ -132,6 +211,7 @@ impl<E> Clock<E> {
 
     #[inline]
     fn flush_deferred(&mut self, record_discarded: bool) {
+        debug_assert!(self.held.is_empty());
         if self.deferred.is_empty() {
             return;
         }
@@ -162,28 +242,8 @@ impl<E> Clock<E> {
         {
             *self.owner_counts.entry(owner).or_default() += 1;
         }
-        let slot = if let Some(slot) = self.free.pop() {
-            let timer = &mut self.timers[slot as usize];
-            timer.generation = timer.generation.wrapping_add(1);
-            timer.event = Some(event);
-            timer.stopped = false;
-            timer.deferred = false;
-            slot
-        } else {
-            let slot = self.timers.len() as u32;
-            self.timers.push(Timer {
-                generation: 0,
-                event: Some(event),
-                stopped: false,
-                deferred: false,
-            });
-            slot
-        };
-        let id = TimerId {
-            slot,
-            generation: self.timers[slot as usize].generation,
-        };
-        self.queue.push(slot, time);
+        let id = self.timer(event, false);
+        self.queue.push(id.slot, time);
         id
     }
 
@@ -196,19 +256,7 @@ impl<E> Clock<E> {
         {
             timer.stopped = true;
             if timer.deferred {
-                self.deferred_live -= 1;
-                if self.deferred_live == 0 {
-                    // Recycle every stopped deferred entry at once.
-                    let mut deferred = std::mem::take(&mut self.deferred);
-                    self.deferred_min = i64::MAX;
-                    for (_, slot) in deferred.drain(..) {
-                        let t = &mut self.timers[slot as usize];
-                        t.deferred = false;
-                        t.event = None;
-                        self.free.push(slot);
-                    }
-                    self.deferred = deferred;
-                }
+                self.drop_deferred();
             }
             return true;
         }
@@ -302,6 +350,11 @@ impl<E> Clock<E> {
         // Flush deferred timers whenever one could sit ahead of the heap head
         // (including a stopped one that the eager heap would drain now).
         let queue_head = self.queue.peek().map_or(i64::MAX, |(_, t)| t.0);
+        if let Some(least) = self.held.iter().map(|held| held.least).min()
+            && least.min(self.deferred_min) <= queue_head.min(goal.0)
+        {
+            return Next::Held;
+        }
         if self.deferred_min <= queue_head.min(goal.0) {
             self.flush_deferred(record_discarded);
         }

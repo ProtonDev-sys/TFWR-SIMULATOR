@@ -18,6 +18,7 @@ pub enum Action {
 }
 impl World {
     pub fn mining_action(&mut self, drone: usize, action: Action) -> Result<Outcome> {
+        self.settle_fields()?;
         let position = self
             .drones
             .get(drone)

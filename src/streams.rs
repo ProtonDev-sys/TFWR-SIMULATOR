@@ -307,6 +307,43 @@ impl BufferedCrypto {
     pub fn next_double(&mut self) -> Result<f64> {
         Ok(self.next_i32()? as f64 * (1.0 / i32::MAX as f64))
     }
+    /// The bytes of the current refill, and those not drawn yet.
+    #[inline]
+    pub(crate) fn buffer(&self) -> &[u8] {
+        &self.buffer
+    }
+    #[inline]
+    pub(crate) fn buffered(&self) -> &[u8] {
+        &self.buffer[self.position..]
+    }
+    /// Draws `bytes` of the buffered ones.
+    #[inline]
+    pub(crate) fn consume(&mut self, bytes: usize) {
+        debug_assert!(bytes.is_multiple_of(4) && self.position + bytes <= self.buffer.len());
+        self.position += bytes;
+    }
+    /// Tells refills of this stream apart.
+    #[inline]
+    pub(crate) fn refill_id(&self) -> u64 {
+        self.salt_state
+    }
+    /// The draw behind `next_i32`.
+    #[inline]
+    pub(crate) fn next_word(&mut self) -> Result<u32> {
+        if self.position >= self.buffer.len() {
+            self.refill()?;
+        }
+        let word: &[u8; 4] = self.buffer[self.position..][..4].try_into().unwrap();
+        self.position += 4;
+        Ok(u32::from_le_bytes(*word))
+    }
+    /// What `next_double` makes of a word.
+    #[inline(always)]
+    pub(crate) fn double_of(word: u32) -> f64 {
+        let value = (word & 0x7fff_ffff) as i32;
+        let value = value - i32::from(value == i32::MAX);
+        value as f64 * (1.0 / i32::MAX as f64)
+    }
     /// Advance by `count` `next_i32` draws without returning them.
     pub fn skip_draws(&mut self, mut count: usize) -> Result<()> {
         while count > 0 {

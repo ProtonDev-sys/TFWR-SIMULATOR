@@ -157,6 +157,7 @@ impl World {
     }
     pub fn mining_bamboo_enter(&mut self, p: Position, height: i32) -> Result<()> {
         if let Some(id) = self.at(p).entity
+            && !Self::is_field(id)
             && matches!(self.entity(id).map(|e| &e.kind), Some(Kind::Bamboo { .. }))
         {
             self.cut_mining_bamboo(id, height, true)?;
@@ -165,6 +166,7 @@ impl World {
     }
     pub fn mining_bamboo_leave(&mut self, drone: usize, p: Position) -> Result<()> {
         if let Some(id) = self.at(p).entity
+            && !Self::is_field(id)
             && let Some(entity) = self.entity(id)
             && matches!(entity.kind, Kind::Bamboo { .. })
             && entity

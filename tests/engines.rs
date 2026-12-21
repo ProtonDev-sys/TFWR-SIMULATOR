@@ -54,6 +54,8 @@ struct Script {
     loops: usize,
     in_function: bool,
     mining: bool,
+    /// Percent of actions that make a maze.
+    mazes: u64,
     blocks: usize,
 }
 impl Script {
@@ -205,7 +207,44 @@ impl Script {
             },
         }
     }
+    /// Makes a maze under the drone and visits some of it.
+    fn maze(&mut self) {
+        self.line("plant(Entities.Bush)");
+        let amount = self.pick(&["1", "2", "32", "64", "96", "128", "256", "512", "1024"]);
+        self.line(&format!("use_item(Items.Weird_Substance, {amount})"));
+        for _ in 0..self.below(4) {
+            let direction = self.direction();
+            match self.below(6) {
+                0 => self.line("quick_print(measure(), get_entity_type(), can_harvest())"),
+                1 => {
+                    self.line("if get_entity_type() == Entities.Treasure:");
+                    let act = self.pick(&[
+                        "harvest()",
+                        "quick_print(use_item(Items.Weird_Substance, 1024))",
+                    ]);
+                    self.line(&format!("\t{act}"));
+                }
+                2 => {
+                    self.line("for i in range(30):");
+                    self.line(&format!("\tif not move({direction}):"));
+                    self.line("\t\tbreak");
+                    self.line("\tif measure() == (get_pos_x(), get_pos_y()):");
+                    self.line("\t\tharvest()");
+                }
+                3 => self.line(&format!("quick_print(can_move({direction}))")),
+                4 => self.line("quick_print(get_companion(), get_water())"),
+                _ => self.action(),
+            }
+        }
+        if self.chance(60) {
+            self.line("harvest()");
+        }
+    }
     fn action(&mut self) {
+        let mazes = self.mazes;
+        if self.chance(mazes) {
+            return self.maze();
+        }
         if self.chance(2) {
             let text = match self.below(6) {
                 0 => "clear()".into(),
@@ -493,7 +532,7 @@ impl Script {
         (self.in_function, self.loops) = (in_function, loops);
         self.functions.push((name, count));
     }
-    fn new(seed: u64, mining: bool) -> Self {
+    fn new(seed: u64, board: &str) -> Self {
         let mut script = Self {
             random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
             text: String::new(),
@@ -505,7 +544,8 @@ impl Script {
             names: 0,
             loops: 0,
             in_function: false,
-            mining,
+            mining: board.starts_with("dynamite"),
+            mazes: if board.starts_with("maze") { 30 } else { 3 },
             blocks: 0,
         };
         for _ in 0..8 {
@@ -513,8 +553,8 @@ impl Script {
         }
         script
     }
-    fn generate(seed: u64, mining: bool) -> String {
-        let mut script = Self::new(seed, mining);
+    fn generate(seed: u64, board: &str) -> String {
+        let mut script = Self::new(seed, board);
         script.line("n0 = 1");
         script.numbers.push("n0".into());
         for _ in 0..script.below(14) + 4 {
@@ -616,6 +656,12 @@ fn first_difference(path: &str, left: &Json, right: &Json) -> Option<String> {
         _ => (left != right).then(|| format!("{path}: fast {left}, reference {right}")),
     }
 }
+/// Whether a script ends by itself in time.
+fn finishes(prepared: &Prepared, seed: i32) -> bool {
+    prepared
+        .inspect_seed(Engine::Reference, seed, &mut CodeCache::default())
+        .is_ok_and(|run| run.is_some_and(|(report, _)| report["status"] == "finished"))
+}
 /// Compares both engines on one seed. Some(false) means the fast engine gave
 /// up on a script that the reference finished.
 fn compare(prepared: &Prepared, seed: i32) -> Result<Option<bool>, String> {
@@ -663,20 +709,22 @@ fn random_scripts_agree() {
                         break;
                     }
                     let board = BOARDS[index as usize % BOARDS.len()];
-                    let script = Script::generate(index, board.starts_with("dynamite"));
-                    let limit = if index % 3 == 0 {
-                        7_000_000_000
-                    } else {
-                        90_000_000_000
-                    };
+                    let script = Script::generate(index, board);
+                    let round = index as usize / BOARDS.len() % 3;
+                    let limit = [7_000_000_000, 90_000_000_000, 90_000_000_000][round];
                     let mut request = request(&[("main", &script)], board, limit);
                     if board.is_empty() {
-                        let mut random = Script::new(index, false);
+                        let mut random = Script::new(index, board);
                         let (items, unlocks) = start(&catalogue, &mut random);
                         request["items"] = items;
                         request["unlocks"] = unlocks;
                     }
-                    let prepared = prepare(&catalogue, &request);
+                    let mut prepared = prepare(&catalogue, &request);
+                    // Runs without a limit defer timers and keep mazes whole.
+                    if round == 1 && finishes(&prepared, index as i32) {
+                        request.as_object_mut().unwrap().remove("max_simulated_ns");
+                        prepared = prepare(&catalogue, &request);
+                    }
                     match compare(&prepared, index as i32) {
                         Ok(Some(true)) => agreed.fetch_add(1, Ordering::Relaxed),
                         Ok(Some(false)) => given_up.fetch_add(1, Ordering::Relaxed),
@@ -703,7 +751,7 @@ fn random_scripts_agree() {
             println!("script {index}: {difference}");
         }
         let board = BOARDS[*index as usize % BOARDS.len()];
-        let script = Script::generate(*index, board.starts_with("dynamite"));
+        let script = Script::generate(*index, board);
         panic!("script {index} on {board}: {difference}\n{script}");
     }
     assert!(
