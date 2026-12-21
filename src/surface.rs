@@ -270,6 +270,8 @@ pub struct World {
     non_zero_depth_cells: usize,
     wet_cells: usize,
     snake_occupied_count: usize,
+    /// One bit per cell, set where an apple or a piece of a dinosaur stands.
+    snake_cells: Vec<u64>,
     sunflower_petals: [u32; 32],
     sunflower_overflow: BTreeMap<i32, u32>,
     sunflower_count: usize,
@@ -675,12 +677,91 @@ struct Snake {
     equipped_at: Duration,
     tail: VecDeque<EntityId>,
     target: Option<AppleTarget>,
-    free_cells: Vec<Position>,
+    free_cells: FreeCells,
     surface: Vec<Position>,
     surface_size: Size,
     scratch: SnakeScratch,
     depth: i32,
     operations: i32,
+}
+/// The cells an apple can be moved to, in the order the game's search from the
+/// dinosaur's head finds them.
+#[derive(Clone, Debug, Default)]
+struct FreeCells {
+    /// The cells, when the search had to be made in full.
+    listed: Vec<Position>,
+    /// Otherwise the whole farm is one level, and the search is repeated only
+    /// up to the cell that was drawn.
+    level: Option<LevelSearch>,
+    walk: Vec<u16>,
+    seen: Vec<bool>,
+}
+#[derive(Clone, Copy, Debug)]
+struct LevelSearch {
+    origin: Position,
+    size: Size,
+    count: usize,
+    /// `World::snake_cells` when the search was made.
+    occupied: [u64; LevelSearch::WORDS],
+}
+impl LevelSearch {
+    const WORDS: usize = 16;
+}
+impl FreeCells {
+    fn len(&self) -> usize {
+        self.level
+            .as_ref()
+            .map_or(self.listed.len(), |level| level.count)
+    }
+    fn get(&mut self, index: usize) -> Position {
+        let Some(level) = &self.level else {
+            return self.listed[index];
+        };
+        // The grid with a border that counts as already seen.
+        let width = level.size.width as usize;
+        let row = width + 2;
+        let cells = row * (level.size.height as usize + 2);
+        self.seen.clear();
+        self.seen.resize(cells, false);
+        self.seen[..row].fill(true);
+        self.seen[cells - row..].fill(true);
+        for edge in (row..cells - row).step_by(row) {
+            self.seen[edge] = true;
+            self.seen[edge + row - 1] = true;
+        }
+        let bordered =
+            |position: Position| row * (position.y as usize + 1) + position.x as usize + 1;
+        let mut remaining = index;
+        let mut at = bordered(level.origin);
+        self.seen[at] = true;
+        self.walk.clear();
+        loop {
+            // The game puts north, east, south and west on its stack, so west
+            // comes off first. Cells already seen would be dropped then.
+            let mut next = 0;
+            for neighbour in [at + row, at + 1, at - row, at - 1] {
+                if !self.seen[neighbour] {
+                    if next != 0 {
+                        self.walk.push(next as u16);
+                    }
+                    next = neighbour;
+                }
+            }
+            while next == 0 || self.seen[next] {
+                next = self.walk.pop().expect("the drawn cell is on the farm") as usize;
+            }
+            at = next;
+            self.seen[at] = true;
+            let (x, y) = (at % row - 1, at / row - 1);
+            let cell = y * width + x;
+            if level.occupied[cell / 64] & (1 << (cell % 64)) == 0 {
+                if remaining == 0 {
+                    return Position::new(x as i32, y as i32);
+                }
+                remaining -= 1;
+            }
+        }
+    }
 }
 #[derive(Clone, Debug, Default)]
 struct SnakeScratch {
@@ -1765,7 +1846,7 @@ impl World {
             equipped_at: self.clock.now,
             tail: VecDeque::new(),
             target: None,
-            free_cells: vec![],
+            free_cells: FreeCells::default(),
             surface: vec![],
             surface_size: self.size,
             scratch: SnakeScratch::default(),
@@ -1787,7 +1868,8 @@ impl World {
                 .stock
                 .contains_scaled(&self.def(apple_id).cost.amounts, multiplier);
             if can_pay
-                && let Some(next) = self.choose_snake_target(&snake.free_cells, Some(position))?
+                && let Some(next) =
+                    self.choose_snake_target(&mut snake.free_cells, Some(position))?
             {
                 let base = &self.catalogue.entity_defs[apple_id as usize].cost.amounts;
                 self.stock.remove_scaled_partially(base, multiplier);
@@ -1812,12 +1894,9 @@ impl World {
         }
         Ok(())
     }
-    fn find_snake_cells(
-        &self,
-        origin: Position,
-        scratch: &mut SnakeScratch,
-        free: &mut Vec<Position>,
-    ) {
+    fn find_snake_cells(&self, origin: Position, scratch: &mut SnakeScratch, free: &mut FreeCells) {
+        free.level = None;
+        let free = &mut free.listed;
         scratch.visited.resize(self.cells.len(), false);
         scratch.visited.fill(false);
         scratch.stack.clear();
@@ -1876,19 +1955,20 @@ impl World {
     }
     fn choose_snake_target(
         &mut self,
-        free: &[Position],
+        free: &mut FreeCells,
         current: Option<Position>,
     ) -> Result<Option<Position>> {
-        if self.size.height <= 1 || free.is_empty() || (free.len() == 1 && Some(free[0]) == current)
-        {
+        let count = free.len();
+        if self.size.height <= 1 || count == 0 || (count == 1 && Some(free.get(0)) == current) {
             return Ok(None);
         }
         loop {
-            let position = free[self
-                .random
-                .snake
-                .below(free.len() as i32)
-                .map_err(stream_error)? as usize];
+            let position = free.get(
+                self.random
+                    .snake
+                    .below(count as i32)
+                    .map_err(stream_error)? as usize,
+            );
             if Some(position) != current {
                 return Ok(Some(position));
             }
@@ -1912,20 +1992,37 @@ impl World {
         );
         let all_same_depth = (depth == 0 && self.non_zero_depth_cells == 0)
             || self.cells.iter().all(|cell| cell.depth == depth);
-        let (same_surface, has_free_cell) =
-            if !needs_target_order && snake.surface_size == self.size && all_same_depth {
-                let origin_free = self.snake_cell_is_free(&self.cells[origin]);
-                (
-                    snake.surface.len() == self.cells.len(),
-                    self.snake_occupied_count + usize::from(origin_free) < self.cells.len(),
-                )
-            } else {
-                self.find_snake_cells(position, &mut snake.scratch, &mut snake.free_cells);
-                (
-                    snake.scratch.surface == snake.surface,
-                    !snake.free_cells.is_empty(),
-                )
-            };
+        let (same_surface, has_free_cell) = if snake.surface_size == self.size
+            && all_same_depth
+            && (!needs_target_order || self.snake_cells.len() <= LevelSearch::WORDS)
+        {
+            debug_assert!(self.cells.iter().enumerate().all(|(index, cell)| {
+                self.snake_cell_is_free(cell)
+                    == (self.snake_cells[index / 64] & (1 << (index % 64)) == 0)
+            }));
+            let origin_free = self.snake_cells[origin / 64] & (1 << (origin % 64)) == 0;
+            let taken = self.snake_occupied_count + usize::from(origin_free);
+            if needs_target_order {
+                let mut occupied = [0; LevelSearch::WORDS];
+                occupied[..self.snake_cells.len()].copy_from_slice(&self.snake_cells);
+                snake.free_cells.level = Some(LevelSearch {
+                    origin: position,
+                    size: self.size,
+                    count: self.cells.len() - taken,
+                    occupied,
+                });
+            }
+            (
+                snake.surface.len() == self.cells.len(),
+                taken < self.cells.len(),
+            )
+        } else {
+            self.find_snake_cells(position, &mut snake.scratch, &mut snake.free_cells);
+            (
+                snake.scratch.surface == snake.surface,
+                snake.free_cells.len() != 0,
+            )
+        };
         if snake.target.is_some() && (depth != snake.depth || !same_surface) {
             self.remove_apple(&mut snake.target)?;
         }
@@ -1946,7 +2043,7 @@ impl World {
                 .and_then(|id| self.entity(id))
                 .is_none_or(|entity| self.entity_def(entity).can_be_overplanted);
             let next = if overplantable && can_pay {
-                self.choose_snake_target(&snake.free_cells, Some(apple.next))?
+                self.choose_snake_target(&mut snake.free_cells, Some(apple.next))?
             } else {
                 None
             };
@@ -2015,7 +2112,7 @@ impl World {
             .target
             .as_ref()
             .is_some_and(|target| target.next == position)
-            && let Some(next) = self.choose_snake_target(&snake.free_cells, None)?
+            && let Some(next) = self.choose_snake_target(&mut snake.free_cells, None)?
         {
             let target = snake.target.as_mut().unwrap();
             target.next = next;
@@ -2175,6 +2272,8 @@ impl World {
         };
         if matches!(class, EntityClass::Dinosaur | EntityClass::Apple) {
             self.snake_occupied_count += 1;
+            let index = self.size.index(position);
+            self.snake_cells[index / 64] |= 1 << (index % 64);
         }
         let depth = self.at(position).depth;
         let id = self.allocate_entity(position, def_id, depth, kind, growable);
@@ -2378,6 +2477,10 @@ impl World {
         match kind {
             Kind::Dinosaur { .. } | Kind::Apple { .. } => {
                 self.snake_occupied_count = self.snake_occupied_count.saturating_sub(1);
+                if self.size.contains(position) {
+                    let index = self.size.index(position);
+                    self.snake_cells[index / 64] &= !(1 << (index % 64));
+                }
             }
             Kind::Sunflower { number, .. } => {
                 self.remove_sunflower_petal(number);
@@ -4073,6 +4176,7 @@ impl World {
             non_zero_depth_cells: 0,
             wet_cells: 0,
             snake_occupied_count: 0,
+            snake_cells: vec![],
             sunflower_petals: [0; 32],
             sunflower_overflow: BTreeMap::new(),
             sunflower_count: 0,
@@ -4569,6 +4673,8 @@ impl World {
             }
         }
         self.count_non_zero_depths();
+        self.snake_cells.clear();
+        self.snake_cells.resize(self.cells.len().div_ceil(64), 0);
         self.wet_cells = self.cells.iter().filter(|c| c.water != 0.0).count();
         self.pumpkin_grid.reset(self.size.height);
         self.clear_grid()
@@ -4998,6 +5104,66 @@ mod maze_tests {
                     .collect();
                 assert_eq!(carved, walls, "size {size}");
                 assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod free_cells_tests {
+    use super::{Direction, FreeCells, LevelSearch, Position, Size};
+
+    /// The game's search: every free cell in the order it is found.
+    fn search(origin: Position, size: Size, occupied: &[u64; LevelSearch::WORDS]) -> Vec<Position> {
+        let around = |position: Position| Direction::ALL.map(|way| position.offset(way));
+        let mut seen = vec![false; (size.width * size.height) as usize];
+        seen[size.index(origin)] = true;
+        let mut stack = around(origin).to_vec();
+        let mut found = vec![];
+        while let Some(position) = stack.pop() {
+            if !size.contains(position) || seen[size.index(position)] {
+                continue;
+            }
+            let index = size.index(position);
+            seen[index] = true;
+            stack.extend(around(position));
+            if occupied[index / 64] & (1 << (index % 64)) == 0 {
+                found.push(position);
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn repeated_searches_find_the_same_cells() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut free = FreeCells::default();
+        for (width, height) in [(1, 3), (3, 3), (4, 7), (8, 8), (32, 32)] {
+            let size = Size { width, height };
+            for _ in 0..20 {
+                let mut draw = |limit: i32| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % limit as u64) as i32
+                };
+                let origin = Position::new(draw(width), draw(height));
+                let mut occupied = [0; LevelSearch::WORDS];
+                for _ in 0..draw(width * height) {
+                    let cell = draw(width * height) as usize;
+                    occupied[cell / 64] |= 1 << (cell % 64);
+                }
+                let expected = search(origin, size, &occupied);
+                free.level = Some(LevelSearch {
+                    origin,
+                    size,
+                    count: expected.len(),
+                    occupied,
+                });
+                for _ in 0..expected.len().min(20) {
+                    let index = draw(expected.len() as i32) as usize;
+                    assert_eq!(free.get(index), expected[index]);
+                }
             }
         }
     }
