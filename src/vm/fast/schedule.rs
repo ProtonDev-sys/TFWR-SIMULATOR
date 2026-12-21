@@ -2,7 +2,10 @@
 use super::interp::Exit;
 use super::rounds::{GRANTED, REPEAT_BITS, SPAN, drone_of, key, round_at, round_of};
 use super::*;
+use crate::numeric::mono_i32;
+use crate::surface::Outcome;
 use crate::value::DroneHandle;
+use crate::world::Direction;
 
 /// What a world request answered. `excluded` operations use no power.
 pub(super) struct Reply {
@@ -262,41 +265,146 @@ impl Engine {
         arguments: &[Value],
         round: Round,
     ) -> Fallible<Reply> {
-        match (code, arguments) {
-            (builtin::NUM_ITEMS, &[item]) => {
-                if let Is::Resource { category: 0, index } = item.kind()
-                    && let Some(&amount) = self.world.stock.items.get(index as usize)
-                {
-                    return Ok(Reply::read(Value::Number(amount)));
-                }
-            }
-            (builtin::GET_POS_X, []) => {
-                if let Some(Some(drone)) = self.world.drones.get(id) {
-                    return Ok(Reply::read(Value::Number(f64::from(drone.position.x))));
-                }
-            }
-            (builtin::GET_POS_Y, []) => {
-                if let Some(Some(drone)) = self.world.drones.get(id) {
-                    return Ok(Reply::read(Value::Number(f64::from(drone.position.y))));
-                }
-            }
-            (builtin::GET_WORLD_SIZE, []) => {
-                let size = f64::from(self.world.size.height);
-                return Ok(Reply::read(Value::Number(size)));
-            }
-            _ => {}
+        if let Some(answer) = self.look(id, code, arguments)? {
+            return Ok(Reply::read(answer));
         }
-        let mut arguments = arguments.to_vec();
-        self.vm.validate_request(code, &mut arguments, &self.host)?;
-        let world = &mut self.world;
-        let outcome = match code {
-            builtin::TAP => {
-                return Ok(Reply {
-                    value: Value::None,
-                    ops: whole((0.1 / world.op_duration.seconds()).floor())?,
-                    excluded: 0,
-                });
+        let (value, ops, charges_power) = match self.act(id, code, arguments)? {
+            Some((value, ops)) => (value, ops, true),
+            None => {
+                let mut arguments = arguments.to_vec();
+                self.vm.validate_request(code, &mut arguments, &self.host)?;
+                if code == builtin::TAP {
+                    return Ok(Reply {
+                        value: Value::None,
+                        ops: whole((0.1 / self.world.op_duration.seconds()).floor())?,
+                        excluded: 0,
+                    });
+                }
+                let outcome = self.request(id, code, &arguments)?;
+                let value = self.world.world_value(&mut self.vm.heap, outcome.value)?;
+                (value, outcome.operations, outcome.charges_power)
             }
+        };
+        let ops = whole(ops)?;
+        if self.world.clock.paused {
+            return abort("paused");
+        }
+        if self.world.power_resets != self.power_resets {
+            self.power_reset(id, round)?;
+        }
+        Ok(Reply {
+            value,
+            ops,
+            excluded: if charges_power { 0 } else { ops },
+        })
+    }
+    /// The answers of common requests that change nothing, if their arguments
+    /// are what they should be.
+    #[inline]
+    fn look(&mut self, id: usize, code: u16, arguments: &[Value]) -> Fallible<Option<Value>> {
+        let world = &mut self.world;
+        if code == builtin::NUM_ITEMS {
+            return Ok(match arguments {
+                [item] if let Is::Resource { category: 0, index } = item.kind() => world
+                    .stock
+                    .items
+                    .get(index as usize)
+                    .map(|&amount| Value::Number(amount)),
+                _ => None,
+            });
+        }
+        let Some(Some(drone)) = world.drones.get(id) else {
+            return Ok(None);
+        };
+        let here = drone.position;
+        let there = match *arguments {
+            [] => here,
+            [way] => match way.kind() {
+                Is::Direction(way) => world.size.wrap(here.offset(Direction::ALL[way as usize])),
+                Is::None
+                    if matches!(
+                        code,
+                        builtin::GET_ENTITY_TYPE | builtin::GET_GROUND_TYPE | builtin::MEASURE
+                    ) =>
+                {
+                    here
+                }
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        Ok(Some(match (code, arguments.len()) {
+            (builtin::GET_POS_X, 0) => Value::Number(f64::from(here.x)),
+            (builtin::GET_POS_Y, 0) => Value::Number(f64::from(here.y)),
+            (builtin::GET_WORLD_SIZE, 0) => Value::Number(f64::from(world.size.height)),
+            (builtin::GET_WATER, 0) => Value::Number(world.at(here).water),
+            (builtin::CAN_HARVEST, 0) => Value::Bool(world.ripe(here)),
+            (builtin::GET_ENTITY_TYPE, _) => match world.entity_type(there) {
+                Some(definition) => Value::Resource(1, u32::from(definition)),
+                None => Value::None,
+            },
+            (builtin::GET_GROUND_TYPE, _) => {
+                world.ensure_surface_ground(there)?;
+                let ground = world.ground_value(there);
+                world.world_value(&mut self.vm.heap, ground)?
+            }
+            (builtin::MEASURE, _) => {
+                let measured = world.measure(id, there)?;
+                world.world_value(&mut self.vm.heap, measured)?
+            }
+            (builtin::CAN_MOVE, 1) => {
+                let Is::Direction(way) = arguments[0].kind() else {
+                    return Ok(None);
+                };
+                Value::Bool(world.can_move(id, Direction::ALL[way as usize])?)
+            }
+            _ => return Ok(None),
+        }))
+    }
+    /// Carries out common requests, if their arguments are what they should
+    /// be. Returns the answer and the operations.
+    #[inline]
+    fn act(&mut self, id: usize, code: u16, arguments: &[Value]) -> Fallible<Option<(Value, f64)>> {
+        let world = &mut self.world;
+        let direction = match arguments {
+            [way] if let Is::Direction(way) = way.kind() => Some(Direction::ALL[way as usize]),
+            _ => None,
+        };
+        let (success, ops) = match (code, arguments, direction) {
+            (builtin::MOVE, _, Some(direction)) => world.step(id, direction)?,
+            (builtin::HARVEST, [], _) => world.harvest_below(id)?,
+            (builtin::SWAP, _, Some(direction)) => world.swap_with(id, direction)?,
+            (builtin::TILL, [], _) => {
+                let ops = world.till_below(id)?;
+                return Ok(Some((Value::None, ops)));
+            }
+            (builtin::PLANT, [entity], _)
+                if let Is::Resource { category: 1, index } = entity.kind()
+                    && (index as usize) < world.catalogue.entity_defs.len() =>
+            {
+                world.plant_below(id, index as u16)?
+            }
+            (builtin::USE_ITEM, [item, more @ ..], _)
+                if let Is::Resource { category: 0, index } = item.kind() =>
+            {
+                let number = match more {
+                    [] => 1,
+                    [number] => number.number().map_or(0, mono_i32),
+                    _ => 0,
+                };
+                if number < 1 {
+                    return Ok(None);
+                }
+                world.apply_item(id, index as usize, number)?
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some((Value::Bool(success), ops)))
+    }
+    /// Any other request to the world.
+    fn request(&mut self, id: usize, code: u16, arguments: &[Value]) -> Fallible<Outcome> {
+        let world = &mut self.world;
+        Ok(match code {
             builtin::DIG
             | builtin::GET_HARDNESS
             | builtin::GET_STABILITY
@@ -310,29 +418,15 @@ impl Engine {
                     has_jumped: self.has_jumped,
                     ..self.policy
                 };
-                let action = world.mining_request(code, &arguments, policy)?;
-                World::mining_action(world, id, action)?
+                let action = world.mining_request(code, arguments, policy)?;
+                let outcome = World::mining_action(world, id, action)?;
+                self.has_jumped |= code == builtin::JUMP;
+                outcome
             }
             _ => {
-                let action = world.action_request(code, &arguments)?;
+                let action = world.action_request(code, arguments)?;
                 World::action(world, id, action)?
             }
-        };
-        if code == builtin::JUMP {
-            self.has_jumped = true;
-        }
-        let value = world.world_value(&mut self.vm.heap, outcome.value)?;
-        let ops = whole(outcome.operations)?;
-        if self.world.clock.paused {
-            return abort("paused");
-        }
-        if self.world.power_resets != self.power_resets {
-            self.power_reset(id, round)?;
-        }
-        Ok(Reply {
-            value,
-            ops,
-            excluded: if outcome.charges_power { 0 } else { ops },
         })
     }
     /// The first Power in stock starts the count again and sets the speed.

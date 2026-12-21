@@ -830,115 +830,22 @@ impl World {
         let mut operations = self.operation_ops;
         let mut clear_spawned = false;
         let mut charges_power = true;
+        let mut done = |(success, cost): (bool, f64)| {
+            operations = cost;
+            Value::Bool(success)
+        };
         let value = match action {
-            Action::CanHarvest => Value::Bool(
-                self.at(position)
-                    .entity
-                    .is_some_and(|id| self.harvestable(id)),
-            ),
-            Action::Harvest => {
-                let present = self.at(position).entity;
-                if let Some(id) = present {
-                    if self.is_maze(id) {
-                        self.harvest_field(id, position)?;
-                    } else if Self::is_field(id) {
-                        // Grass that is still growing.
-                        self.remove_entity(position, true)?;
-                    } else {
-                        self.harvest(id)?;
-                    }
-                    if self.drones[drone_id].as_ref().unwrap().flight_height != 1 {
-                        let depth = self.at(position).depth;
-                        self.drones[drone_id].as_mut().unwrap().depth = depth;
-                    }
-                    self.drones[drone_id].as_mut().unwrap().flight_height = 1;
-                    operations = self.action_ops;
-                }
-                Value::Bool(present.is_some())
-            }
-            Action::Plant(def_id) => {
-                if self.planting_disabled {
-                    return Err(Error("error_plant_not_allowed".into()));
-                }
-                let occupied = self.def(def_id).class == EntityClass::Bamboo
-                    && self.drones.iter().flatten().any(|drone| {
-                        drone.id != drone_id
-                            && drone.position == position
-                            && drone.flight_height == 0
-                    });
-                let success =
-                    !occupied && self.def(def_id).can_be_planted && self.plant(position, def_id)?;
-                if success {
-                    operations = self.action_ops;
-                    if let Some(id) = self.at(position).entity {
-                        self.mining_entity_planted(id)?;
-                    }
-                    self.reset_flight_height(drone_id, true);
-                }
-                Value::Bool(success)
-            }
+            Action::CanHarvest => Value::Bool(self.ripe(position)),
             Action::CanMove(direction) => Value::Bool(self.can_move(drone_id, direction)?),
-            Action::Move(direction) => {
-                let success = self.can_move(drone_id, direction)?;
-                if success {
-                    if dinosaur_hat {
-                        operations = self.snake_move(drone_id, direction)?;
-                    } else {
-                        operations = self.action_ops;
-                    }
-                    let target = self.size.wrap(position.offset(direction));
-                    self.ensure_surface_ground(position)?;
-                    self.ensure_surface_ground(target)?;
-                    let has_map = [position, target].into_iter().any(|p| {
-                        self.catalogue
-                            .ground(self.at(p).ground)
-                            .is_some_and(|ground| ground.is_treasure_map)
-                    });
-                    let mining_ops = if has_map {
-                        self.settle_fields()?;
-                        self.mining_on_move(drone_id, position, target)?
-                    } else {
-                        -1.0
-                    };
-                    if mining_ops > operations {
-                        operations = mining_ops;
-                    }
-                    if operations <= 0.0 {
-                        operations = self.action_ops;
-                    }
-                    let drone = self.drones[drone_id].as_mut().unwrap();
-                    drone.position = target;
-                    let height = drone.flight_height;
-                    self.mining_bamboo_enter(target, height)?;
-                    let depth = self.at(target).depth;
-                    let drone = self.drones[drone_id].as_mut().unwrap();
-                    drone.depth = depth;
-                    self.mining_bamboo_leave(drone_id, position)?;
-                }
-                Value::Bool(success)
-            }
-            Action::Swap(direction) => {
-                let success = self.swap(position, direction)?;
-                if success {
-                    operations = self.action_ops;
-                } else {
-                    self.reset_flight_height(drone_id, true);
-                }
-                Value::Bool(success)
-            }
+            Action::Harvest => done(self.harvest_below(drone_id)?),
+            Action::Plant(def_id) => done(self.plant_below(drone_id, def_id)?),
+            Action::Move(direction) => done(self.step(drone_id, direction)?),
+            Action::Swap(direction) => done(self.swap_with(drone_id, direction)?),
             Action::Till => {
-                self.ensure_surface_ground(position)?;
-                let tillable = self
-                    .catalogue
-                    .ground(self.at(position).ground)
-                    .is_some_and(|ground| ground.is_tillable);
-                self.till(position)?;
-                if tillable {
-                    self.reset_flight_height(drone_id, true);
-                }
-                operations = self.action_ops;
+                operations = self.till_below(drone_id)?;
                 Value::None
             }
+            Action::UseItem { item, number } => done(self.apply_item(drone_id, item, number)?),
             Action::GetX => Value::Number(position.x as f64),
             Action::GetY => Value::Number(position.y as f64),
             Action::GetZ(direction) => {
@@ -951,40 +858,10 @@ impl World {
             Action::GetGround(direction) => {
                 let target = self.sense_position(position, direction);
                 self.ensure_surface_ground(target)?;
-                let cell = self.at(target);
-                let ground = self.underground.at(crate::underground::Point::new(
-                    target.x, target.y, cell.depth,
-                ));
-                Value::Ground(cell.ground, ground.managed_variant)
+                self.ground_value(target)
             }
             Action::GetWater => Value::Number(self.at(position).water),
             Action::NumItems(id) => Value::Number(self.stock.items[id]),
-            Action::UseItem { item, number } => {
-                if number < 1 {
-                    return Err(Error("error_negative_use_item".into()));
-                }
-                let success = if self.stock.contains_item(item, number as f64) {
-                    let name = self.catalogue.items[item].name.clone();
-                    let (success, action_ticks) = self.use_item(drone_id, &name, number)?;
-                    if action_ticks {
-                        operations = self.action_ops;
-                    }
-                    if success {
-                        self.stock.remove_item(
-                            item,
-                            if name == "dynamite" {
-                                1.0
-                            } else {
-                                number as f64
-                            },
-                        );
-                    }
-                    success
-                } else {
-                    false
-                };
-                Value::Bool(success)
-            }
             Action::EntityCost(def_id) => {
                 let definition = self.def(def_id);
                 let stock = Stock {
@@ -1155,6 +1032,177 @@ impl World {
             charges_power,
         })
     }
+    // The commonest actions. Each returns whether it did something, and the
+    // operations it takes.
+
+    /// The position of a drone that is about to act on the entity below it.
+    fn over(&self, drone_id: usize) -> Result<Position> {
+        self.drones
+            .get(drone_id)
+            .and_then(Option::as_ref)
+            .map(|drone| drone.position)
+            .ok_or_else(|| Error("invalid_drone".into()))
+    }
+    /// Whether something can be harvested at a cell.
+    #[inline]
+    pub(crate) fn ripe(&self, position: Position) -> bool {
+        self.at(position)
+            .entity
+            .is_some_and(|id| self.harvestable(id))
+    }
+    pub(crate) fn ground_value(&self, position: Position) -> Value {
+        let cell = self.at(position);
+        let ground = self.underground.at(crate::underground::Point::new(
+            position.x, position.y, cell.depth,
+        ));
+        Value::Ground(cell.ground, ground.managed_variant)
+    }
+    pub(crate) fn harvest_below(&mut self, drone_id: usize) -> Result<(bool, f64)> {
+        let position = self.over(drone_id)?;
+        if !self.fields.is_empty() && !self.fits_fields(&Action::Harvest, position, false) {
+            self.settle_fields()?;
+        }
+        let Some(id) = self.at(position).entity else {
+            return Ok((false, self.operation_ops));
+        };
+        if self.is_maze(id) {
+            self.harvest_field(id, position)?;
+        } else if Self::is_field(id) {
+            // Grass that is still growing.
+            self.remove_entity(position, true)?;
+        } else {
+            self.harvest(id)?;
+        }
+        let depth = self.at(position).depth;
+        let drone = self.drones[drone_id].as_mut().unwrap();
+        if drone.flight_height != 1 {
+            drone.depth = depth;
+            drone.flight_height = 1;
+        }
+        Ok((true, self.action_ops))
+    }
+    pub(crate) fn plant_below(&mut self, drone_id: usize, def_id: u16) -> Result<(bool, f64)> {
+        let position = self.over(drone_id)?;
+        if self.planting_disabled {
+            return Err(Error("error_plant_not_allowed".into()));
+        }
+        let definition = self.def(def_id);
+        let occupied = definition.class == EntityClass::Bamboo
+            && self.drones.iter().flatten().any(|drone| {
+                drone.id != drone_id && drone.position == position && drone.flight_height == 0
+            });
+        if occupied || !definition.can_be_planted || !self.plant(position, def_id)? {
+            return Ok((false, self.operation_ops));
+        }
+        if let Some(id) = self.at(position).entity {
+            self.mining_entity_planted(id)?;
+        }
+        self.reset_flight_height(drone_id, true);
+        Ok((true, self.action_ops))
+    }
+    pub(crate) fn step(&mut self, drone_id: usize, direction: Direction) -> Result<(bool, f64)> {
+        let position = self.over(drone_id)?;
+        let snake = self.drones[drone_id]
+            .as_ref()
+            .is_some_and(|drone| drone.hat == Name::DINOSAUR_HAT);
+        if snake && !self.fields.is_empty() {
+            self.settle_fields()?;
+        }
+        if !self.can_move(drone_id, direction)? {
+            return Ok((false, self.operation_ops));
+        }
+        let mut operations = if snake {
+            self.snake_move(drone_id, direction)?
+        } else {
+            self.action_ops
+        };
+        let target = self.size.wrap(position.offset(direction));
+        self.ensure_surface_ground(position)?;
+        self.ensure_surface_ground(target)?;
+        let has_map = [position, target].into_iter().any(|p| {
+            self.catalogue
+                .ground(self.at(p).ground)
+                .is_some_and(|ground| ground.is_treasure_map)
+        });
+        if has_map {
+            self.settle_fields()?;
+            let mining_ops = self.mining_on_move(drone_id, position, target)?;
+            if mining_ops > operations {
+                operations = mining_ops;
+            }
+        }
+        if operations <= 0.0 {
+            operations = self.action_ops;
+        }
+        let drone = self.drones[drone_id].as_mut().unwrap();
+        drone.position = target;
+        let height = drone.flight_height;
+        self.mining_bamboo_enter(target, height)?;
+        let depth = self.at(target).depth;
+        self.drones[drone_id].as_mut().unwrap().depth = depth;
+        self.mining_bamboo_leave(drone_id, position)?;
+        Ok((true, operations))
+    }
+    pub(crate) fn swap_with(
+        &mut self,
+        drone_id: usize,
+        direction: Direction,
+    ) -> Result<(bool, f64)> {
+        let position = self.over(drone_id)?;
+        self.settle_fields()?;
+        if self.swap(position, direction)? {
+            Ok((true, self.action_ops))
+        } else {
+            self.reset_flight_height(drone_id, true);
+            Ok((false, self.operation_ops))
+        }
+    }
+    pub(crate) fn till_below(&mut self, drone_id: usize) -> Result<f64> {
+        let position = self.over(drone_id)?;
+        self.settle_fields()?;
+        self.ensure_surface_ground(position)?;
+        let tillable = self
+            .catalogue
+            .ground(self.at(position).ground)
+            .is_some_and(|ground| ground.is_tillable);
+        self.till(position)?;
+        if tillable {
+            self.reset_flight_height(drone_id, true);
+        }
+        Ok(self.action_ops)
+    }
+    pub(crate) fn apply_item(
+        &mut self,
+        drone_id: usize,
+        item: usize,
+        number: i32,
+    ) -> Result<(bool, f64)> {
+        self.over(drone_id)?;
+        if Some(item) != self.ids.weird_item {
+            self.settle_fields()?;
+        }
+        if number < 1 {
+            return Err(Error("error_negative_use_item".into()));
+        }
+        if !self.stock.contains_item(item, f64::from(number)) {
+            return Ok((false, self.operation_ops));
+        }
+        let (success, acts) = self.use_item(drone_id, item, number)?;
+        if success {
+            let used = if Some(item) == self.ids.dynamite_item {
+                1.0
+            } else {
+                f64::from(number)
+            };
+            self.stock.remove_item(item, used);
+        }
+        let operations = if acts {
+            self.action_ops
+        } else {
+            self.operation_ops
+        };
+        Ok((success, operations))
+    }
     /// Whether an action does its work with fields as they are. What it needs
     /// of them it handles itself.
     fn fits_fields(&self, action: &Action, position: Position, dinosaur_hat: bool) -> bool {
@@ -1315,7 +1363,7 @@ impl World {
         }
         Ok(true)
     }
-    fn can_move(&self, drone_id: usize, direction: Direction) -> Result<bool> {
+    pub(crate) fn can_move(&self, drone_id: usize, direction: Direction) -> Result<bool> {
         let drone = self.drones[drone_id]
             .as_ref()
             .ok_or_else(|| Error("invalid_drone".into()))?;
@@ -1470,10 +1518,10 @@ impl World {
         self.unlock_all_in(name)?;
         Ok(true)
     }
-    fn use_item(&mut self, drone_id: usize, name: &str, number: i32) -> Result<(bool, bool)> {
+    fn use_item(&mut self, drone_id: usize, item: usize, number: i32) -> Result<(bool, bool)> {
         let position = self.drones[drone_id].as_ref().unwrap().position;
-        match name {
-            "water" => {
+        match Some(item) {
+            item if item == self.ids.water_item => {
                 self.set_water(position, self.at(position).water + 0.25 * number as f64)?;
                 #[cfg(feature = "ordinary-farm")]
                 if self.controller_events.attached()
@@ -1484,7 +1532,7 @@ impl World {
                 self.reset_flight_height(drone_id, true);
                 Ok((true, true))
             }
-            "fertilizer" => {
+            item if item == self.ids.fertilizer_item => {
                 let Some(id) = self.at(position).entity else {
                     return Ok((false, false));
                 };
@@ -1512,7 +1560,7 @@ impl World {
                 self.reset_flight_height(drone_id, true);
                 Ok((true, true))
             }
-            "weird_substance" => {
+            item if item == self.ids.weird_item => {
                 let Some(mut id) = self.at(position).entity else {
                     return Ok((false, false));
                 };
@@ -1560,7 +1608,7 @@ impl World {
                 }
                 Ok((false, false))
             }
-            "dynamite" => {
+            item if item == self.ids.dynamite_item => {
                 let depth = self.at(position).depth;
                 let energy = self.mining_explosion_energy()?;
                 self.explode_mining(
@@ -3952,7 +4000,7 @@ impl World {
             }
         }
     }
-    fn measure(&mut self, drone: usize, position: Position) -> Result<Value> {
+    pub(crate) fn measure(&mut self, drone: usize, position: Position) -> Result<Value> {
         if self.at(position).entity.is_none()
             && let Some(value) = self.measure_mining(drone, position)?
         {
