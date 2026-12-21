@@ -696,6 +696,36 @@ enum HeapObject {
     Owned(Object),
     // Only scalar leaves can be shared. They have no outgoing GC edges.
     Shared(std::rc::Rc<Object>),
+    /// Shared by handle (see `Sharing`), and written to since.
+    Split(Box<Split>),
+}
+/// A frozen object that some drones have written to. Those see their own
+/// version of it, by `Heap::space`; all others see what was frozen.
+#[derive(Debug)]
+struct Split {
+    /// The first writer and its version.
+    space: u32,
+    own: Object,
+    base: Object,
+    more: Vec<(u32, Object)>,
+}
+impl Split {
+    #[inline]
+    fn view(&self, space: u32) -> &Object {
+        if self.space == space {
+            &self.own
+        } else {
+            self.find(space).unwrap_or(&self.base)
+        }
+    }
+    #[cold]
+    fn find(&self, space: u32) -> Option<&Object> {
+        let own = self.more.iter().find(|(owner, _)| *owner == space);
+        own.map(|(_, object)| object)
+    }
+    fn is_owned(&self, space: u32) -> bool {
+        self.space == space || self.find(space).is_some()
+    }
 }
 
 #[derive(Default, Debug)]
@@ -714,6 +744,8 @@ pub struct Heap {
     sharing: Option<Box<Sharing>>,
     /// Script hashes of ground names by ground index.
     ground_hashes: Vec<i32>,
+    /// The drone whose objects are being used, for `HeapObject::Split`.
+    pub(crate) space: u32,
 }
 
 /// Optimistic sharing for deep copies.
@@ -723,9 +755,13 @@ pub struct Heap {
 /// iteration read only contents, and no script can compare list, tuple, dict
 /// or set handles. So while sharing is on, a copy returns such a container
 /// itself and marks it frozen. Every write reaches an object through
-/// `Heap::get_mut`, which records a write to a frozen object as a violation.
-/// The run that sees one is no longer exact: the caller discards it, bans
-/// the frozen object's allocation site, and runs the seed again.
+/// `Heap::get_mut`, which notices one to a frozen object.
+///
+/// Where the heap knows whose objects are being used (`split`), the writer
+/// gets its own version of the object (`HeapObject::Split`). Otherwise the
+/// write is a violation: the run is no longer exact, and the caller discards
+/// it and runs the seed again. Either way the object's allocation site is
+/// banned: later copies of what is allocated there are real.
 #[derive(Debug, Default)]
 pub struct Sharing {
     /// Allocation sites whose objects are never shared.
@@ -735,13 +771,42 @@ pub struct Sharing {
     /// The site recorded for objects allocated from now on, shifted left
     /// past the flags.
     site: u32,
-    /// Per object: its allocation site, shifted left past FROZEN and PRIVATE.
+    /// Per object: its allocation site, shifted left past the flags.
     marks: Vec<u32>,
+    split: bool,
+    /// Per object: a frozen container that holds it, or `NOBODY`. The others
+    /// are in `more`.
+    holders: Vec<ObjId>,
+    more: crate::fxhash::FxHashMap<ObjId, Vec<ObjId>>,
+    /// Frozen objects whose copies would be laid out differently, and frozen
+    /// objects like those copies.
+    twins: crate::fxhash::FxHashMap<ObjId, ObjId>,
+    /// Copies are for a drone that may hold some of the objects already, so
+    /// it must get others.
+    real: bool,
+    /// Results that drones left behind, and the spaces that share them.
+    given: crate::fxhash::FxHashSet<(ObjId, u32)>,
+    /// What is shared for each result of a space's drone; `NOBODY` when
+    /// nothing can be.
+    results: crate::fxhash::FxHashMap<(ObjId, u32), ObjId>,
+    /// The shared counterparts of the parts of such a result.
+    parts: copy::ObjectCopies,
 }
+const NOBODY: ObjId = ObjId(u32::MAX);
 const FROZEN: u32 = 1;
 /// Known not to be shareable for as long as it lives.
 const PRIVATE: u32 = 2;
-const SITE_SHIFT: u32 = 2;
+/// Copies refer to this frozen object's twin, if there still is one.
+const TWIN: u32 = 4;
+/// This frozen object, or one it reaches, has versions of its own for some
+/// spaces.
+const TOUCHED: u32 = 8;
+/// Held by more than one frozen container.
+const HELD: u32 = 16;
+/// Part of a drone's result. Others share it with the whole result only, so
+/// none ever gets it twice.
+const RESULT: u32 = 32;
+const SITE_SHIFT: u32 = 6;
 
 impl Sharing {
     pub fn new(banned: crate::fxhash::FxHashSet<u32>) -> Self {
@@ -751,7 +816,7 @@ impl Sharing {
         }
     }
     /// Records `site` (any number; 0 is "unknown") for the objects that are
-    /// allocated next. Sites are kept to 30 bits, which only merges sites.
+    /// allocated next. Sites are kept to 26 bits, which only merges sites.
     #[inline]
     pub fn set_site(&mut self, site: u32) {
         self.site = site << SITE_SHIFT;
@@ -759,21 +824,67 @@ impl Sharing {
     #[inline]
     fn born(&mut self, index: usize) {
         if index >= self.marks.len() {
-            self.marks
-                .resize((index + 1).max(self.marks.len() * 2), PRIVATE);
+            let len = (index + 1).max(self.marks.len() * 2);
+            self.marks.resize(len, PRIVATE);
+            self.holders.resize(len, NOBODY);
         }
+        if self.marks[index] & HELD != 0 {
+            self.more.remove(&ObjId(index as u32));
+        }
+        self.holders[index] = NOBODY;
         // Only containers built from literals are shared. Others, such as a
         // builtin's result, are often written right after they are made.
         self.marks[index] = if self.site == 0 { PRIVATE } else { self.site };
     }
+    /// Notes that frozen `container` holds frozen `object`.
+    fn hold(&mut self, object: ObjId, container: ObjId) {
+        let index = object.0 as usize;
+        if self.holders[index] == NOBODY {
+            self.holders[index] = container;
+        } else if self.holders[index] != container {
+            self.marks[index] |= HELD;
+            let more = self.more.entry(object).or_default();
+            if more.last() != Some(&container) {
+                more.push(container);
+            }
+        }
+        if self.marks[index] & TOUCHED != 0 {
+            self.touch(container);
+        }
+    }
+    /// Marks an object and everything that reaches it as `TOUCHED`.
+    fn touch(&mut self, object: ObjId) {
+        let mut pending = vec![object];
+        while let Some(object) = pending.pop() {
+            let mark = &mut self.marks[object.0 as usize];
+            if *mark & TOUCHED != 0 {
+                continue;
+            }
+            *mark |= TOUCHED;
+            let holder = self.holders[object.0 as usize];
+            if holder != NOBODY {
+                pending.push(holder);
+            }
+            if *mark & HELD != 0
+                && let Some(more) = self.more.get(&object)
+            {
+                pending.extend(more);
+            }
+        }
+    }
+    /// Notes a write. True when the writer needs its own version.
     #[inline]
-    fn write(&mut self, index: usize) {
+    fn write(&mut self, index: usize) -> bool {
         if let Some(mark) = self.marks.get_mut(index) {
             if *mark & FROZEN != 0 {
+                if self.split {
+                    return true;
+                }
                 self.violation.get_or_insert(*mark >> SITE_SHIFT);
             }
             *mark = (*mark & !FROZEN) | PRIVATE;
         }
+        false
     }
 }
 
@@ -887,10 +998,23 @@ impl Heap {
     pub fn enable_sharing(&mut self, mut sharing: Sharing) {
         // Objects that already exist are never shared.
         sharing.marks = vec![PRIVATE; self.objects.len()];
+        sharing.holders = vec![NOBODY; self.objects.len()];
         self.sharing = Some(Box::new(sharing));
     }
     pub fn sharing(&self) -> Option<&Sharing> {
         self.sharing.as_deref()
+    }
+    /// Lets drones write to frozen objects. `space` must then always be right.
+    pub(crate) fn split_sharing(&mut self) {
+        if let Some(sharing) = &mut self.sharing {
+            sharing.split = true;
+        }
+    }
+    /// Makes the copies that follow real, or stops doing that.
+    pub(crate) fn share_nothing(&mut self, real: bool) {
+        if let Some(sharing) = &mut self.sharing {
+            sharing.real = real;
+        }
     }
     pub fn sharing_mut(&mut self) -> Option<&mut Sharing> {
         self.sharing.as_deref_mut()
@@ -917,106 +1041,6 @@ impl Heap {
             *mark &= !PRIVATE;
         }
     }
-    /// Whether a deep copy may return `id` itself: it is frozen already, or
-    /// it and everything it reaches can be frozen now. Only non-empty lists,
-    /// tuples, dicts and sets that were never written after construction are
-    /// frozen; their elements must be values copies return unchanged or
-    /// containers that can be frozen too.
-    /// Fast inline check for `deep_copy_with`: returns `Some(true)` if frozen,
-    /// `Some(false)` if known private, or `None` if `share()` must inspect it.
-    #[inline]
-    pub(crate) fn share_fast(&self, id: ObjId) -> Option<bool> {
-        let sharing = self.sharing.as_deref()?;
-        let mark = sharing.marks[id.0 as usize];
-        if mark & FROZEN != 0 {
-            Some(true)
-        } else if mark & PRIVATE != 0 {
-            Some(false)
-        } else {
-            None
-        }
-    }
-    pub(crate) fn share(&mut self, id: ObjId) -> bool {
-        let Some(sharing) = &self.sharing else {
-            return false;
-        };
-        let index = id.0 as usize;
-        let mark = sharing.marks[index];
-        if mark & FROZEN != 0 {
-            return true;
-        }
-        if mark & PRIVATE != 0 {
-            return false;
-        }
-        if sharing.banned.contains(&(mark >> SITE_SHIFT)) {
-            self.sharing.as_mut().unwrap().marks[index] |= PRIVATE;
-            return false;
-        }
-        let shareable = {
-            let object = match &self.objects[index] {
-                Some(HeapObject::Owned(object)) => object,
-                Some(HeapObject::Shared(object)) => object.as_ref(),
-                None => unreachable!(),
-            };
-            let mut nested: Option<Vec<ObjId>> = None;
-            let mut ok = true;
-            let mut check = |child: Value| -> bool {
-                match child.kind() {
-                    Is::Null => false,
-                    Is::Object(child) => match self.get(Value::Object(child)) {
-                        Some(
-                            Object::Text(_)
-                            | Object::Range(_)
-                            | Object::Bag { .. }
-                            | Object::Drone(_),
-                        ) => true,
-                        Some(
-                            Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Set(_),
-                        ) => {
-                            nested.get_or_insert_with(Vec::new).push(child);
-                            true
-                        }
-                        _ => false,
-                    },
-                    _ => true,
-                }
-            };
-            let containers = match object {
-                Object::List(values) | Object::Tuple(values) if !values.is_empty() => {
-                    for &child in values {
-                        if !check(child) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    true
-                }
-                // A shared table must also be laid out as its copy would be.
-                Object::Dict(table) | Object::Set(table)
-                    if table.canonical(false) && self.distinct_keys(table) =>
-                {
-                    for entry in table.entries.iter().flatten() {
-                        if !check(entry.key) {
-                            ok = false;
-                            break;
-                        }
-                        if !table.is_set && !check(entry.value) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    true
-                }
-                _ => false,
-            };
-            containers
-                && ok
-                && nested.is_none_or(|children| children.into_iter().all(|c| self.share(c)))
-        };
-        let sharing = self.sharing.as_mut().unwrap();
-        sharing.marks[index] |= if shareable { FROZEN } else { PRIVATE };
-        shareable
-    }
     pub fn object_identity_v1(&self, id: ObjId) -> Result<u64> {
         if self.get(Value::Object(id)).is_none() {
             return Err(ValueError::new("invalid_object_identity"));
@@ -1037,19 +1061,61 @@ impl Heap {
             .map(|slot| match slot {
                 HeapObject::Owned(object) => object,
                 HeapObject::Shared(object) => object.as_ref(),
+                HeapObject::Split(split) => split.view(self.space),
             })
     }
     pub fn get_mut(&mut self, value: Value) -> Option<&mut Object> {
         let index = value.object()?.0 as usize;
-        if let Some(sharing) = &mut self.sharing {
-            sharing.write(index);
+        if let Some(sharing) = &mut self.sharing
+            && sharing.write(index)
+        {
+            return Some(self.own(index));
         }
         let slot = self.objects.get_mut(index)?;
         match slot {
             Some(HeapObject::Owned(object)) => Some(object),
             Some(HeapObject::Shared(_)) => Some(Self::detach(slot)),
-            None => None,
+            Some(HeapObject::Split(_)) | None => None,
         }
+    }
+    /// The current space's own version of a frozen object.
+    fn own(&mut self, index: usize) -> &mut Object {
+        let space = self.space;
+        if !matches!(&self.objects[index], Some(HeapObject::Split(split)) if split.is_owned(space))
+        {
+            self.split(index);
+        }
+        let Some(HeapObject::Split(split)) = &mut self.objects[index] else {
+            unreachable!()
+        };
+        if split.space == space {
+            return &mut split.own;
+        }
+        let own = split.more.iter_mut().find(|(owner, _)| *owner == space);
+        &mut own.expect("own version").1
+    }
+    #[cold]
+    fn split(&mut self, index: usize) {
+        let sharing = self.sharing.as_mut().expect("sharing");
+        sharing.banned.insert(sharing.marks[index] >> SITE_SHIFT);
+        sharing.touch(ObjId(index as u32));
+        self.allocations_since_collection += 1;
+        let (space, slot) = (self.space, &mut self.objects[index]);
+        let base = match slot.take().expect("live value") {
+            HeapObject::Owned(object) => object,
+            HeapObject::Shared(object) => std::rc::Rc::unwrap_or_clone(object),
+            HeapObject::Split(mut split) => {
+                split.more.push((space, split.base.clone()));
+                *slot = Some(HeapObject::Split(split));
+                return;
+            }
+        };
+        *slot = Some(HeapObject::Split(Box::new(Split {
+            space,
+            own: base.clone(),
+            base,
+            more: vec![],
+        })));
     }
     /// The values of an internal sequence. Sequences are never frozen for
     /// sharing, so their writes need no sharing mark.

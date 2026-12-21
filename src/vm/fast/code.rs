@@ -17,6 +17,7 @@
 //! Whatever is rare or can only fail lowers to `Op::Abort`: the run is
 //! discarded and the reference interpreter repeats the seed.
 use super::super::compile::Operator;
+use super::super::memory::Use;
 use super::super::*;
 use crate::ast::{Form, Id, Literal};
 use crate::fxhash::FxHashMap;
@@ -442,6 +443,8 @@ pub(super) struct Unit {
     pub checked: bool,
     /// A module body rather than a function.
     pub root: bool,
+    /// Tells the units of a module apart.
+    pub number: u32,
 }
 
 #[derive(Default)]
@@ -463,6 +466,13 @@ pub(in crate::vm) struct ProgramCode {
     root: Versions,
     /// Text and bag literals numbered so far.
     lazies: Cell<u32>,
+    uses: OnceCell<ModuleUses>,
+}
+/// The module-level names each function can read, with those of the functions
+/// inside it, and every name read as an attribute.
+pub(super) struct ModuleUses {
+    pub functions: Vec<Rc<[Use]>>,
+    pub members: Vec<u32>,
 }
 
 impl ProgramCode {
@@ -495,7 +505,67 @@ impl ProgramCode {
             numbers,
             root: Versions::default(),
             lazies: Cell::new(0),
+            uses: OnceCell::new(),
         }
+    }
+    pub(super) fn uses(&self, program: &Program, heap: &mut Heap) -> &ModuleUses {
+        self.uses.get_or_init(|| {
+            let mut functions = vec![BTreeSet::new(); self.functions.len()];
+            let mut members = BTreeSet::new();
+            let mut pending = vec![(program.root, None)];
+            while let Some((id, function)) = pending.pop() {
+                let node = &program.nodes[id];
+                let mut inner = function;
+                let mut read = |name: &str| {
+                    let mut next = function;
+                    while let Some(number) = next {
+                        let code: &FunctionCode = &self.functions[number as usize];
+                        if local_names(program, code.node).contains(name) {
+                            return;
+                        }
+                        next = code.parent;
+                    }
+                    let symbol = heap.symbol(name);
+                    let mut next = function;
+                    while let Some(number) = next {
+                        functions[number as usize].insert(symbol);
+                        next = self.functions[number as usize].parent;
+                    }
+                };
+                match &node.form {
+                    Form::Name(name) => read(name),
+                    Form::Import {
+                        modules, variables, ..
+                    } => modules.iter().chain(variables).for_each(|name| read(name)),
+                    Form::Function { .. } => inner = self.numbers.get(&id).copied(),
+                    Form::For { pattern } => pending.push((*pattern, function)),
+                    Form::Binary { op, .. } if op == "." => {
+                        if let Some(Form::Name(name)) =
+                            node.children.get(1).map(|id| &program.nodes[*id].form)
+                        {
+                            members.insert(heap.symbol(name));
+                        }
+                    }
+                    _ => {}
+                }
+                pending.extend(node.children.iter().map(|child| (*child, inner)));
+            }
+            ModuleUses {
+                functions: functions
+                    .into_iter()
+                    .map(|symbols| {
+                        symbols
+                            .into_iter()
+                            .map(|symbol| Use {
+                                symbol,
+                                hint: Cell::new(0),
+                            })
+                            .collect()
+                    })
+                    .collect(),
+                members: members.into_iter().collect(),
+            }
+        })
     }
     /// The code of the function at `node`, or of the module root.
     pub(super) fn unit<H: Host>(
@@ -689,8 +759,10 @@ impl<'a, H: Host> Lower<'a, H> {
             features: 0,
             checked: false,
             root: function.is_none(),
+            number: 0,
         });
         unit.checked = checked;
+        unit.number = function.map_or(0, |number| number + 1);
         unit
     }
     fn body(&mut self) -> Lowered<Unit> {
@@ -798,6 +870,7 @@ impl<'a, H: Host> Lower<'a, H> {
             features: self.features,
             checked: false,
             root: self.function.is_none(),
+            number: 0,
         })
     }
     /// A default whose evaluation costs nothing and reads no variable.

@@ -48,9 +48,6 @@ impl Engine {
                         return abort("deadlocked");
                     }
                     self.execute(budget)?;
-                    if self.vm.heap.sharing_violated() {
-                        return Ok((Progress::Execution, events));
-                    }
                     if self.stopped {
                         return Ok((Progress::Finished, events));
                     }
@@ -426,10 +423,14 @@ impl Engine {
                     return abort("error_wrong_args");
                 };
                 let (awaited, result) = (handle.id as usize, handle.return_value);
+                let space = handle.generation as u32;
                 Reply::read(if code == builtin::HAS_FINISHED {
                     Value::Bool(result.is_some())
                 } else if let Some(result) = result {
-                    self.vm.copy_values(&[result])?[0]
+                    self.vm.heap.space = space;
+                    let copied = self.copy_result(result, drone.space)?;
+                    self.vm.heap.space = drone.space;
+                    copied
                 } else {
                     drone.waiting = Some(awaited);
                     Value::None
@@ -528,8 +529,11 @@ impl Engine {
             waiter.ops = drone.ops;
             waiter.event = drone.event;
             let slot = waiter.frame.base as usize + waiter.request.to as usize;
-            let copied = self.vm.copy_values(&[drone.result])?[0];
-            waiter.registers[slot] = copied;
+            let space = waiter.space;
+            let copied = self.copy_result(drone.result, space)?;
+            if let Some(waiter) = &mut self.drones[other] {
+                waiter.registers[slot] = copied;
+            }
             self.running |= 1 << other;
             self.enter_window(other);
         }
@@ -571,7 +575,7 @@ impl Engine {
         if count >= self.world.max_drones() {
             return Ok(Reply::read(Value::None));
         }
-        let copied = self.vm.copy_values(arguments)?;
+        let copied = self.copy_values(arguments)?;
         let slot = World::add_drone(&mut self.world, parent)?;
         let generation = self.world.drone_generation;
         if slot == parent {
@@ -610,6 +614,7 @@ impl Engine {
         let mut child = Self::drone(slot, start, random, frame);
         child.registers = registers;
         child.depth = 1;
+        child.space = generation as u32;
         child.pending.yields = yields;
         child.event = round;
         let value = self.vm.heap.alloc(Object::Drone(DroneHandle {

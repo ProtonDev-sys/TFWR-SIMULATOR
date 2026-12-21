@@ -104,42 +104,56 @@ impl Heap {
                         continue;
                     }
                     object_marks[index] = true;
-                    let Some(HeapObject::Owned(object)) = &self.objects[index] else {
-                        continue;
+                    let mut own = None;
+                    let object = match &self.objects[index] {
+                        Some(HeapObject::Owned(object)) => object,
+                        Some(HeapObject::Split(split)) => {
+                            own = Some(split);
+                            &split.base
+                        }
+                        _ => continue,
                     };
-                    match object {
-                        Object::List(values) | Object::Tuple(values) | Object::Sequence(values) => {
-                            work.extend(values.iter().copied().filter_map(object_root))
-                        }
-                        Object::Dict(table) | Object::Set(table) => {
-                            for entry in table.entries.iter().flatten() {
-                                work.extend(object_root(entry.key));
-                                work.extend(object_root(entry.value));
+                    let own = own.into_iter().flat_map(|split| {
+                        let more = split.more.iter().map(|(_, own)| own);
+                        [&split.own].into_iter().chain(more)
+                    });
+                    for object in [object].into_iter().chain(own) {
+                        match object {
+                            Object::List(values)
+                            | Object::Tuple(values)
+                            | Object::Sequence(values) => {
+                                work.extend(values.iter().copied().filter_map(object_root))
                             }
-                        }
-                        Object::Module(module) => work.push(Root::Store(module.fields)),
-                        Object::Bag { fields, hidden, .. } => {
-                            work.push(Root::Store(*fields));
-                            if let Some(hidden) = hidden {
-                                work.push(Root::Store(*hidden));
+                            Object::Dict(table) | Object::Set(table) => {
+                                for entry in table.entries.iter().flatten() {
+                                    work.extend(object_root(entry.key));
+                                    work.extend(object_root(entry.value));
+                                }
                             }
-                        }
-                        Object::Function(function) => {
-                            scratch_values.clear();
-                            scopes.push_implementation_values(
-                                &function.implementation,
-                                &mut scratch_values,
-                            )?;
-                            work.extend(scratch_values.iter().copied().filter_map(object_root));
-                            work.extend(function.method_object.and_then(object_root));
-                            if let Some(scope) = function.lexical_scope {
-                                work.push(Root::Scope(scope));
+                            Object::Module(module) => work.push(Root::Store(module.fields)),
+                            Object::Bag { fields, hidden, .. } => {
+                                work.push(Root::Store(*fields));
+                                if let Some(hidden) = hidden {
+                                    work.push(Root::Store(*hidden));
+                                }
                             }
+                            Object::Function(function) => {
+                                scratch_values.clear();
+                                scopes.push_implementation_values(
+                                    &function.implementation,
+                                    &mut scratch_values,
+                                )?;
+                                work.extend(scratch_values.iter().copied().filter_map(object_root));
+                                work.extend(function.method_object.and_then(object_root));
+                                if let Some(scope) = function.lexical_scope {
+                                    work.push(Root::Scope(scope));
+                                }
+                            }
+                            Object::Drone(drone) => {
+                                work.extend(drone.return_value.and_then(object_root));
+                            }
+                            Object::Text(_) | Object::Range(_) => (),
                         }
-                        Object::Drone(drone) => {
-                            work.extend(drone.return_value.and_then(object_root));
-                        }
-                        Object::Text(_) | Object::Range(_) => (),
                     }
                 }
                 Root::Store(id) => {
@@ -171,6 +185,16 @@ impl Heap {
                     }
                 }
             }
+        }
+        if let Some(sharing) = &mut self.sharing {
+            sharing
+                .twins
+                .retain(|id, twin| object_marks[id.0 as usize] && object_marks[twin.0 as usize]);
+            sharing.given.retain(|(id, _)| object_marks[id.0 as usize]);
+            sharing.results.retain(|(id, _), shared| {
+                object_marks[id.0 as usize]
+                    && (*shared == NOBODY || object_marks[shared.0 as usize])
+            });
         }
         let mut objects_freed = 0;
         let mut stores_freed = vec![];

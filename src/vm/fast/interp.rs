@@ -138,10 +138,8 @@ impl Engine {
         node: u32,
         values: Vec<Value>,
     ) -> Fallible<(Value, i64)> {
+        self.allocate_at(module, node.wrapping_add(1));
         let heap = &mut self.vm.heap;
-        if let Some(sharing) = heap.sharing_mut() {
-            sharing.set_site(module.wrapping_mul(0x9E37_79B1) ^ node.wrapping_add(1));
-        }
         let (value, steps) = match kind {
             Collect::List => {
                 let count = values.len().max(1);
@@ -163,11 +161,21 @@ impl Engine {
                 (set, heap.size(set)?.max(1) as usize)
             }
         };
-        if let Some(sharing) = heap.sharing_mut() {
+        self.allocated(value);
+        Ok((value, steps as i64))
+    }
+    /// The next containers are made at `place` in `module` (see `Sharing`).
+    fn allocate_at(&mut self, module: u32, place: u32) {
+        if let Some(sharing) = self.vm.heap.sharing_mut() {
+            sharing.set_site(module.wrapping_mul(0x9E37_79B1) ^ place);
+        }
+    }
+    /// `value` is complete, and what comes next is made elsewhere.
+    fn allocated(&mut self, value: Value) {
+        if let Some(sharing) = self.vm.heap.sharing_mut() {
             sharing.set_site(0);
         }
-        heap.constructed(value);
-        Ok((value, steps as i64))
+        self.vm.heap.constructed(value);
     }
     #[inline(never)]
     fn define(&mut self, module: u32, scope: u32, name: &GlobalName, function: u32) -> Value {
@@ -196,8 +204,10 @@ impl Engine {
         let binding = match self.vm.heap.get(object) {
             Some(Object::Module(module)) => {
                 match self.vm.heap.field(module.fields, name.symbol, &name.hint) {
-                    Some(binding) => (binding.value, binding.is_static),
-                    None => return abort("error_invalid_const"),
+                    Some(binding) if binding.value != Value::Unassigned => {
+                        (binding.value, binding.is_static)
+                    }
+                    _ => return abort("error_invalid_const"),
                 }
             }
             Some(Object::Bag { .. }) => self.vm.heap.namespace_lookup(object, &name.text)?,
@@ -240,6 +250,7 @@ impl Engine {
         let mut registers = std::mem::take(&mut drone.registers);
         let mut ops = drone.ops;
         let mut yields = drone.yields;
+        self.vm.heap.space = drone.space;
         'frame: loop {
             let unit = Rc::clone(&drone.frame.unit);
             let unit = &*unit;
@@ -298,6 +309,7 @@ impl Engine {
                         return Ok(Exit::Granted(drone));
                     }
                     limit = GRANTED;
+                    self.vm.heap.space = drone.space;
                     registers = std::mem::take(&mut drone.registers);
                     ops = drone.ops;
                     yields = 0;
@@ -654,6 +666,12 @@ impl Engine {
                             }
                             _ => {
                                 let pair = [first, second];
+                                let collects =
+                                    matches!(index, builtin::LIST | builtin::SET | builtin::DICT);
+                                if collects {
+                                    let place = unit.number.wrapping_shl(16) ^ !(at as u32);
+                                    self.allocate_at(module, place);
+                                }
                                 let result = if count <= 2 {
                                     self.vm.compute(index, &pair[..count], &mut self.host)?
                                 } else {
@@ -666,6 +684,9 @@ impl Engine {
                                 let Some(result) = result else {
                                     return abort("unknown builtin");
                                 };
+                                if collects {
+                                    self.allocated(result.value);
+                                }
                                 if index == builtin::QUICK_PRINT {
                                     let step = 2 * (drone.event + 1);
                                     self.prints.push(step * DRONES as i32 + drone.id as i32);
@@ -1087,6 +1108,9 @@ impl Engine {
                             return abort("error_attribute_on_non_module");
                         }
                         let before = self.vm.heap.namespace_lookup(object, &name.text)?.0;
+                        if before == Value::Unassigned {
+                            return abort("error_invalid_const");
+                        }
                         let (value, steps) = self.updated(op, before, get!(from))?;
                         self.vm
                             .heap

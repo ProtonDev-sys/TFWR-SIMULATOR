@@ -851,6 +851,9 @@ impl Prepared {
                     fast = false;
                 }
                 Attempt::Shared(site) => {
+                    if engine_option("trace") {
+                        eprintln!("seed {seed}: a shared object was written: site {site}");
+                    }
                     let mut sharing = self.sharing.lock().unwrap();
                     // Workers that find the same site together count it once.
                     if sharing.0.insert(site) {
@@ -938,14 +941,12 @@ impl Prepared {
             }
         };
         let execution_wall = initialized.elapsed().as_secs_f64();
-        if let Some(site) = engine
-            .vm
-            .heap
-            .take_sharing()
-            .and_then(|sharing| sharing.violation)
-        {
-            *cache = engine.vm.take_cache();
-            return Ok(Attempt::Shared(site));
+        if let Some(sharing) = engine.vm.heap.take_sharing() {
+            // Later seeds need not find these sites out again.
+            let mut known = self.sharing.lock().unwrap();
+            if sharing.banned.len() > known.0.len() {
+                known.0.extend(sharing.banned);
+            }
         }
         let finished = progress == Progress::Finished;
         let row = self.report(

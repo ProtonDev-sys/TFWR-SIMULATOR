@@ -608,8 +608,8 @@ impl<W: SchedulerWorld> Execution<W> {
                         {
                             let copied = self
                                 .vm
-                                .copy_values(&[value])
-                                .map_err(|error| format!("return copy: {error:?}"))?[0];
+                                .copy_result(value)
+                                .map_err(|error| format!("return copy: {error:?}"))?;
                             let waiter = self.states[index].as_mut().unwrap();
                             waiter.awaited = None;
                             waiter.op_count = self.global_ops;
@@ -702,8 +702,8 @@ impl<W: SchedulerWorld> Execution<W> {
                     } else if let Some(result) = handle.return_value {
                         value = self
                             .vm
-                            .copy_values(&[result])
-                            .map_err(|error| format!("wait copy: {error:?}"))?[0];
+                            .copy_result(result)
+                            .map_err(|error| format!("wait copy: {error:?}"))?;
                     } else {
                         state.awaited = Some(handle.id as usize);
                         value = state.active.value;

@@ -553,8 +553,142 @@ impl Script {
         }
         script
     }
+    /// Writes a script whose drones hand nested containers around, change them
+    /// and return them. A box is `[list, dict of lists, (list, set)]`.
+    fn trades(&mut self) {
+        for name in ["g1", "g2"] {
+            let text = self.new_box();
+            self.line(&format!("{name} = {text}"));
+        }
+        self.line("g3 = [[1, 2], (3, [4]), {5: 6}]");
+        self.line("handles = []");
+        for name in ["w1", "w2"] {
+            self.line(&format!("def {name}(a, b, hs, depth):"));
+            self.indent += 1;
+            if self.chance(50) {
+                self.line("global g1");
+            }
+            if self.chance(50) {
+                self.line("global handles");
+                self.line("handles = hs");
+            }
+            let mut boxes = vec!["a".into(), "b".into(), "g1".into(), "g2".into()];
+            for _ in 0..self.below(9) + 2 {
+                self.trade(&mut boxes);
+            }
+            let (left, right) = (self.one_of(&boxes), self.one_of(&boxes));
+            let text = match self.below(4) {
+                0 | 1 => left,
+                2 => format!("[{left}[0], {right}[1], {left}[2]]"),
+                _ => format!("[{left}[0], {left}[1], ({right}[0], {right}[2][1])]"),
+            };
+            self.line(&format!("return {text}"));
+            self.indent -= 1;
+        }
+        self.line("depth = 3");
+        self.line("hs = handles");
+        let mut boxes = vec!["g1".into(), "g2".into()];
+        for _ in 0..self.below(14) + 6 {
+            self.trade(&mut boxes);
+        }
+        self.line("quick_print(g1, g2, g3)");
+    }
+    fn one_of(&mut self, names: &[String]) -> String {
+        names[self.below(names.len() as u64) as usize].clone()
+    }
+    fn new_box(&mut self) -> String {
+        let (a, b) = (self.below(5), self.below(40));
+        match self.below(3) {
+            0 => format!("[[{a}, 2, {b}], {{1: [{a}], {b}: [2, {b}]}}, ([], set([{b}, {a}, 9])))]")
+                .replace(")))]", "))]"),
+            1 => format!("[[], {{1: []}}, ([{b}], {{{a}, 3}})]"),
+            _ => format!("[list([{a}, {b}]), {{1: [5], 2: []}}, ([1, {a}], set())]"),
+        }
+    }
+    fn trade(&mut self, boxes: &mut Vec<String>) {
+        let (one, two) = (self.one_of(boxes), self.one_of(boxes));
+        let n = self.below(40);
+        let text = match self.below(26) {
+            0 => format!("{one}[0].append({n})"),
+            1 => format!("{one}[1][1].append({n})"),
+            2 => format!("{one}[1][{n}] = [{n}]"),
+            3 => format!("{one}[2][0].append({n})"),
+            4 => format!("{one}[2][1].add({n})"),
+            5 => {
+                self.line(&format!("if {n} % 7 in {one}[2][1]:"));
+                format!("\t{one}[2][1].remove({n} % 7)")
+            }
+            6 => {
+                self.line(&format!("if len({one}[0]) > 1:"));
+                format!("\t{one}[0].pop()")
+            }
+            7 => {
+                self.line(&format!("if 2 in {one}[1]:"));
+                format!("\t{one}[1].pop(2)")
+            }
+            8 => format!("{one}[0] = {two}[0]"),
+            9 => format!("{one}[1][1] = {two}[2][0]"),
+            10 => format!("{one}[2] = ({two}[0], {one}[2][1])"),
+            11..=13 => {
+                let name = self.name("b");
+                let text = match self.below(4) {
+                    0 => self.new_box(),
+                    1 => format!("[{one}[0], {two}[1], {one}[2]]"),
+                    2 => format!("[list({one}[0]), {one}[1], ({two}[0], set({two}[2][1]))]"),
+                    _ => one,
+                };
+                self.line(&format!("{name} = {text}"));
+                boxes.push(name);
+                return;
+            }
+            14..=17 => {
+                let handle = self.name("h");
+                let function = self.pick(&["w1", "w2"]);
+                self.line(&format!("{handle} = None"));
+                self.line("if depth > 0:");
+                self.line(&format!(
+                    "\t{handle} = spawn_drone({function}, {one}, {two}, hs, depth - 1)"
+                ));
+                self.line(&format!("if {handle} != None:"));
+                if self.chance(70) {
+                    self.line(&format!("\ths.append({handle})"));
+                }
+                if self.chance(50) {
+                    let target = self.one_of(boxes);
+                    let name = self.name("b");
+                    self.line(&format!("\t{target}[0] = wait_for({handle})[0]"));
+                    self.line(&format!("{name} = {two}"));
+                    self.line(&format!("if {handle} != None:"));
+                    self.line(&format!("\t{name} = wait_for({handle})"));
+                    boxes.push(name);
+                    return;
+                }
+                "\tpass".into()
+            }
+            18..=20 => {
+                let name = self.name("b");
+                self.line(&format!("{name} = {one}"));
+                self.line("if len(hs):");
+                let index = if n.is_multiple_of(2) { "-1" } else { "0" };
+                self.line(&format!("\tif has_finished(hs[{index}]):"));
+                self.line(&format!("\t\t{name} = wait_for(hs[{index}])"));
+                boxes.push(name);
+                return;
+            }
+            21 => "g3[0].append(len(g3[0]))".into(),
+            22 => format!("quick_print(g3, {one} == {two}, {one}[2][1])"),
+            23 => format!("move({})", self.direction()),
+            24 => "do_a_flip()".into(),
+            _ => format!("quick_print({one}, {two})"),
+        };
+        self.line(&text);
+    }
     fn generate(seed: u64, board: &str) -> String {
         let mut script = Self::new(seed, board);
+        if script.chance(25) {
+            script.trades();
+            return script.text;
+        }
         script.line("n0 = 1");
         script.numbers.push("n0".into());
         for _ in 0..script.below(14) + 4 {
@@ -727,7 +861,13 @@ fn random_scripts_agree() {
                     }
                     match compare(&prepared, index as i32) {
                         Ok(Some(true)) => agreed.fetch_add(1, Ordering::Relaxed),
-                        Ok(Some(false)) => given_up.fetch_add(1, Ordering::Relaxed),
+                        Ok(Some(false)) => {
+                            println!("the fast engine gave up on script {index}");
+                            if count == 1 {
+                                println!("{script}");
+                            }
+                            given_up.fetch_add(1, Ordering::Relaxed)
+                        }
                         Ok(None) => 0,
                         Err(difference) => {
                             failures.lock().unwrap().push((index, difference));

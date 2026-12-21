@@ -9,6 +9,7 @@
 //! reference interpreter, whose result stands. A run that does finish has
 //! exactly the reference's operation counts, clock, power, world, random
 //! draws and output.
+use super::memory::Uses;
 use super::*;
 use crate::ast::builtin;
 use crate::fxhash::FxHashMap;
@@ -147,6 +148,8 @@ struct Drone {
     /// The round this step follows, in the current window.
     event: Round,
     id: usize,
+    /// Tells whose version of a shared object this drone sees.
+    space: u32,
     frame: Frame,
     registers: Vec<Value>,
     pending: Pending,
@@ -258,6 +261,9 @@ pub(crate) struct Engine {
     modules: Vec<Module>,
     loaded: FxHashMap<String, u32>,
     functions: Vec<Function_>,
+    /// What the code of the first `used` modules reads.
+    uses: Uses,
+    used: usize,
     /// Builtins that are unlocked and still bound to the originals.
     ready: [bool; ast::BUILTINS.len()],
     unlocked: [bool; ast::BUILTINS.len()],
@@ -337,6 +343,7 @@ impl Engine {
             return abort("unusual operation costs");
         }
         vm.current_game_rules = true;
+        vm.heap.split_sharing();
         let template = vm.heap.new_store();
         vm.heap
             .store_set(template, "__name__".into(), Value::Null, false);
@@ -381,6 +388,8 @@ impl Engine {
             modules: vec![],
             loaded: FxHashMap::default(),
             functions: vec![],
+            uses: Uses::default(),
+            used: 0,
             ready: [false; ast::BUILTINS.len()],
             unlocked: [false; ast::BUILTINS.len()],
             rebound: [false; ast::BUILTINS.len()],
@@ -403,6 +412,7 @@ impl Engine {
             mark: ops,
             event: START,
             id,
+            space: 0,
             frame,
             registers: vec![],
             pending: Pending::default(),
@@ -466,6 +476,36 @@ impl Engine {
         });
         self.loaded.insert(name.into(), id);
         Ok(id)
+    }
+    /// Finds out what the code loaded since last time reads.
+    fn read_uses(&mut self) {
+        while let Some(module) = self.modules.get(self.used) {
+            let uses = module.code.uses(&module.program, &mut self.vm.heap);
+            self.uses.functions.extend(uses.functions.iter().cloned());
+            for &symbol in &uses.members {
+                let symbol = symbol as usize;
+                if self.uses.members.len() <= symbol {
+                    self.uses.members.resize(symbol + 1, false);
+                }
+                self.uses.members[symbol] = true;
+            }
+            self.used += 1;
+        }
+    }
+    /// Copies values of the current drone for a new one, without the
+    /// module-level names that the functions among them can never read.
+    fn copy_values(&mut self, values: &[Value]) -> Fallible<Vec<Value>> {
+        self.read_uses();
+        Ok(self.vm.copy_used(values, Some(&self.uses))?)
+    }
+    /// What the drone of `space` gets for the result of the current drone,
+    /// which has ended.
+    fn copy_result(&mut self, result: Value, space: u32) -> Fallible<Value> {
+        if let Some(shared) = self.vm.heap.share_result(result, space) {
+            return Ok(shared);
+        }
+        self.read_uses();
+        Ok(self.vm.copy_used_result(result, Some(&self.uses))?)
     }
     fn load(&mut self, name: &str) -> Fallible<u32> {
         if let Some(id) = self.loaded.get(name) {
