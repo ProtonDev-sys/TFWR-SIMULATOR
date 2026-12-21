@@ -18,6 +18,7 @@ pub mod host;
 pub mod lexer;
 pub mod live;
 pub mod mining;
+pub mod name;
 pub mod numeric;
 pub mod parse;
 pub mod random;

@@ -42,7 +42,7 @@ impl World {
                 (
                     ground.hardness,
                     is_mine(ground),
-                    ground.is("soot"),
+                    ground.is(Name::SOOT),
                     chunk.present(point, self.size),
                 )
             };
@@ -108,10 +108,9 @@ impl World {
         Ok(())
     }
     fn mining_ground_drop(&self, ground: &Ground) -> Result<Option<(usize, f64)>> {
-        let definition = ground
-            .definition
-            .as_deref()
-            .and_then(|n| self.catalogue.grounds.get(n))
+        let definition = self
+            .catalogue
+            .ground(ground.name)
             .ok_or_else(|| Error("NullReferenceException".into()))?;
         let Some(id) = (if matches!(
             ground.variant,
@@ -142,7 +141,7 @@ impl World {
         self.ensure_mining_chunk(point.z)?;
         let (is_soot, is_dynamite) = {
             let ground = self.underground.at(point);
-            (ground.is("soot"), ground.is("dynamite"))
+            (ground.is(Name::SOOT), ground.is(Name::DYNAMITE))
         };
         if is_soot {
             if self.mining.sweeper.strata.contains_key(&(point.z - 1)) {
@@ -209,7 +208,7 @@ impl World {
                 let Some(ground) = self.underground.existing(candidate) else {
                     continue;
                 };
-                if !ground.is("dynamite") {
+                if !ground.is(Name::DYNAMITE) {
                     continue;
                 }
                 let mined = is_mine(ground);
@@ -270,14 +269,14 @@ impl World {
                 .as_ref()
                 .unwrap()
                 .at(below, size)
-                .is("soot")
+                .is(Name::SOOT)
             {
                 return Ok(0);
             }
             for neighbor in neighbors8(p.column()).filter(|n| size.contains(*n)) {
                 let above = Point::new(neighbor.x, neighbor.y, p.z);
                 let chunk_z = self.underground.chunks[cz].as_ref().unwrap();
-                let is_dyn = chunk_z.at(above, size).is("dynamite");
+                let is_dyn = chunk_z.at(above, size).is(Name::DYNAMITE);
                 let present = chunk_z.present(above, size);
                 let hidden = is_dyn && present;
                 unrevealed |= hidden;
@@ -289,7 +288,7 @@ impl World {
                     .as_ref()
                     .unwrap()
                     .at(target, size)
-                    .is("soot")
+                    .is(Name::SOOT)
                 {
                     continue;
                 }
@@ -297,7 +296,7 @@ impl World {
                     let chunk_z = self.underground.chunks[cz].as_ref().unwrap();
                     neighbors8(neighbor).filter(|n| size.contains(*n)).any(|n| {
                         let pt = Point::new(n.x, n.y, above.z);
-                        chunk_z.present(pt, size) && chunk_z.at(pt, size).is("dynamite")
+                        chunk_z.present(pt, size) && chunk_z.at(pt, size).is(Name::DYNAMITE)
                     })
                 };
                 let variant = Variant::Soot(if any_hidden { 1 } else { 0 });
@@ -359,7 +358,7 @@ impl World {
                 for y in 0..self.size.height {
                     self.clear_mining_with_caveins(Position::new(x, y), p.z + 1)?;
                     let below = Point::new(x, y, p.z + 1);
-                    if self.mining_ground(below)?.is("soot") {
+                    if self.mining_ground(below)?.is(Name::SOOT) {
                         self.underground
                             .at_mut_existing(below)
                             .set_variant(Variant::Soot(0));
@@ -394,7 +393,7 @@ impl World {
                 if !self
                     .underground
                     .existing(point)
-                    .is_some_and(|g| g.is("dynamite") && g.variant == Variant::Original)
+                    .is_some_and(|g| g.is(Name::DYNAMITE) && g.variant == Variant::Original)
                 {
                     self.score_mining_sweeper(point, true)?;
                     break;

@@ -420,7 +420,7 @@ impl World {
     fn plain_cell(&self, index: usize) -> bool {
         let cell = &self.cells[index];
         cell.depth == 0
-            && cell.ground == "grassland"
+            && cell.ground == Name::GRASSLAND
             && self
                 .grassland
                 .as_ref()

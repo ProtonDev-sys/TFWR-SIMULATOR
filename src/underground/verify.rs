@@ -19,7 +19,9 @@ pub fn snapshot(terrain: &Terrain, controllers: &Controllers) -> Json {
                 .tiles
                 .iter()
                 .enumerate()
-                .map(|(i, g)| {
+                .map(|(number, _)| {
+                    let i = Chunk::numbered(number as i32, terrain.size);
+                    let g = &chunk.tiles[i];
                     let variant = match g.variant {
                         Variant::Mushroom { stratum, kind } => json!(["mushroom", stratum, kind]),
                         Variant::DynamiteDud => json!(["dud"]),
@@ -27,7 +29,7 @@ pub fn snapshot(terrain: &Terrain, controllers: &Controllers) -> Json {
                         Variant::TreasureCleared => json!(["cleared"]),
                         Variant::TreasureBroken => json!(["broken"]),
                         Variant::Original => {
-                            if g.is("mushroom") {
+                            if g.is(Name::MUSHROOM) {
                                 json!(["mushroom", 0, 0])
                             } else {
                                 json!(["original"])
@@ -35,7 +37,7 @@ pub fn snapshot(terrain: &Terrain, controllers: &Controllers) -> Json {
                         }
                     };
                     Json::Array(vec![
-                        json!(g.definition.as_deref()),
+                        json!(g.name.get()),
                         json!(g.hardness),
                         json!(g.stability),
                         json!(chunk.present_index(i)),
@@ -285,13 +287,13 @@ pub fn actions(
             "prospect_quartz" => Some(Action::ProspectQuartz),
             "push" => Some(Action::Push(direction)),
             "can_push" => Some(Action::CanPush(direction)),
-            "place_action" => Some(Action::Place(input["name"].as_str().unwrap().into())),
+            "place_action" => Some(Action::Place(Name::new(input["name"].as_str().unwrap()))),
             _ => None,
         };
         let special = match name {
             "place" => {
                 world
-                    .place_mining_block(drone, input["name"].as_str().unwrap())
+                    .place_mining_block(drone, Name::new(input["name"].as_str().unwrap()))
                     .map_err(|e| e.to_string())?;
                 true
             }
@@ -305,7 +307,7 @@ pub fn actions(
                 world
                     .set_mining_ground(
                         point,
-                        input["name"].as_str().unwrap(),
+                        Name::new(input["name"].as_str().unwrap()),
                         input["hardness"].as_i64().map(|n| n as i32),
                     )
                     .map_err(|e| e.to_string())?;
@@ -466,13 +468,13 @@ pub fn generation(
     ensure(&mut terrain, &mut controllers, starting * 16)?;
     terrain.maximum_uncovered_depth = starting * 16;
     if starting == 0 {
-        let grass = Ground::named(&catalogue, "grassland").map_err(|e| e.to_string())?;
+        let grass = Ground::named(&catalogue, Name::GRASSLAND).map_err(|e| e.to_string())?;
         for y in 0..size.height {
             for x in 0..size.width {
                 *terrain
                     .chunk_mut(0)
                     .unwrap()
-                    .at_mut(Point::new(x, y, 0), size) = grass.clone();
+                    .at_mut(Point::new(x, y, 0), size) = grass;
             }
         }
     }

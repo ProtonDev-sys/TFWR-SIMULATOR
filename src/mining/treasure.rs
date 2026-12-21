@@ -132,16 +132,15 @@ impl World {
         for &p in &steps {
             let ground = self.mining_ground(p)?;
             let present = self.underground.chunk(p.z).unwrap().present(p, self.size);
-            let controller = ground
-                .definition
-                .as_deref()
-                .and_then(|n| self.catalogue.grounds.get(n))
+            let controller = self
+                .catalogue
+                .ground(ground.name)
                 .map(|d| d.controller.as_str());
             if !present
                 || controller.is_none()
                 || controller != Some("")
-                || ground.is("treasure_path")
-                || ground.is("treasure_goal")
+                || ground.is(Name::TREASURE_PATH)
+                || ground.is(Name::TREASURE_GOAL)
             {
                 return Ok(false);
             }
@@ -197,14 +196,11 @@ impl World {
         for (i, &p) in path.iter().enumerate().skip(1) {
             self.ensure_mining_chunk(p.z)?;
             let ground = self.underground.at_mut_existing(p);
-            ground.definition = Some(
-                if i + 1 == path.len() {
-                    "treasure_goal"
-                } else {
-                    "treasure_path"
-                }
-                .into(),
-            );
+            ground.name = if i + 1 == path.len() {
+                Name::TREASURE_GOAL
+            } else {
+                Name::TREASURE_PATH
+            };
             ground.set_variant(Variant::Original);
             self.underground.mark_changed(p.column());
         }
@@ -213,10 +209,9 @@ impl World {
     pub fn measure_mining(&mut self, drone: usize, p: Position) -> Result<Option<Value>> {
         let position = Point::new(p.x, p.y, self.at(p).depth);
         let ground = self.mining_ground(position)?;
-        let controller = ground
-            .definition
-            .as_deref()
-            .and_then(|n| self.catalogue.grounds.get(n))
+        let controller = self
+            .catalogue
+            .ground(ground.name)
             .map(|d| d.controller.clone())
             .unwrap_or_default();
         match controller.as_str() {
@@ -235,12 +230,12 @@ impl World {
     }
     fn measure_mining_map(&mut self, _drone: usize, p: Point) -> Result<Value> {
         let ground = self.mining_ground(p)?;
-        if ground.is("basalt") {
+        if ground.is(Name::BASALT) {
             for x in 0..self.size.width {
                 for y in 0..self.size.height {
                     if self
                         .mining_ground(Point::new(x, y, p.z + 1))?
-                        .is("treasure_map")
+                        .is(Name::TREASURE_MAP)
                     {
                         return Ok(Value::Position(Position::new(x, y)));
                     }
@@ -248,7 +243,7 @@ impl World {
             }
             return Ok(Value::None);
         }
-        if !ground.is("treasure_map") {
+        if !ground.is(Name::TREASURE_MAP) {
             return Ok(Value::None);
         }
         let index = if let Some(index) = self
@@ -306,9 +301,9 @@ impl World {
     }
     fn clear_mining_map_block(&mut self, p: Point, broken: bool) -> Result<()> {
         let ground = self.mining_ground(p)?;
-        if ground.is("treasure_path") || ground.is("treasure_goal") {
+        if ground.is(Name::TREASURE_PATH) || ground.is(Name::TREASURE_GOAL) {
             let ground = self.underground.at_mut_existing(p);
-            ground.definition = Some("treasure_path".into());
+            ground.name = Name::TREASURE_PATH;
             ground.set_variant(if broken {
                 Variant::TreasureBroken
             } else {
@@ -336,7 +331,8 @@ impl World {
             for (i, &p) in path.positions.iter().enumerate().skip(path.minimum) {
                 let ground = self.mining_ground(p)?;
                 let present = self.underground.chunk(p.z).unwrap().present(p, self.size);
-                if !present || (!ground.is("treasure_path") && !ground.is("treasure_goal")) {
+                if !present || (!ground.is(Name::TREASURE_PATH) && !ground.is(Name::TREASURE_GOAL))
+                {
                     if i >= path.furthest {
                         valid = false;
                         break;
@@ -369,7 +365,7 @@ impl World {
     pub(crate) fn map_after_mining_dig(&mut self, drone: usize, p: Position) -> Result<()> {
         let current = Point::new(p.x, p.y, self.at(p).depth);
         let map = current.offset(Point::new(0, 0, -1));
-        if self.mining_ground(map)?.is("treasure_map") {
+        if self.mining_ground(map)?.is(Name::TREASURE_MAP) {
             let Some(index) = self
                 .mining
                 .maps
@@ -402,11 +398,11 @@ impl World {
             return Ok(());
         };
         let ground = self.mining_ground(p)?;
-        if !ground.is("treasure_path") && !ground.is("treasure_goal") {
+        if !ground.is(Name::TREASURE_PATH) && !ground.is(Name::TREASURE_GOAL) {
             self.clear_mining_map(index, true)?;
             return Ok(());
         }
-        if step + 1 == path.positions.len() && ground.is("treasure_goal") {
+        if step + 1 == path.positions.len() && ground.is(Name::TREASURE_GOAL) {
             self.clear_mining_map(index, false)?;
             let id = self.set_entity(p.column(), "underground_treasure")?;
             if let crate::surface::Kind::UndergroundTreasure { path_length } =
@@ -424,7 +420,7 @@ impl World {
         if reveal {
             for &point in path.positions.iter().skip(path.minimum) {
                 if point.z == p.z
-                    && ground.is("treasure_path")
+                    && ground.is(Name::TREASURE_PATH)
                     && ground.variant != Variant::TreasureBroken
                 {
                     self.mining_ground(point)?;

@@ -1,4 +1,5 @@
 //! Version-bound, lossless private asset catalogue. No game assets are embedded.
+use crate::name::{ByName, Name};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -322,7 +323,7 @@ pub struct EntityDef {
     pub drop_amount: f64,
     pub yield_upgrade: String,
     pub cost: Cost,
-    pub placeable_on: Vec<String>,
+    pub placeable_on: Vec<Name>,
     pub can_be_swapped: bool,
     pub vertical_growth: bool,
     pub can_have_companion: bool,
@@ -338,7 +339,9 @@ pub struct EntityDef {
 pub struct GroundDef {
     pub id: usize,
     pub name: String,
-    pub arc_name: Arc<str>,
+    pub key: Name,
+    pub is_treasure_map: bool,
+    pub is_mushroom: bool,
     pub name_hash: i32,
     pub controller: String,
     pub dlc: DlcType,
@@ -402,6 +405,7 @@ pub struct BoardDef {
 pub struct HatDef {
     pub id: usize,
     pub name: String,
+    pub key: Name,
     pub class_name: String,
     pub hidden: bool,
     pub dlc: DlcType,
@@ -442,7 +446,9 @@ pub struct Catalogue {
     pub ground_defs: Vec<Arc<GroundDef>>,
     pub unlocks: BTreeMap<String, UnlockDef>,
     pub boards: BTreeMap<String, BoardDef>,
-    pub hats: BTreeMap<String, HatDef>,
+    pub hats: BTreeMap<String, Arc<HatDef>>,
+    grounds_by_name: ByName<Arc<GroundDef>>,
+    hats_by_name: ByName<Arc<HatDef>>,
     pub features: Vec<FeatureDef>,
     pub design: Record,
     pub drone: Record,
@@ -680,6 +686,8 @@ impl Catalogue {
             entity_defs: vec![],
             grounds: BTreeMap::new(),
             ground_defs: vec![],
+            grounds_by_name: ByName::default(),
+            hats_by_name: ByName::default(),
             unlocks: BTreeMap::new(),
             boards: BTreeMap::new(),
             hats: BTreeMap::new(),
@@ -807,6 +815,14 @@ impl Catalogue {
         }
         environment
     }
+    #[inline]
+    pub fn ground(&self, name: Name) -> Option<&GroundDef> {
+        self.grounds_by_name.get(name).map(|ground| &**ground)
+    }
+    #[inline]
+    pub fn hat(&self, name: Name) -> Option<&HatDef> {
+        self.hats_by_name.get(name).map(|hat| &**hat)
+    }
     pub(crate) fn prospect_cost(&self, quartz: bool) -> Result<&crate::stock::Stock> {
         self.prospect_costs[usize::from(quartz)]
             .get_or_init(|| {
@@ -885,7 +901,12 @@ impl Catalogue {
                     drop_amount: record.number("dropAmount")?,
                     yield_upgrade: record.string("yieldUpgradeName")?.into(),
                     cost: self.cost(&record.object("cost")?)?,
-                    placeable_on: record.optional_strings("placeableOn")?.unwrap_or_default(),
+                    placeable_on: record
+                        .optional_strings("placeableOn")?
+                        .unwrap_or_default()
+                        .iter()
+                        .map(|name| Name::new(name))
+                        .collect(),
                     can_be_swapped: record.boolean("canBeSwapped")?,
                     vertical_growth: record.boolean("verticalGrowth")?,
                     can_have_companion: record.boolean("canHaveCompanion")?,
@@ -911,12 +932,13 @@ impl Catalogue {
                 )?;
                 let name = record.string("objectName")?.to_owned();
                 let id = self.ground_order.len();
-                let arc_name: Arc<str> = Arc::from(name.as_str());
                 let name_hash = crate::value::string_hash(&name.encode_utf16().collect::<Vec<_>>());
                 let value = GroundDef {
                     id,
                     name: name.clone(),
-                    arc_name,
+                    key: Name::new(&name),
+                    is_treasure_map: record.string("controller")? == "TreasureMap",
+                    is_mushroom: record.kind == "MushroomGroundSO",
                     name_hash,
                     controller: record.string("controller")?.into(),
                     dlc: DlcType::from_record(&record)?,
@@ -936,6 +958,7 @@ impl Catalogue {
                 if name.is_empty() || self.grounds.insert(name.clone(), arc.clone()).is_some() {
                     return Err(AssetError(format!("invalid/duplicate ground {name:?}")));
                 }
+                self.grounds_by_name.insert(arc.key, arc.clone());
                 self.ground_defs.push(arc);
                 self.ground_order.push(name);
             }
@@ -1045,9 +1068,10 @@ impl Catalogue {
                 )?;
                 let name = record.string("hatName")?.to_owned();
                 let id = self.hat_order.len();
-                let value = HatDef {
+                let value = Arc::new(HatDef {
                     id,
                     name: name.clone(),
+                    key: Name::new(&name),
                     class_name: record.string("className")?.into(),
                     hidden: record.boolean("hidden")?,
                     dlc: DlcType::from_record(&record)?,
@@ -1055,7 +1079,8 @@ impl Catalogue {
                     prevent_hover: record.boolean("preventHover")?,
                     rotate_drone_to_move: record.boolean("rotateDroneToMove")?,
                     record,
-                };
+                });
+                self.hats_by_name.insert(value.key, value.clone());
                 if name.is_empty() || self.hats.insert(name.clone(), value).is_some() {
                     return Err(AssetError(format!("invalid/duplicate hat {name:?}")));
                 }

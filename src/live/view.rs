@@ -184,7 +184,7 @@ pub(super) fn snapshot(
             .cells
             .iter()
             .map(|cell| CellView {
-                ground: cell.ground.clone(),
+                ground: cell.ground.to_string(),
                 water: cell.water,
                 depth: cell.depth,
                 entity: cell.entity.and_then(|id| world.entity(id)).map(|entity| {
@@ -271,7 +271,7 @@ pub(super) fn snapshot(
                 x: drone.position.x,
                 y: drone.position.y,
                 depth: drone.depth,
-                hat: drone.hat.clone(),
+                hat: drone.hat.to_string(),
                 flight_height: drone.flight_height,
                 digging_remaining_ns: drone.digging_remaining(world.clock.now).0,
             })

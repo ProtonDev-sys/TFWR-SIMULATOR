@@ -1,3 +1,4 @@
+use crate::name::Name;
 use crate::numeric::Duration;
 use crate::world::Position;
 
@@ -7,7 +8,7 @@ pub struct Drone {
     pub position: Position,
     pub depth: i32,
     pub flight_height: i32,
-    pub hat: String,
+    pub hat: Name,
     pub default_hat: bool,
     pub digging_end: Duration,
 }
@@ -19,7 +20,7 @@ impl Drone {
             position,
             depth,
             flight_height: 1,
-            hat: "straw_hat".into(),
+            hat: Name::STRAW_HAT,
             default_hat: true,
             digging_end: Duration(0),
         }

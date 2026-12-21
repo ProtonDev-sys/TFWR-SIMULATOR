@@ -3,13 +3,11 @@
 use crate::{
     assets::{Catalogue, GroundDef},
     farm::{Error, Result},
+    name::Name,
     random::MonoRandom,
     world::{Position, Size},
 };
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, VecDeque};
 
 pub const CHUNK_DEPTH: i32 = 16;
 #[cfg(test)]
@@ -141,9 +139,9 @@ pub enum Variant {
 pub const GROUND_FLAG_AUTODESTROY: u8 = 1;
 pub const GROUND_FLAG_PUSHABLE: u8 = 2;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ground {
-    pub definition: Option<Arc<str>>,
+    pub name: Name,
     pub hardness: i32,
     pub stability: i32,
     pub variant: Variant,
@@ -162,10 +160,10 @@ impl Ground {
             flags |= GROUND_FLAG_PUSHABLE;
         }
         Self {
-            definition: Some(Arc::clone(&def.arc_name)),
+            name: def.key,
             hardness: def.max_hardness,
             stability: def.stability,
-            variant: if def.record.kind == "MushroomGroundSO" {
+            variant: if def.is_mushroom {
                 Variant::Mushroom {
                     stratum: 0,
                     kind: 0,
@@ -185,15 +183,15 @@ impl Ground {
     pub fn pushable(&self) -> bool {
         self.flags & GROUND_FLAG_PUSHABLE != 0
     }
-    pub fn named(catalogue: &Catalogue, name: &str) -> Result<Self> {
+    pub fn named(catalogue: &Catalogue, name: Name) -> Result<Self> {
         catalogue
-            .grounds
-            .get(name)
-            .map(|definition| Self::new(definition))
+            .ground(name)
+            .map(Self::new)
             .ok_or_else(|| Error(format!("unknown_ground:{name}")))
     }
-    pub fn is(&self, name: &str) -> bool {
-        self.definition.as_deref() == Some(name)
+    #[inline]
+    pub fn is(&self, name: Name) -> bool {
+        self.name == name
     }
     pub fn set_variant(&mut self, variant: Variant) {
         self.managed_variant = match variant {
@@ -251,16 +249,42 @@ impl Chunk {
             ore_cache: BTreeMap::new(),
         }
     }
-    pub fn empty(index: i32, size: Size, dirt: &str) -> Self {
+    pub fn empty(index: i32, size: Size, ground: Name) -> Self {
         let mut chunk = Self::new(index, size);
         for tile in &mut chunk.tiles {
-            tile.definition = Some(dirt.into());
+            tile.name = ground;
         }
         chunk.initialize_presence(false);
         chunk
     }
+    /// Where a block is in `tiles`, which has the blocks of a column in a row.
+    #[inline]
     pub fn index(&self, p: Point, size: Size) -> usize {
-        (p.x + size.width * (p.y + size.height * (p.z - self.starting_depth))) as usize
+        let columns = size.width * size.height;
+        let column = p.x + size.width * p.y;
+        let layer = p.z - self.starting_depth;
+        if (0..columns).contains(&column) && (0..CHUNK_DEPTH).contains(&layer) {
+            (column * CHUNK_DEPTH + layer) as usize
+        } else {
+            Self::numbered(column + columns * layer, size)
+        }
+    }
+    /// Where the block with this number is. The game numbers blocks layer by
+    /// layer, so that points beside the farm have the numbers of others.
+    #[cold]
+    pub fn numbered(number: i32, size: Size) -> usize {
+        let columns = size.width * size.height;
+        if (0..columns * CHUNK_DEPTH).contains(&number) {
+            (number % columns * CHUNK_DEPTH + number / columns) as usize
+        } else {
+            number as usize
+        }
+    }
+    /// The blocks of a column, from the top.
+    #[inline]
+    pub fn column(&self, p: Position, size: Size) -> &[Ground] {
+        let start = size.index(p) * CHUNK_DEPTH as usize;
+        &self.tiles[start..start + CHUNK_DEPTH as usize]
     }
     pub fn at(&self, p: Point, size: Size) -> &Ground {
         &self.tiles[self.index(p, size)]
@@ -280,7 +304,7 @@ impl Chunk {
     pub fn present_index(&self, index: usize) -> bool {
         self.presence
             .as_ref()
-            .map_or(self.tiles[index].definition.is_some(), |bits| {
+            .map_or(self.tiles[index].name != Name::NONE, |bits| {
                 bits[index / 64] & (1 << (index % 64)) != 0
             })
     }
@@ -291,7 +315,7 @@ impl Chunk {
         if self.presence.is_none() {
             let mut bits = vec![0; self.tiles.len().div_ceil(64)];
             for (i, tile) in self.tiles.iter().enumerate() {
-                if tile.definition.is_some() {
+                if tile.name != Name::NONE {
                     bits[i / 64] |= 1 << (i % 64);
                 }
             }
@@ -426,7 +450,7 @@ impl Terrain {
     }
     pub fn prepend_empty_to(&mut self, index: i32) {
         for i in (index..self.start_chunk).rev() {
-            self.set_chunk(i, Chunk::empty(i, self.size, "dirt"), false);
+            self.set_chunk(i, Chunk::empty(i, self.size, Name::DIRT), false);
         }
     }
     pub fn copy_native(&self) -> Self {
@@ -442,7 +466,7 @@ impl Terrain {
             dirty: self.dirty.clone(),
             loop_start: 0,
             maximum_uncovered_depth: self.maximum_uncovered_depth,
-            default_ground: self.default_ground.clone(),
+            default_ground: self.default_ground,
             generation: self.generation.clone(),
         }
     }

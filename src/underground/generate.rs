@@ -52,13 +52,7 @@ impl Generator<'_> {
         index: i32,
     ) -> Result<Chunk> {
         let mut chunk = Chunk::new(index, terrain.size);
-        let materials = self
-            .catalogue
-            .grounds
-            .iter()
-            .map(|(name, def)| (name.clone(), Ground::new(def)))
-            .collect::<BTreeMap<_, _>>();
-        let dirt = Ground::named(self.catalogue, "dirt")?;
+        let dirt = Ground::named(self.catalogue, Name::DIRT)?;
         if self.unlocks.installed_dlcs() & 1 == 0 {
             chunk.tiles.fill(dirt);
             chunk.initialize_presence(true);
@@ -195,7 +189,6 @@ impl Generator<'_> {
                     MonoRandom::new(seed.wrapping_add((position as i32 + 2).wrapping_mul(1000)));
                 let mut ctx = Context {
                     catalogue: self.catalogue,
-                    materials: &materials,
                     unlocks: self.unlocks,
                     math: self.math,
                     noise: self.noise,
@@ -227,8 +220,8 @@ impl Generator<'_> {
             }
         }
         for tile in &mut chunk.tiles {
-            if tile.definition.is_none() {
-                *tile = dirt.clone();
+            if tile.name == Name::NONE {
+                *tile = dirt;
             }
         }
         chunk.initialize_presence(true);

@@ -89,7 +89,10 @@ fn summary(catalogue: &Catalogue) -> Value {
                     .collect::<Vec<_>>(),
                 e.mesh_count,
                 e.goo_mesh_count,
-                e.placeable_on,
+                e.placeable_on
+                    .iter()
+                    .map(|name| name.as_str())
+                    .collect::<Vec<_>>(),
                 e.can_be_swapped,
                 e.can_be_planted,
                 e.can_be_overplanted,

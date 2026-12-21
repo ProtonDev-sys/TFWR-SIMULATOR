@@ -13,7 +13,7 @@ pub enum Action {
     ProspectQuartz,
     Push(Direction),
     CanPush(Direction),
-    Place(String),
+    Place(Name),
     Jump(Vec<String>),
 }
 impl World {
@@ -57,8 +57,7 @@ impl World {
             Action::Place(name) => {
                 let definition = self
                     .catalogue
-                    .grounds
-                    .get(&name)
+                    .ground(name)
                     .ok_or_else(|| Error("unknown_ground".into()))?;
                 let block = self
                     .ids
@@ -72,7 +71,7 @@ impl World {
                     {
                         return Err(Error("error_place_too_high".into()));
                     }
-                    self.place_mining_block(drone, &name)?;
+                    self.place_mining_block(drone, name)?;
                     self.stock.remove_item(block, 1.0);
                     operations = self.action_ops;
                     Value::Bool(true)
@@ -135,8 +134,8 @@ impl World {
                         }
                         let next = Point::new(target.x, target.y, depth);
                         let is_pyramid_block = matches!(
-                            self.mining_ground_ref(next)?.definition.as_deref(),
-                            Some("sand" | "block_red" | "block_green" | "block_blue")
+                            self.mining_ground_ref(next)?.name,
+                            Name::SAND | Name::BLOCK_RED | Name::BLOCK_GREEN | Name::BLOCK_BLUE
                         );
                         if is_pyramid_block {
                             self.complete_mining_pyramid(next)?;
@@ -227,10 +226,9 @@ impl World {
         ops: &mut f64,
     ) -> Result<()> {
         let (drop_pair, controller_kind) = {
-            let definition = ground
-                .definition
-                .as_deref()
-                .and_then(|n| self.catalogue.grounds.get(n))
+            let definition = self
+                .catalogue
+                .ground(ground.name)
                 .ok_or_else(|| Error("NullReferenceException".into()))?;
             let pair = if let Some(item) = if matches!(
                 ground.variant,
@@ -288,18 +286,18 @@ impl World {
         let drone_data = self.drones[drone].as_mut().unwrap();
         drone_data.depth = depth;
         drone_data.digging_end = end;
-        let equip_mining_hat = drone_data.default_hat && drone_data.hat == "straw_hat";
+        let equip_mining_hat = drone_data.default_hat && drone_data.hat == Name::STRAW_HAT;
         #[cfg(feature = "ordinary-farm")]
-        let unsafe_hat = !drone_data.default_hat && drone_data.hat != "mining_hat";
+        let unsafe_hat = !drone_data.default_hat && drone_data.hat != Name::MINING_HAT;
         self.reset_mining_flight_height(drone, false)?;
         if equip_mining_hat {
-            self.change_hat(drone, "mining_hat", true)?;
+            self.change_hat(drone, Name::MINING_HAT, true)?;
         }
         #[cfg(feature = "ordinary-farm")]
         if unsafe_hat {
             self.controller_events.achievement("MINING_HELMET_UNSAFE");
         }
-        if self.drones[drone].as_ref().unwrap().hat == "explosive_drill" {
+        if self.drones[drone].as_ref().unwrap().hat == Name::EXPLOSIVE_DRILL {
             let item = self
                 .ids
                 .dynamite_item
@@ -318,7 +316,7 @@ impl World {
             }
         }
         #[cfg(feature = "ordinary-farm")]
-        let petrified = if ground.is("petrified_pumpkin") {
+        let petrified = if ground.is(Name::PETRIFIED_PUMPKIN) {
             self.catalogue.item_id("pumpkin").ok().and_then(|id| {
                 drop_pair
                     .filter(|(i, n)| *i == id && *n > 0.0)
@@ -345,10 +343,9 @@ impl World {
         p: Position,
         ground: &Ground,
     ) -> Result<()> {
-        let controller = match ground
-            .definition
-            .as_deref()
-            .and_then(|n| self.catalogue.grounds.get(n))
+        let controller = match self
+            .catalogue
+            .ground(ground.name)
             .map(|d| d.controller.as_str())
         {
             Some("Sweeper") => 1u8,
@@ -390,9 +387,11 @@ impl World {
                 .flatten()
             {
                 if !chunk.present(*candidate, self.size)
-                    || !chunk
-                        .at(*candidate, self.size)
-                        .is(if quartz { "quartz" } else { "iron" })
+                    || !chunk.at(*candidate, self.size).is(if quartz {
+                        Name::QUARTZ
+                    } else {
+                        Name::IRON
+                    })
                 {
                     continue;
                 }

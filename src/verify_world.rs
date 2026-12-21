@@ -3,6 +3,7 @@
 use crate::{
     assets::{Catalogue, SourceBinding},
     farm::{Error, Result},
+    name::Name,
     numeric::Duration,
     streams::{Entropy, StreamFactory, StreamMode, WorldRandoms},
     surface::{Action, Advance, Config, Kind, Value, World},
@@ -49,7 +50,7 @@ pub fn snapshot(world: &World) -> Json {
             value
         });
         let ground=world.underground.at(crate::underground::Point::new(cell.position.x,cell.position.y,cell.depth));
-        json!({"x":cell.position.x,"y":cell.position.y,"depth":cell.depth,"ground":ground.definition.as_deref(),"hardness":ground.hardness,"water":bits(cell.water),"cactus":cell.cactus_number,"entity":entity})
+        json!({"x":cell.position.x,"y":cell.position.y,"depth":cell.depth,"ground":ground.name.get(),"hardness":ground.hardness,"water":bits(cell.water),"cactus":cell.cactus_number,"entity":entity})
     }).collect::<Vec<_>>();
     let mut streams = json!({});
     for (name, stream) in [
@@ -68,7 +69,7 @@ pub fn snapshot(world: &World) -> Json {
             streams[name] = json!({"next":next,"pair":pair,"values":values.as_slice()});
         }
     }
-    let drones=world.drones.iter().map(|drone|drone.as_ref().map(|drone|json!({"id":drone.id,"x":drone.position.x,"y":drone.position.y,"depth":drone.depth,"height":drone.flight_height,"hat":drone.hat,"default_hat":drone.default_hat}))).collect::<Vec<_>>();
+    let drones=world.drones.iter().map(|drone|drone.as_ref().map(|drone|json!({"id":drone.id,"x":drone.position.x,"y":drone.position.y,"depth":drone.depth,"height":drone.flight_height,"hat":drone.hat.as_str(),"default_hat":drone.default_hat}))).collect::<Vec<_>>();
     let mut result = json!({"time":world.clock.now.0,"speed":bits(world.speed_factor),"op_duration":world.op_duration.0,"used_power":bits(world.used_power),"items":world.stock.items.iter().map(|v|bits(*v)).collect::<Vec<_>>(),"size":[world.size.width,world.size.height],"ground_seed":world.ground_seed,"incorrect_sunflower":world.had_incorrect_sunflower_harvest,"cells":null,"streams":null,"drones":null});
     result["cells"] = Json::Array(cells);
     result["streams"] = streams;
@@ -118,7 +119,7 @@ pub(crate) fn action(world: &mut World, input: &Json) -> Result<Json> {
         "harvest" => Action::Harvest,
         "move" => Action::Move(direction),
         "can_move" => Action::CanMove(direction),
-        "plant" => Action::Plant(input["name"].as_str().unwrap().into()),
+        "plant" => Action::Plant(world.definition_id(input["name"].as_str().unwrap())?),
         "till" => Action::Till,
         "swap" => Action::Swap(direction),
         "water" | "fertilizer" | "weird_substance" => Action::UseItem {
@@ -132,7 +133,7 @@ pub(crate) fn action(world: &mut World, input: &Json) -> Result<Json> {
         "world_size" => Action::SetWorldSize(input["number"].as_i64().unwrap() as i32),
         "unlock" => Action::Unlock(input["name"].as_str().unwrap().into()),
         "speed" => Action::SetExecutionSpeed(number(&input["value"])),
-        "hat" => Action::ChangeHat(input["name"].as_str().unwrap().into()),
+        "hat" => Action::ChangeHat(Name::new(input["name"].as_str().unwrap())),
         "hover" => Action::Hover(input["height"].as_i64().unwrap() as i32),
         _ => return Err(Error(format!("unknown oracle action {name}"))),
     };

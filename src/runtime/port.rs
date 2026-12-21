@@ -3,6 +3,7 @@
 //! an Execution. Only SimulationDriver may advance timers (standalone only).
 use crate::{
     ast::builtin,
+    name::Name,
     numeric::{Duration, mono_i32},
     random::MonoRandom,
     surface::{self, Action, Advance, World},
@@ -487,6 +488,16 @@ impl World {
         name.cloned()
             .ok_or_else(|| "invalid catalogue index".into())
     }
+    fn entity_id(&self, value: Value) -> Result<u16, String> {
+        match value.kind() {
+            Is::Resource { category: 1, index }
+                if self.catalogue.entity_defs.len() > index as usize =>
+            {
+                Ok(index as u16)
+            }
+            _ => Err("invalid catalogue index".into()),
+        }
+    }
     pub(crate) fn action_request(&self, code: u16, args: &[Value]) -> Result<Action, String> {
         let direction = || match args.first().map(|value| value.kind()) {
             Some(Is::Direction(value)) => Ok(Direction::ALL[value as usize]),
@@ -507,7 +518,7 @@ impl World {
         Ok(match code {
             builtin::HARVEST => Action::Harvest,
             builtin::CAN_HARVEST => Action::CanHarvest,
-            builtin::PLANT => Action::Plant(self.resource_name(args[0])?),
+            builtin::PLANT => Action::Plant(self.entity_id(args[0])?),
             builtin::MOVE => Action::Move(direction()?),
             builtin::CAN_MOVE => Action::CanMove(direction()?),
             builtin::SWAP => Action::Swap(direction()?),
@@ -545,7 +556,7 @@ impl World {
                         },
                     }
                 } else {
-                    Action::EntityCost(self.resource_name(args[0])?)
+                    Action::EntityCost(self.entity_id(args[0])?)
                 }
             }
             builtin::UNLOCK => Action::Unlock(self.resource_name(args[0])?),
@@ -558,7 +569,7 @@ impl World {
             builtin::SET_WORLD_SIZE => Action::SetWorldSize(mono_i32(number(0)?)),
             builtin::HOVER => Action::Hover(mono_i32(number(0)?)),
             builtin::GET_HOVER => Action::GetHover,
-            builtin::CHANGE_HAT => Action::ChangeHat(self.resource_name(args[0])?),
+            builtin::CHANGE_HAT => Action::ChangeHat(Name::new(&self.resource_name(args[0])?)),
             builtin::DO_A_FLIP => Action::DoFlip,
             builtin::PET_THE_PIGGY => Action::PetPiggy,
             _ => {
@@ -600,7 +611,7 @@ impl World {
             builtin::PROSPECT_QUARTZ => Mining::ProspectQuartz,
             builtin::PUSH => Mining::Push(direction()?),
             builtin::CAN_PUSH => Mining::CanPush(direction()?),
-            builtin::PLACE => Mining::Place(self.resource_name(args[0])?),
+            builtin::PLACE => Mining::Place(Name::new(&self.resource_name(args[0])?)),
             builtin::JUMP => {
                 if !policy.allow_jump {
                     return Err("error_jump_not_allowed".into());
@@ -644,7 +655,11 @@ impl World {
             surface::Value::Text(value) => heap.string(&value),
             surface::Value::Entity(index) => Value::Resource(1, index as u32),
             surface::Value::Ground(name, variant) => {
-                heap.ground(self.catalogue.grounds[&name].id as u32, variant, &name)
+                let ground = self
+                    .catalogue
+                    .ground(name)
+                    .ok_or_else(|| format!("unknown_ground:{name}"))?;
+                heap.ground(ground.id as u32, variant, &ground.name)
             }
             surface::Value::Position(position) => heap.tuple(vec![
                 Value::Number(position.x as f64),

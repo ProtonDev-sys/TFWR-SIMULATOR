@@ -74,11 +74,11 @@ impl World {
         let Some(entity) = self.entity(id) else {
             return Ok(());
         };
-        if matches!(entity.kind, Kind::Rice) && self.at(entity.position).ground == "clay" {
+        if matches!(entity.kind, Kind::Rice) && self.at(entity.position).ground == Name::CLAY {
             let (position, depth) = (entity.position, entity.depth);
             self.set_mining_ground(
                 Point::new(position.x, position.y, depth),
-                "rice_terrace",
+                Name::RICE_TERRACE,
                 None,
             )?;
         }
@@ -92,14 +92,14 @@ impl World {
         match kind {
             Kind::Rice => self.set_mining_ground(
                 Point::new(position.x, position.y, self.at(position).depth),
-                "dry_rice_terrace",
+                Name::DRY_RICE_TERRACE,
                 None,
             )?,
             Kind::Bamboo { .. } => self.grow_mining_bamboo(id, None)?,
             Kind::Dynamite => {
                 let depth = self.at(position).depth;
                 let ground = self.mining_ground(Point::new(position.x, position.y, depth))?;
-                if ground.is("soot") {
+                if ground.is(Name::SOOT) {
                     self.score_mining_sweeper(Point::new(position.x, position.y, depth - 1), true)?;
                 }
             }

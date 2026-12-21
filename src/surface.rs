@@ -5,6 +5,7 @@ use crate::{
     crops::{Growth, planting_multiplier, yield_factor},
     drone::Drone,
     farm::{Error, Math, Result, Unlocks},
+    name::Name,
     numeric::{Duration, operation_duration},
     stock::Stock,
     streams::{self, WorldRandoms},
@@ -95,7 +96,7 @@ struct EntitySlot {
 pub struct Cell {
     pub position: Position,
     pub depth: i32,
-    pub ground: String,
+    pub ground: Name,
     pub hardness: i32,
     pub water: f64,
     pub cactus_number: i32,
@@ -124,7 +125,7 @@ pub enum Value {
     Bool(bool),
     Number(f64),
     Entity(usize),
-    Ground(String, u32),
+    Ground(Name, u32),
     Text(String),
     Direction(u8),
     Position(Position),
@@ -142,7 +143,7 @@ pub struct Outcome {
 pub enum Action {
     Harvest,
     CanHarvest,
-    Plant(String),
+    Plant(u16),
     Move(Direction),
     CanMove(Direction),
     Swap(Direction),
@@ -156,7 +157,7 @@ pub enum Action {
     UseItem { item: usize, number: i32 },
     GetWater,
     NumItems(usize),
-    EntityCost(String),
+    EntityCost(u16),
     UnlockCost { name: String, level: i32 },
     Clear,
     Companion,
@@ -168,7 +169,7 @@ pub enum Action {
     GetTime,
     Hover(i32),
     GetHover,
-    ChangeHat(String),
+    ChangeHat(Name),
     DoFlip,
     PetPiggy,
 }
@@ -264,7 +265,7 @@ pub struct World {
     entities: Vec<EntitySlot>,
     free_entities: Vec<usize>,
     pumpkin_grid: PumpkinGrid,
-    snakes: Vec<Option<Snake>>,
+    snakes: Vec<Option<Box<Snake>>>,
     retired: crate::fxhash::FxHashMap<EntityId, (Entity, usize)>,
     unbounded_goal: bool,
     non_zero_depth_cells: usize,
@@ -822,7 +823,7 @@ impl World {
             .ok_or_else(|| Error("invalid_drone".into()))?;
         let position = drone.position;
         let flight_height = drone.flight_height;
-        let dinosaur_hat = drone.hat == "dinosaur_hat";
+        let dinosaur_hat = drone.hat == Name::DINOSAUR_HAT;
         if !self.fields.is_empty() && !self.fits_fields(&action, position, dinosaur_hat) {
             self.settle_fields()?;
         }
@@ -855,11 +856,10 @@ impl World {
                 }
                 Value::Bool(present.is_some())
             }
-            Action::Plant(name) => {
+            Action::Plant(def_id) => {
                 if self.planting_disabled {
                     return Err(Error("error_plant_not_allowed".into()));
                 }
-                let def_id = self.definition_id(&name)?;
                 let occupied = self.def(def_id).class == EntityClass::Bamboo
                     && self.drones.iter().flatten().any(|drone| {
                         drone.id != drone_id
@@ -891,9 +891,8 @@ impl World {
                     self.ensure_surface_ground(target)?;
                     let has_map = [position, target].into_iter().any(|p| {
                         self.catalogue
-                            .grounds
-                            .get(&self.at(p).ground)
-                            .is_some_and(|g| g.controller == "TreasureMap")
+                            .ground(self.at(p).ground)
+                            .is_some_and(|ground| ground.is_treasure_map)
                     });
                     let mining_ops = if has_map {
                         self.settle_fields()?;
@@ -931,8 +930,7 @@ impl World {
                 self.ensure_surface_ground(position)?;
                 let tillable = self
                     .catalogue
-                    .grounds
-                    .get(&self.at(position).ground)
+                    .ground(self.at(position).ground)
                     .is_some_and(|ground| ground.is_tillable);
                 self.till(position)?;
                 if tillable {
@@ -957,7 +955,7 @@ impl World {
                 let ground = self.underground.at(crate::underground::Point::new(
                     target.x, target.y, cell.depth,
                 ));
-                Value::Ground(cell.ground.clone(), ground.managed_variant)
+                Value::Ground(cell.ground, ground.managed_variant)
             }
             Action::GetWater => Value::Number(self.at(position).water),
             Action::NumItems(id) => Value::Number(self.stock.items[id]),
@@ -987,8 +985,7 @@ impl World {
                 };
                 Value::Bool(success)
             }
-            Action::EntityCost(name) => {
-                let def_id = self.definition_id(&name)?;
+            Action::EntityCost(def_id) => {
                 let definition = self.def(def_id);
                 let stock = Stock {
                     items: definition.cost.amounts.clone(),
@@ -1091,8 +1088,7 @@ impl World {
             Action::Hover(height) => {
                 let hat = self
                     .catalogue
-                    .hats
-                    .get(&self.drones[drone_id].as_ref().unwrap().hat)
+                    .hat(self.drones[drone_id].as_ref().unwrap().hat)
                     .ok_or_else(|| Error("unknown_hat".into()))?;
                 let success = (0..=18).contains(&height)
                     && !hat.prevent_hover
@@ -1112,14 +1108,11 @@ impl World {
             Action::ChangeHat(name) => {
                 let definition = self
                     .catalogue
-                    .hats
-                    .get(&name)
-                    .cloned()
+                    .hat(name)
                     .ok_or_else(|| Error("unknown_hat".into()))?;
                 let old = self
                     .catalogue
-                    .hats
-                    .get(&self.drones[drone_id].as_ref().unwrap().hat)
+                    .hat(self.drones[drone_id].as_ref().unwrap().hat)
                     .ok_or_else(|| Error("unknown_hat".into()))?;
                 if definition.prevent_hover && !(old.prevent_hover && flight_height == 1) {
                     if old.prevent_hover {
@@ -1132,7 +1125,7 @@ impl World {
                     }
                     self.drones[drone_id].as_mut().unwrap().flight_height = 1;
                 }
-                self.change_hat(drone_id, &name, false)?;
+                self.change_hat(drone_id, name, false)?;
                 operations = self.action_ops;
                 Value::None
             }
@@ -1141,7 +1134,8 @@ impl World {
                 if self.controller_events.attached()
                     && self.drones[drone_id]
                         .as_ref()
-                        .is_some_and(|drone| !self.catalogue.hats[&drone.hat].rotate_drone_to_move)
+                        .and_then(|drone| self.catalogue.hat(drone.hat))
+                        .is_some_and(|hat| !hat.rotate_drone_to_move)
                 {
                     if matches!(action, Action::DoFlip) {
                         self.controller_events.stat("flips", 1);
@@ -1279,7 +1273,7 @@ impl World {
         if definition.placeable_on.is_empty() {
             return Ok(false);
         }
-        let all = definition.placeable_on[0] == "all";
+        let all = definition.placeable_on[0] == Name::ALL;
         let has = definition.placeable_on.contains(&self.at(position).ground);
         if all == has {
             return Ok(false);
@@ -1329,13 +1323,13 @@ impl World {
         let target = self.size.wrap(unwrapped);
         let hat = self
             .catalogue
-            .hats
-            .get(&drone.hat)
+            .hat(drone.hat)
             .ok_or_else(|| Error("unknown_hat".into()))?;
         if hat.prevent_wrapping && target != unwrapped {
             return Ok(false);
         }
-        if drone.hat == "dinosaur_hat" && self.at(target).depth != self.at(drone.position).depth {
+        if drone.hat == Name::DINOSAUR_HAT && self.at(target).depth != self.at(drone.position).depth
+        {
             return Ok(false);
         }
         for (position, direction) in [(target, direction.reverse()), (drone.position, direction)] {
@@ -1364,12 +1358,11 @@ impl World {
         self.ensure_surface_ground(position)?;
         let ground = self
             .catalogue
-            .grounds
-            .get(&self.at(position).ground)
+            .ground(self.at(position).ground)
             .ok_or_else(|| Error("unknown_ground".into()))?;
         if !ground.is_tillable {
             #[cfg(feature = "ordinary-farm")]
-            if self.at(position).ground == "rock" {
+            if self.at(position).ground == Name::ROCK {
                 self.controller_events.achievement("TILL_ROCK");
             }
             return Ok(());
@@ -1386,10 +1379,10 @@ impl World {
         }
         let depth = self.at(position).depth;
         let hardness = self.at(position).hardness;
-        if self.at(position).ground == "soil" {
+        if self.at(position).ground == Name::SOIL {
             self.set_mining_ground(
                 crate::underground::Point::new(position.x, position.y, depth),
-                "grassland",
+                Name::GRASSLAND,
                 Some(hardness),
             )?;
             if !hedge {
@@ -1398,7 +1391,7 @@ impl World {
         } else {
             self.set_mining_ground(
                 crate::underground::Point::new(position.x, position.y, depth),
-                "soil",
+                Name::SOIL,
                 Some(hardness),
             )?;
         }
@@ -1704,25 +1697,22 @@ impl World {
         drone.position = Position::default();
         drone.depth = depth;
         drone.flight_height = 1;
-        drone.hat = "straw_hat".into();
+        drone.hat = Name::STRAW_HAT;
         drone.default_hat = true;
         #[cfg(feature = "ordinary-farm")]
         self.notify_hat_equipped(true);
         Ok(())
     }
-    pub(crate) fn change_hat(&mut self, id: usize, name: &str, default: bool) -> Result<()> {
-        let definition = self
-            .catalogue
-            .hats
-            .get(name)
-            .cloned()
+    pub(crate) fn change_hat(&mut self, id: usize, name: Name, default: bool) -> Result<()> {
+        let catalogue = Arc::clone(&self.catalogue);
+        let definition = catalogue
+            .hat(name)
             .ok_or_else(|| Error("unknown_hat".into()))?;
         if !definition.hidden && !self.unlocks.is_unlocked(&definition.name, &self.catalogue) {
             return Err(Error("error_missing_x_unlock".into()));
         }
-        let old = self.drones[id].as_ref().unwrap().hat.clone();
-        self.drones[id].as_mut().unwrap().hat = name.into();
-        self.unequip_named_hat(id, &old)?;
+        let old = std::mem::replace(&mut self.drones[id].as_mut().unwrap().hat, name);
+        self.unequip_named_hat(id, old)?;
         self.drones[id].as_mut().unwrap().default_hat = default;
         if definition.class_name == "DinosaurHat" {
             #[cfg(feature = "ordinary-farm")]
@@ -1738,7 +1728,7 @@ impl World {
                 > 1
             {
                 let drone = self.drones[id].as_mut().unwrap();
-                drone.hat = "straw_hat".into();
+                drone.hat = Name::STRAW_HAT;
                 drone.default_hat = true;
                 return Err(Error("error_explosive_drill_already_used".into()));
             }
@@ -1775,22 +1765,21 @@ impl World {
     }
     fn unequip_hat(&mut self, id: usize) -> Result<()> {
         if let Some(drone) = self.drones.get(id).and_then(Option::as_ref) {
-            let name = drone.hat.clone();
-            self.unequip_named_hat(id, &name)?;
+            self.unequip_named_hat(id, drone.hat)?;
         }
         Ok(())
     }
-    fn take_snake(&mut self, id: usize) -> Option<Snake> {
+    fn take_snake(&mut self, id: usize) -> Option<Box<Snake>> {
         self.snakes.get_mut(id).and_then(Option::take)
     }
-    fn put_snake(&mut self, id: usize, snake: Snake) {
+    fn put_snake(&mut self, id: usize, snake: Box<Snake>) {
         if self.snakes.len() <= id {
             self.snakes.resize_with(id + 1, || None);
         }
         self.snakes[id] = Some(snake);
     }
-    fn unequip_named_hat(&mut self, id: usize, name: &str) -> Result<()> {
-        if name != "dinosaur_hat" {
+    fn unequip_named_hat(&mut self, id: usize, name: Name) -> Result<()> {
+        if name != Name::DINOSAUR_HAT {
             return Ok(());
         }
         self.settle_fields()?;
@@ -1831,17 +1820,17 @@ impl World {
             .drones
             .iter()
             .flatten()
-            .filter(|drone| drone.hat == "dinosaur_hat")
+            .filter(|drone| drone.hat == Name::DINOSAUR_HAT)
             .count()
             > 1
         {
             let drone = self.drones[id].as_mut().unwrap();
-            drone.hat = "straw_hat".into();
+            drone.hat = Name::STRAW_HAT;
             drone.default_hat = true;
             return Err(Error("error_dino_hat_already_used".into()));
         }
         let position = self.drones[id].as_ref().unwrap().position;
-        let mut snake = Snake {
+        let mut snake = Box::new(Snake {
             #[cfg(feature = "ordinary-farm")]
             equipped_at: self.clock.now,
             tail: VecDeque::new(),
@@ -1852,7 +1841,7 @@ impl World {
             scratch: SnakeScratch::default(),
             depth: 0,
             operations: 400,
-        };
+        });
         let can_place = self
             .at(position)
             .entity
@@ -2349,12 +2338,12 @@ impl World {
             }
             EntityClass::Dinosaur => {
                 self.ensure_surface_ground(position)?;
-                if self.at(position).ground == "grassland" {
+                if self.at(position).ground == Name::GRASSLAND {
                     let depth = self.at(position).depth;
                     let hardness = self.at(position).hardness;
                     self.set_mining_ground(
                         crate::underground::Point::new(position.x, position.y, depth),
-                        "soil",
+                        Name::SOIL,
                         Some(hardness),
                     )?;
                 }
@@ -2521,9 +2510,9 @@ impl World {
                 .drones
                 .get(owner)
                 .and_then(Option::as_ref)
-                .is_some_and(|d| d.hat == "dinosaur_hat") =>
+                .is_some_and(|d| d.hat == Name::DINOSAUR_HAT) =>
             {
-                self.change_hat(owner, "straw_hat", true)?;
+                self.change_hat(owner, Name::STRAW_HAT, true)?;
             }
             _ => (),
         }
@@ -2538,7 +2527,7 @@ impl World {
                     && {
                         let cell = &self.cells[self.size.index(position)];
                         cell.depth == 0
-                            && cell.ground == "grassland"
+                            && cell.ground == Name::GRASSLAND
                             && self
                                 .grassland
                                 .as_ref()
@@ -2547,7 +2536,7 @@ impl World {
                 if !fast_grass {
                     self.ensure_surface_ground(position)?;
                 }
-                if fast_grass || self.at(position).ground == "grassland" {
+                if fast_grass || self.at(position).ground == Name::GRASSLAND {
                     self.set_entity_by_id(position, self.ids.grass)?;
                 }
             }
@@ -2571,8 +2560,7 @@ impl World {
         let mut factor = if entity.growth.is_some() {
             let ground = self
                 .catalogue
-                .grounds
-                .get(&self.at(entity.position).ground)
+                .ground(self.at(entity.position).ground)
                 .ok_or_else(|| Error("unknown_ground".into()))?;
             yield_factor(
                 self.yield_level(definition),
@@ -3081,7 +3069,7 @@ impl World {
                 if can_fast_grass {
                     let cell = &self.cells[cell_idx];
                     if cell.depth == 0
-                        && cell.ground == "grassland"
+                        && cell.ground == Name::GRASSLAND
                         && grass_max_h == Some(cell.hardness)
                         && self.entities[id.slot]
                             .value
@@ -3238,13 +3226,13 @@ impl World {
                     }
                     let cell = &self.cells[cell_idx];
                     if cell.depth == 0
-                        && cell.ground == "grassland"
+                        && cell.ground == Name::GRASSLAND
                         && grass_max_h == Some(cell.hardness)
                     {
                         self.plant_grass_empty(cell_idx, p)?;
                     } else {
                         self.ensure_surface_ground(p)?;
-                        if self.cells[cell_idx].ground == "grassland" {
+                        if self.cells[cell_idx].ground == Name::GRASSLAND {
                             self.set_entity_by_id(p, self.ids.grass)?;
                         }
                     }
@@ -3538,12 +3526,12 @@ impl World {
                 let depth = self.cells[cell_idx].depth;
                 let skip_ground = fast_ground
                     && depth == 0
-                    && self.cells[cell_idx].ground == "grassland"
+                    && self.cells[cell_idx].ground == Name::GRASSLAND
                     && grass_max_h == Some(self.cells[cell_idx].hardness);
                 if !skip_ground {
                     self.set_mining_ground(
                         crate::underground::Point::new(position.x, position.y, depth),
-                        "grassland",
+                        Name::GRASSLAND,
                         None,
                     )?;
                 }
@@ -3769,8 +3757,7 @@ impl World {
         let factor = if entity.growth.is_some() {
             let ground = self
                 .catalogue
-                .grounds
-                .get(&self.at(entity.position).ground)
+                .ground(self.at(entity.position).ground)
                 .ok_or_else(|| Error("unknown_ground".into()))?;
             yield_factor(
                 self.yield_level(definition),
@@ -4309,7 +4296,7 @@ impl World {
             self.non_zero_depth_cells -= 1;
         }
     }
-    fn definition_id(&self, name: &str) -> Result<u16> {
+    pub(crate) fn definition_id(&self, name: &str) -> Result<u16> {
         self.catalogue
             .entities
             .get(name)
@@ -4664,7 +4651,7 @@ impl World {
                 self.cells.push(Cell {
                     position: p,
                     depth: 0,
-                    ground: "dirt".into(),
+                    ground: Name::DIRT,
                     hardness: dirt.max_hardness,
                     water,
                     cactus_number: -1,

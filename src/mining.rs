@@ -1,6 +1,7 @@
 //! Stateful Mining controllers, independent of rendering and script execution.
 use crate::{
     farm::{Error, Result},
+    name::Name,
     streams::RandomStream,
     underground::{Ground, Point, Terrain, Variant},
     world::{Position, Size},
@@ -147,7 +148,7 @@ impl Mushrooms {
                         if matches!(
                             terrain.at(Point::new(x, y, z)).variant,
                             Variant::Mushroom { .. }
-                        ) || terrain.at(Point::new(x, y, z)).is("mushroom")
+                        ) || terrain.at(Point::new(x, y, z)).is(Name::MUSHROOM)
                         {
                             stratum.total += 1;
                         }
@@ -157,7 +158,7 @@ impl Mushrooms {
         }
     }
     pub fn matching(&mut self, upper: &Ground, lower: &Ground) -> bool {
-        if !upper.is("mushroom") || !lower.is("mushroom") {
+        if !upper.is(Name::MUSHROOM) || !lower.is(Name::MUSHROOM) {
             return false;
         }
         let (
@@ -223,9 +224,11 @@ impl Pyramid {
                 for z in (top + 1..=self.corner.z).rev() {
                     let ground =
                         terrain.existing(Point::new(self.corner.x + x, self.corner.y + y, z))?;
-                    let current = match ground.definition.as_deref() {
-                        Some("sand") => PyramidType::Sand,
-                        Some("block_red" | "block_green" | "block_blue") => PyramidType::Color,
+                    let current = match ground.name {
+                        Name::SAND => PyramidType::Sand,
+                        Name::BLOCK_RED | Name::BLOCK_GREEN | Name::BLOCK_BLUE => {
+                            PyramidType::Color
+                        }
                         _ => return None,
                     };
                     if kind.is_some_and(|a| a != current) {
@@ -331,7 +334,7 @@ impl Sweeper {
                 let p = Position::new(x, y);
                 let mine = mines.contains(&p);
                 let ground = terrain.at_mut_existing(Point::new(x, y, position.z));
-                ground.definition = Some("dynamite".into());
+                ground.name = Name::DYNAMITE;
                 ground.set_variant(if mine {
                     Variant::Original
                 } else {
@@ -372,7 +375,7 @@ impl Sweeper {
     }
 }
 pub fn is_mine(ground: &Ground) -> bool {
-    ground.is("dynamite") && ground.variant != Variant::DynamiteDud
+    ground.is(Name::DYNAMITE) && ground.variant != Variant::DynamiteDud
 }
 pub const NEIGHBORS4: [Point; 4] = [
     Point::new(0, 1, 0),
