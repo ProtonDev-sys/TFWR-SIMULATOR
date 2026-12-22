@@ -151,7 +151,7 @@ impl Engine {
         }
         self.finish_waiting();
         self.rounds.finish(&mut self.world.used_power);
-        self.order_output();
+        self.order_output(i32::MAX);
         if self.stopped {
             self.next_time = self.world.clock.now;
             return Ok(());
@@ -299,16 +299,21 @@ impl Engine {
         }
         Ok(())
     }
-    /// Moves lines printed by drones that ran ahead to where they belong.
-    fn order_output(&mut self) {
+    /// Moves lines printed by drones that ran ahead to where they belong. No
+    /// more will come before `until`.
+    fn order_output(&mut self, until: i32) {
         if !self.prints.is_sorted() {
             let lines = self.host.output.split_off(self.printed);
-            let mut lines: Vec<_> = self.prints.iter().zip(lines).collect();
-            lines.sort_by_key(|(place, _)| **place);
-            let lines = lines.into_iter().map(|(_, line)| line);
-            self.host.output.extend(lines);
+            let mut lines: Vec<_> = self.prints.drain(..).zip(lines).collect();
+            lines.sort_by_key(|(place, _)| *place);
+            for (place, line) in lines {
+                self.prints.push(place);
+                self.host.output.push(line);
+            }
         }
-        self.prints.clear();
+        let done = self.prints.partition_point(|place| *place < until);
+        self.prints.drain(..done);
+        self.printed += done;
     }
 
     // Requests.
@@ -549,9 +554,9 @@ impl Engine {
         });
         self.prints.retain(|place| *place <= last);
     }
-    /// Another round where a window already has as many as it can number.
-    /// The rounds so far can be added up if no other drone can still take
-    /// part in them. The numbers then start again.
+    /// Another round at a counter that has as many as can be numbered. They
+    /// can be added up if no other drone can still take part in them, and the
+    /// numbers at this counter then start again.
     #[cold]
     pub(super) fn renumber(&mut self, drone: &mut Drone, ops: i64) -> Fallible<Round> {
         self.stall()?;
@@ -568,13 +573,17 @@ impl Engine {
             self.keys.least()
         };
         let behind = next != NONE && i64::from(round_of(next) >> REPEAT_BITS) <= offset;
-        if behind || self.rounds.after(drone.event).is_some() {
+        if behind {
             return abort("too many rounds");
         }
-        self.rounds.flush(Round::MAX, &mut self.world.used_power);
-        self.order_output();
-        self.printed = self.host.output.len();
-        self.reads.clear();
+        let event = drone.event;
+        self.rounds.flush(event + 1, &mut self.world.used_power);
+        // Lines after `event` come before those of the next round.
+        self.order_output((2 * event + 3) * DRONES as i32);
+        self.reads.retain(|read| round_of(*read) > event);
+        if self.furthest != UNKNOWN && round_of(self.furthest) <= event {
+            self.furthest = UNKNOWN;
+        }
         drone.event = START;
         Ok((offset as i32) << REPEAT_BITS)
     }

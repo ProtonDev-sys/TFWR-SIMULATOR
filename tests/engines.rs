@@ -1050,6 +1050,48 @@ fn endless_scripts_are_abandoned() {
     }
 }
 
+/// Drones that wait for each other and end at the same counter take more
+/// rounds there than a window can number, while others are far ahead.
+#[test]
+#[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
+fn chains_of_drones_that_end_together_agree() {
+    let script = "
+def ahead(count, prints):
+	def task():
+		seen = 0
+		for i in range(count):
+			seen += get_pos_x() + get_pos_y()
+			if prints:
+				quick_print(i, seen, get_time())
+			if can_harvest():
+				harvest()
+			move(East)
+	return task
+def chain(length, reads):
+	def next():
+		chain(length - 1, reads)
+	if length == 0:
+		for i in range(reads):
+			get_pos_x()
+		return
+	wait_for(spawn_drone(next))
+clear()
+for i in range(6):
+	spawn_drone(ahead(120 + i * 13, i % 3 == 2))
+	move(North)
+for i in range(40):
+	wait_for(spawn_drone(chain, 6 + i % 12, i))
+	quick_print(i, get_time(), get_tick_count())
+";
+    let prepared = prepare(
+        &catalogue(),
+        &request(&[("main", script)], "hay", 90_000_000_000),
+    );
+    for seed in 1..10 {
+        assert_eq!(compare(&prepared, seed), Ok(Some(true)));
+    }
+}
+
 #[test]
 #[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
 fn random_scripts_agree() {
