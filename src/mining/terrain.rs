@@ -54,20 +54,27 @@ impl World {
         Ok(())
     }
     pub fn ensure_surface_ground(&mut self, p: Position) -> Result<()> {
-        let index = self.size.index(p);
-        if self.underground.settled[index] {
-            debug_assert!({
-                let cell = &self.cells[index];
-                let ground = self.underground.at(Point::new(p.x, p.y, cell.depth));
-                self.underground.chunk(cell.depth).is_some()
-                    && (cell.ground, cell.hardness) == (ground.name, ground.hardness)
-            });
-            return Ok(());
+        if self.settled(p).is_none() {
+            self.ensure_mining_chunk(self.at(p).depth)?;
+            self.sync_mining_column(p)?;
         }
-        self.ensure_mining_chunk(self.at(p).depth)?;
-        self.sync_mining_column(p)?;
-        self.underground.settled[index] = true;
         Ok(())
+    }
+    /// Whether what lies at a cell's depth is destroyed when something is dug
+    /// beside it, if the cell is known to have it.
+    #[inline]
+    fn settled(&self, p: Position) -> Option<bool> {
+        let index = self.size.index(p);
+        let falls = self.underground.settled[index]?;
+        debug_assert!({
+            let cell = &self.cells[index];
+            let ground = self.underground.at(Point::new(p.x, p.y, cell.depth));
+            self.underground.chunk(cell.depth).is_some()
+                && ground.name != Name::NONE
+                && (cell.ground, cell.hardness) == (ground.name, ground.hardness)
+                && falls == ground.autodestroy()
+        });
+        Some(falls)
     }
     pub fn mining_ground(&mut self, p: Point) -> Result<Ground> {
         self.mining_ground_ref(p).cloned()
@@ -79,9 +86,13 @@ impl World {
     pub fn sync_mining_column(&mut self, p: Position) -> Result<()> {
         let depth = self.at(p).depth;
         let ground = self.underground.at(Point::new(p.x, p.y, depth));
-        let cell = &mut self.cells[self.size.index(p)];
+        let known = self.underground.chunk(depth).is_some() && ground.name != Name::NONE;
+        let falls = known.then_some(ground.autodestroy());
+        let index = self.size.index(p);
+        let cell = &mut self.cells[index];
         cell.ground = ground.name;
         cell.hardness = ground.hardness;
+        self.underground.settled[index] = falls;
         Ok(())
     }
     /// Replace GroundData after controller clearing and the three clear seeds.
@@ -189,31 +200,31 @@ impl World {
         self.set_cell_depth(p, depth);
         self.underground.maximum_uncovered_depth =
             self.underground.maximum_uncovered_depth.max(depth);
-        self.sync_mining_column(p)?;
-        self.remove_entity(p, true)?;
         self.underground.mark_changed(p);
-        Ok(())
+        self.sync_mining_column(p)?;
+        self.remove_entity(p, true)
     }
     pub fn clear_mining_with_caveins(&mut self, around: Position, depth: i32) -> Result<()> {
         self.clear_mining_ground(around, depth)?;
-        let mut ensured = i32::MIN;
         let mut auto_positions = [Position::default(); 4];
         let mut non_auto = [Position::default(); 4];
         let mut non_auto_len = 0usize;
         let mut auto_len = 0usize;
         for p in neighbors4(around) {
             if self.size.contains(p) {
-                let p_depth = self.relief.at(self.relief.index(p));
-                let cidx = p_depth.div_euclid(16);
-                if cidx != ensured {
-                    self.ensure_mining_chunk(p_depth)?;
-                    ensured = cidx;
-                }
-                let ground = self.underground.at(Point::new(p.x, p.y, p_depth));
-                if ground.name == Name::NONE {
-                    return Err(Error("NullReferenceException".into()));
-                }
-                if ground.autodestroy() {
+                let falls = match self.settled(p) {
+                    Some(falls) => falls,
+                    None => {
+                        self.ensure_surface_ground(p)?;
+                        let depth = self.at(p).depth;
+                        let ground = self.underground.at(Point::new(p.x, p.y, depth));
+                        if ground.name == Name::NONE {
+                            return Err(Error("NullReferenceException".into()));
+                        }
+                        ground.autodestroy()
+                    }
+                };
+                if falls {
                     auto_positions[auto_len] = p;
                     auto_len += 1;
                 } else {
@@ -224,14 +235,10 @@ impl World {
         }
         for &p in &auto_positions[..auto_len] {
             self.clear_mining_ground(p, depth - 1)?;
-            ensured = i32::MIN;
         }
-        /// Where cave-ins may start besides the four neighbors.
-        const START: [(i32, i32); 18] = [
-            (1, 1),
-            (1, -1),
-            (-1, -1),
-            (-1, 1),
+        /// Where cave-ins may start besides the four neighbors and then the
+        /// other columns around.
+        const FAR: [(i32, i32); 14] = [
             (-1, -2),
             (0, -2),
             (1, -2),
@@ -247,33 +254,6 @@ impl World {
             (-2, 0),
             (-2, -1),
         ];
-        // Columns that stand cannot start one.
-        let mut queue = Queue::new();
-        for &p in &non_auto[..non_auto_len] {
-            queue.push(self.relief.index(p));
-        }
-        let row = self.relief.row;
-        let center = self.relief.index(around);
-        let (near, far) = START.split_at(4);
-        let far = if self.relief.loose_around(center) {
-            far
-        } else {
-            &[]
-        };
-        for (x, y) in near.iter().chain(far) {
-            let index = center + y * row + x;
-            if self.relief.at(index) != Relief::OUTSIDE {
-                queue.push(index);
-            }
-        }
-        debug_assert!(
-            !far.is_empty()
-                || START[4..].iter().all(|(x, y)| {
-                    let index = center + y * row + x;
-                    self.relief.at(index) == Relief::OUTSIDE
-                        || self.relief.loose[index as usize] == 0
-                })
-        );
         let eight = match self.ids.cave_in_eight {
             Some(value) => value,
             None => {
@@ -288,19 +268,51 @@ impl World {
             }
         };
         // In the order of `neighbors4` and `neighbors8`.
+        let row = self.relief.row;
         let four = [row, 1, -row, -1];
         let all = [row, row + 1, 1, 1 - row, -row, -row - 1, -1, row - 1];
         let beside: &[i32] = if eight { &all } else { &four };
-        while let Some(index) = queue.pop() {
+        // Where cave-ins may start: not at columns that stand.
+        let center = self.relief.index(around);
+        let mut start = [0; 22];
+        let mut starts = 0;
+        if auto_len == 0 && self.relief.stands_around(center, eight) {
+            debug_assert!(
+                all.iter()
+                    .all(|offset| self.stands(center + offset, beside))
+            );
+            self.relief.settle_around(center);
+        } else {
+            for &p in &non_auto[..non_auto_len] {
+                start[starts] = self.relief.index(p);
+                starts += 1;
+            }
+            for offset in [row + 1, 1 - row, -row - 1, row - 1] {
+                start[starts] = center + offset;
+                starts += 1;
+            }
+        }
+        if self.relief.loose_around(center) {
+            for (x, y) in FAR {
+                start[starts] = center + y * row + x;
+                starts += 1;
+            }
+        }
+        let mut start = start[..starts].iter();
+        let mut queue = Queue::new();
+        let mut ensured = i32::MIN;
+        while let Some(index) = start.next().copied().or_else(|| queue.pop()) {
             let column = index as usize;
             if self.relief.loose[column] == 0 {
                 debug_assert!(self.stands(index, beside));
                 continue;
             }
             let depth = self.relief.at(index);
-            let maximum = beside
-                .iter()
-                .fold(0, |most, offset| most.max(self.relief.at(index + offset)));
+            if depth == Relief::OUTSIDE {
+                self.relief.loose[column] = 0;
+                continue;
+            }
+            let maximum = self.relief.deepest_beside(index, eight);
             if depth >= maximum || maximum <= self.relief.firm[column] {
                 self.relief.loose[column] = 0;
                 debug_assert!(self.stands(index, beside));
@@ -328,6 +340,9 @@ impl World {
     }
     /// Whether a column stands, worked out anew.
     fn stands(&self, index: i32, beside: &[i32]) -> bool {
+        if self.relief.at(index) == Relief::OUTSIDE {
+            return true;
+        }
         let deepest = beside.iter().map(|offset| self.relief.at(index + offset));
         let maximum = deepest.max().unwrap_or(0);
         let Position { x, y } = self.relief.position(index);

@@ -74,7 +74,7 @@ pub(crate) struct Relief {
     /// depth of a column next to it changed since it was last found to stand.
     loose: Vec<u8>,
     /// Beside what depth a column's blocks were found to stand. They stand
-    /// beside any lesser depth too.
+    /// beside any lesser depth too. What is outside the farm always stands.
     firm: Vec<i32>,
 }
 impl Relief {
@@ -87,11 +87,12 @@ impl Relief {
             row,
             depths: vec![Self::OUTSIDE; cells],
             loose: vec![1; cells],
-            firm: vec![i32::MIN; cells],
+            firm: vec![i32::MAX; cells],
         };
         for (position, depth) in depths {
             relief.set(position, depth);
         }
+        relief.disturb_all();
         relief
     }
     #[inline]
@@ -117,11 +118,63 @@ impl Relief {
     }
     fn disturb_all(&mut self) {
         self.loose.fill(1);
-        self.firm.fill(i32::MIN);
+        for (firm, depth) in self.firm.iter_mut().zip(&self.depths) {
+            if *depth != Self::OUTSIDE {
+                *firm = i32::MIN;
+            }
+        }
     }
     #[inline]
     fn at(&self, index: i32) -> i32 {
         self.depths[index as usize]
+    }
+    /// The depth of the deepest column beside one on the farm, or 0.
+    #[inline]
+    fn deepest_beside(&self, index: i32, eight: bool) -> i32 {
+        let line = |up: i32| -> &[i32; 3] {
+            let start = (index + up * self.row - 1) as usize;
+            self.depths[start..].first_chunk().expect("3 columns")
+        };
+        let (below, own, above) = (line(-1), line(0), line(1));
+        let mut most = below[1].max(above[1]).max(own[0]).max(own[2]).max(0);
+        if eight {
+            most = most.max(below[0]).max(below[2]).max(above[0]).max(above[2]);
+        }
+        most
+    }
+    /// Whether the eight columns around one on the farm are known to stand
+    /// beside what is next to them now.
+    #[inline]
+    fn stands_around(&self, index: i32, eight: bool) -> bool {
+        let line = |up: i32| -> &[i32; 5] {
+            let start = (index + up * self.row - 2) as usize;
+            self.depths[start..].first_chunk().expect("5 columns")
+        };
+        let lines = [line(-2), line(-1), line(0), line(1), line(2)];
+        let mut falls = false;
+        for up in 0..3 {
+            let (below, own, above) = (lines[up], lines[up + 1], lines[up + 2]);
+            let start = (index + (up as i32 - 1) * self.row - 1) as usize;
+            let firm: &[i32; 3] = self.firm[start..].first_chunk().expect("3 columns");
+            for x in 0..3 {
+                let mut most = below[x + 1].max(above[x + 1]).max(own[x]).max(own[x + 2]);
+                if eight {
+                    let corners = below[x].max(below[x + 2]).max(above[x]).max(above[x + 2]);
+                    most = most.max(corners);
+                }
+                let known = own[x + 1].max(firm[x]);
+                falls |= (most.max(0) > known) & ((up, x) != (1, 1));
+            }
+        }
+        !falls
+    }
+    /// The columns around one stand.
+    fn settle_around(&mut self, index: i32) {
+        let (index, row) = (index as usize, self.row as usize);
+        self.loose[index - row - 1..index - row + 2].copy_from_slice(&[0; 3]);
+        self.loose[index - 1] = 0;
+        self.loose[index + 1] = 0;
+        self.loose[index + row - 1..index + row + 2].copy_from_slice(&[0; 3]);
     }
     /// Whether a column two steps from one on the farm may cave in.
     #[inline]
@@ -396,7 +449,7 @@ impl Sweeper {
                 }
             }
         }
-        terrain.settled.fill(false);
+        terrain.settled.fill(None);
         let mut neighbors = vec![0; size.width as usize * size.height as usize];
         for x in 0..size.width {
             for y in 0..size.height {
@@ -511,6 +564,7 @@ pub struct Controllers {
     pub pyramids: Vec<Pyramid>,
     pub sweeper: Sweeper,
     pub maps: TreasureMaps,
+    blast: sweeper::Blast,
 }
 impl Controllers {
     pub fn clear(&mut self, treasure_level: i32) {

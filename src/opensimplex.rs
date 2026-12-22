@@ -1,6 +1,10 @@
 //! OpenSimplex 2014 two/three-dimensional noise, preserving original operation order.
 //! Algorithm Kurt Spencer; C# refactor digitalshadow, Unlicense. See LICENSE-THIRD-PARTY.
-use crate::{numeric::mono_i32, opensimplex_tables::*};
+use crate::{
+    numeric::mono_i32,
+    opensimplex_tables::*,
+    simd::{Lattice, noise},
+};
 use std::{fmt, sync::OnceLock};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error(pub &'static str);
@@ -15,6 +19,8 @@ pub struct OpenSimplexNoise {
     perm: [u8; 256],
     perm2: [u8; 256],
     perm3: [u8; 256],
+    /// A third of `perm3`.
+    perm24: [u8; 256],
 }
 #[derive(Clone, Copy)]
 struct Contribution<const N: usize> {
@@ -37,6 +43,27 @@ fn contributions<const N: usize>(
                 .collect()
         })
         .collect()
+}
+fn lattice() -> Lattice {
+    let mut lattice = Lattice {
+        corners: [[0; 3]; 25],
+        deltas: [0.0; 16],
+        gradients: [[0; 64]; 3],
+    };
+    for (corners, rows) in lattice.corners.iter_mut().zip(CONTRIBUTIONS_3) {
+        for (corner, [squished, offset @ ..]) in rows.iter().enumerate() {
+            for (axis, offset) in offset.iter().enumerate() {
+                let kind = (offset + 1) as usize | (*squished as usize) << 2;
+                lattice.deltas[kind] = (-offset) as f64 - *squished as f64 * (1.0 / 3.0);
+                let exists = u64::from(axis == 0) << 7;
+                corners[axis] |= (kind as u64 | exists) << (8 * corner);
+            }
+        }
+    }
+    for (index, component) in GRADIENTS_3.iter().enumerate() {
+        lattice.gradients[index % 3][index / 3] = *component as i8;
+    }
+    lattice
 }
 fn floor(x: f64) -> i32 {
     let i = mono_i32(x);
@@ -67,7 +94,12 @@ impl OpenSimplexNoise {
             perm3[i] = (perm[i] % 24) * 3;
             source[r] = source[i];
         }
-        Self { perm, perm2, perm3 }
+        Self {
+            perm,
+            perm2,
+            perm3,
+            perm24: perm3.map(|index| index / 3),
+        }
     }
     pub fn permutation(&self) -> &[u8; 256] {
         &self.perm
@@ -113,6 +145,20 @@ impl OpenSimplexNoise {
             }
         }
         Ok(value * (1.0 / 47.0))
+    }
+    /// `evaluate3` at eight depths of a column.
+    pub fn evaluate3_column(&self, x: f64, y: f64, z: &[f64; 8]) -> Result<[f64; 8], Error> {
+        static LATTICE: OnceLock<Lattice> = OnceLock::new();
+        let lattice = LATTICE.get_or_init(lattice);
+        let points = [&[x; 8], &[y; 8], z];
+        if let Some(noise) = noise(lattice, &LOOKUP_3, [&self.perm, &self.perm24], points) {
+            return Ok(noise);
+        }
+        let mut column = [0.0; 8];
+        for (value, z) in column.iter_mut().zip(z) {
+            *value = self.evaluate3(x, y, *z)?;
+        }
+        Ok(column)
     }
     pub fn evaluate3(&self, x: f64, y: f64, z: f64) -> Result<f64, Error> {
         static ROWS: OnceLock<Vec<Vec<Contribution<3>>>> = OnceLock::new();
@@ -165,5 +211,30 @@ impl OpenSimplexNoise {
             }
         }
         Ok(value * (1.0 / 103.0))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn columns_have_the_noise_of_their_points() {
+        let mut state = 5;
+        let mut next = || crate::simd::mix(&mut state);
+        for round in 0..20_000 {
+            let noise = OpenSimplexNoise::new(round / 100);
+            let steps = [1.0, 3.0, 10.0, 25.0, 0.37][round as usize % 5];
+            let mut number = |range: u64| (next() % range) as f64 / steps - range as f64 / 2.0;
+            let range = if round % 50 == 0 { 1 << 40 } else { 2048 };
+            let (x, y) = (number(range), number(range));
+            let z = std::array::from_fn(|_| number(range));
+            let bits = |noise: f64| noise.to_bits();
+            let expected: Result<Vec<_>, _> = z
+                .iter()
+                .map(|z| noise.evaluate3(x, y, *z).map(bits))
+                .collect();
+            let column = noise.evaluate3_column(x, y, &z);
+            assert_eq!(column.map(|column| column.map(bits).to_vec()), expected);
+        }
     }
 }

@@ -1,11 +1,66 @@
 use super::*;
-use crate::fxhash::FxHashMap;
 use crate::{
     numeric::Duration,
     stock::Stock,
     surface::{Event as WorldEvent, World},
 };
-use std::collections::VecDeque;
+
+/// The blocks that an explosion reaches, in the order in which it does.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Blast {
+    /// Each block with the energy that arrived at it so far.
+    reached: Vec<(Point, f32)>,
+    /// One more than a block's number in `reached` by depth and column, or 0.
+    /// Zero between explosions.
+    numbers: Vec<Vec<u32>>,
+}
+impl Blast {
+    fn begin(&mut self, p: Point, energy: f32, size: Size) {
+        self.reached.push((p, energy));
+        if p.z >= 0 && size.contains(p.column()) {
+            *self.number(p, size) = 1;
+        }
+    }
+    #[inline(always)]
+    fn number(&mut self, p: Point, size: Size) -> &mut u32 {
+        let depth = p.z as usize;
+        if self.numbers.len() <= depth {
+            self.numbers.resize_with(depth + 1, Vec::new);
+        }
+        let layer = &mut self.numbers[depth];
+        let columns = (size.width * size.height) as usize;
+        if layer.len() < columns {
+            layer.resize(columns, 0);
+        }
+        &mut layer[size.index(p.column())]
+    }
+    /// Energy arrives at a block of the farm. One that the explosion has been
+    /// at takes no more.
+    #[inline]
+    fn heat(&mut self, p: Point, size: Size, energy: f32) {
+        let count = self.reached.len() as u32;
+        let number = self.number(p, size);
+        if *number == 0 {
+            *number = count + 1;
+            self.reached.push((p, energy));
+        } else {
+            let index = *number as usize - 1;
+            let amount = &mut self.reached[index].1;
+            if !amount.is_nan() {
+                *amount = (*amount as f64 + energy as f64) as f32;
+            }
+        }
+    }
+    fn end(&mut self, size: Size) {
+        let mut reached = std::mem::take(&mut self.reached);
+        for (p, _) in reached.drain(..) {
+            if p.z >= 0 && size.contains(p.column()) {
+                *self.number(p, size) = 0;
+            }
+        }
+        self.reached = reached;
+    }
+}
 impl World {
     pub fn mining_explosion_energy(&self) -> Result<f32> {
         let factor = self.math.pow_single(
@@ -21,16 +76,29 @@ impl World {
         spread: f32,
         collect: bool,
     ) -> Result<()> {
+        let mut blast = std::mem::take(&mut self.mining.blast);
+        let result = self.explode_blocks(p, energy, spread, collect, &mut blast);
+        blast.end(self.size);
+        self.mining.blast = blast;
+        result
+    }
+    fn explode_blocks(
+        &mut self,
+        p: Point,
+        energy: f32,
+        spread: f32,
+        collect: bool,
+        blast: &mut Blast,
+    ) -> Result<()> {
         let drops = collect.then(|| Stock::empty(self.stock.items.len()));
         let mut clear = vec![];
-        let mut amounts = FxHashMap::with_capacity_and_hasher(256, Default::default());
-        amounts.insert(p, energy);
-        let mut queue = VecDeque::with_capacity(128);
-        queue.push_back(p);
+        blast.begin(p, energy, self.size);
         let mut ensured_chunk = i32::MIN;
-        while let Some(point) = queue.pop_front() {
-            let value = amounts[&point];
-            amounts.insert(point, f32::NAN);
+        let mut next = 0;
+        while let Some((point, amount)) = blast.reached.get_mut(next) {
+            next += 1;
+            let point = *point;
+            let value = std::mem::replace(amount, f32::NAN);
             let cidx = point.z.div_euclid(16);
             if cidx != ensured_chunk {
                 self.ensure_mining_chunk(point.z)?;
@@ -76,13 +144,7 @@ impl World {
             {
                 let neighbor = point.offset(d);
                 if self.size.contains(neighbor.column()) && neighbor.z >= 0 {
-                    let amount = amounts.entry(neighbor).or_insert_with(|| {
-                        queue.push_back(neighbor);
-                        0.0
-                    });
-                    if !amount.is_nan() {
-                        *amount = (*amount as f64 + shared as f64) as f32;
-                    }
+                    blast.heat(neighbor, self.size, shared);
                 }
             }
         }

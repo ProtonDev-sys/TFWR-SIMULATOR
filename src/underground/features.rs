@@ -10,6 +10,14 @@ use std::collections::BTreeSet;
 pub trait Noise {
     fn evaluate2(&self, seed: i32, x: f64, y: f64) -> Result<f64>;
     fn evaluate3(&self, seed: i32, x: f64, y: f64, z: f64) -> Result<f64>;
+    /// `evaluate3` at the depths of a chunk's column.
+    fn column(&self, seed: i32, x: f64, y: f64, z: [f64; 16]) -> Result<[f64; 16]> {
+        let mut column = z;
+        for value in &mut column {
+            *value = self.evaluate3(seed, x, y, *value)?;
+        }
+        Ok(column)
+    }
 }
 pub struct UnavailableNoise;
 impl Noise for UnavailableNoise {
@@ -38,6 +46,18 @@ impl Noise for CachedNoise {
             .or_insert_with(|| crate::opensimplex::OpenSimplexNoise::new(seed as i64))
             .evaluate3(x, y, z)
             .map_err(|_| Error("IndexOutOfRangeException".into()))
+    }
+    fn column(&self, seed: i32, x: f64, y: f64, mut z: [f64; 16]) -> Result<[f64; 16]> {
+        let mut noises = self.0.borrow_mut();
+        let noise = noises
+            .entry(seed)
+            .or_insert_with(|| crate::opensimplex::OpenSimplexNoise::new(seed as i64));
+        for part in z.as_chunks_mut::<8>().0 {
+            *part = noise
+                .evaluate3_column(x, y, part)
+                .map_err(|_| Error("IndexOutOfRangeException".into()))?;
+        }
+        Ok(z)
     }
 }
 pub struct Context<'a> {
@@ -302,20 +322,13 @@ impl Context<'_> {
                 let maximum = asset(self.catalogue.design.object("balancingDesignConstants"))?
                     .integer("maxStability")
                     .map_err(|e| Error(e.to_string()))?;
+                let depths = std::array::from_fn(|layer| (start + layer as i32) as f64 / 3.0);
                 for x in 0..self.size.width {
                     for y in 0..self.size.height {
-                        for z in start..start + 16 {
-                            let increment = (3.0
-                                * self
-                                    .noise
-                                    .evaluate3(
-                                        seed,
-                                        x as f64 / 3.0,
-                                        y as f64 / 3.0,
-                                        z as f64 / 3.0,
-                                    )?
-                                    .abs()) as i32
-                                - 1;
+                        let (east, north) = (x as f64 / 3.0, y as f64 / 3.0);
+                        let noise = self.noise.column(seed, east, north, depths)?;
+                        for (z, noise) in (start..).zip(noise) {
+                            let increment = (3.0 * noise.abs()) as i32 - 1;
                             let ground = self.chunk.at_mut(Point::new(x, y, z), self.size);
                             if ground.name != Name::NONE {
                                 ground.stability = (ground.stability + increment).clamp(1, maximum);
@@ -960,13 +973,29 @@ impl Context<'_> {
             x as f64 / 25.0 + 100.0,
             y as f64 / 25.0 + 100.0,
             z as f64 / 10.0,
-        )? as f32;
-        let mut b = ((z as f64 + n as f64 * 15.0) * frequency) as f32;
-        let a =
-            (self.noise.evaluate3(seed, x as f64, y as f64, z as f64)? as f32 as f64 + 1.0) as f32;
+        )?;
+        let a = self.noise.evaluate3(seed, x as f64, y as f64, z as f64)?;
+        Ok(Self::layer_value(frequency, z, [n, a], t))
+    }
+    /// The layers at depth `z` with coarse and fine noise.
+    fn layer_value(frequency: f64, z: i32, [n, a]: [f64; 2], t: f32) -> i32 {
+        let mut b = ((z as f64 + n as f32 as f64 * 15.0) * frequency) as f32;
+        let a = (a as f32 as f64 + 1.0) as f32;
         b = (a as f64 + (b as f64 - a as f64) * t as f64) as f32;
         let rounded = (b as f64 / 1.2_f32 as f64).round_ties_even() as i32;
-        Ok((rounded as f64 * 1.2_f32 as f64) as i32)
+        (rounded as f64 * 1.2_f32 as f64) as i32
+    }
+    /// The coarse and fine noise of a column's layers from depth `first`.
+    fn layer_noises(&self, seed: i32, x: i32, y: i32, first: i32) -> Result<[[f64; 16]; 2]> {
+        let depths = std::array::from_fn(|layer| (first + layer as i32) as f64);
+        let (east, north) = (x as f64, y as f64);
+        let coarse = self.noise.column(
+            seed,
+            east / 25.0 + 100.0,
+            north / 25.0 + 100.0,
+            depths.map(|depth| depth / 10.0),
+        )?;
+        Ok([coarse, self.noise.column(seed, east, north, depths)?])
     }
     fn layered(&mut self, r: &Record) -> Result<Option<Vec<Bounds>>> {
         let seed = self.random.next_i32();
@@ -1010,6 +1039,7 @@ impl Context<'_> {
         for x in 0..self.size.width {
             for y in 0..self.size.height {
                 let mut offsets = vec![None; parsed.len()];
+                let mut noises = None;
                 for z in self.chunk.starting_depth..self.chunk.starting_depth + 16 {
                     let p = Point::new(x, y, z);
                     if self.chunk.at(p, self.size).name != Name::NONE {
@@ -1069,7 +1099,13 @@ impl Context<'_> {
                             t
                         }
                     };
-                    let value = self.eval_layer(frequency, seed, x, y, relative, t)? + offset;
+                    let layer = z - self.chunk.starting_depth;
+                    let noises = match &noises {
+                        Some(noises) => noises,
+                        None => noises.insert(self.layer_noises(seed, x, y, relative - layer)?),
+                    };
+                    let noise = noises.map(|noise| noise[layer as usize]);
+                    let value = Self::layer_value(frequency, relative, noise, t) + offset;
                     let hardness = value.clamp(1, max_hardness);
                     let mut tile = if relative >= 16 && (hardness == 2 || hardness == 3) {
                         rock

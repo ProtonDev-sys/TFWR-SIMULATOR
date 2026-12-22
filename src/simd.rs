@@ -238,6 +238,39 @@ fn plain_meanings(blocks: &[[[u8; 4]; 16]], rest: &[[u8; 4]], output: &mut Vec<M
     }
 }
 
+/// What `noise` needs to know of three-dimensional OpenSimplex noise.
+pub struct Lattice {
+    /// For each kind of place, what each of its corners is along x, y and z,
+    /// a byte per corner: its offset and one more in two bits, how often it
+    /// is squished in two bits, and in the first number a high bit if there
+    /// is such a corner. The last kind has none.
+    pub corners: [[u64; 3]; 25],
+    /// How far a corner is from the base, by those four bits.
+    pub deltas: [f64; 16],
+    /// The gradients' components along x, y and z.
+    pub gradients: [[i8; 64]; 3],
+}
+/// Noise at eight points: `evaluate3` of a permutation, and of it modulo 24.
+/// None where the processor cannot, or for points that take more care.
+#[inline]
+pub fn noise(
+    lattice: &Lattice,
+    lookup: &[u8; 2048],
+    permutations: [&[u8; 256]; 2],
+    points: [&[f64; 8]; 3],
+) -> Option<[f64; 8]> {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512vbmi")
+        && is_x86_feature_detected!("avx512bw")
+        && is_x86_feature_detected!("avx512dq")
+        && is_x86_feature_detected!("avx512f")
+    {
+        // SAFETY: the processor has the features.
+        return unsafe { wide::noise_512(lattice, lookup, permutations, points) };
+    }
+    None
+}
+
 #[cfg(target_arch = "x86_64")]
 mod wide {
     use super::{FIRST, LEAST, Meanings, SECOND, STEP};
@@ -372,6 +405,146 @@ mod wide {
             states = _mm512_add_epi64(states, stride);
         }
         *state = state.wrapping_add(STEP.wrapping_mul(8 * blocks.len() as u64));
+    }
+    #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vbmi")]
+    pub fn noise_512(
+        lattice: &super::Lattice,
+        lookup: &[u8; 2048],
+        permutations: [&[u8; 256]; 2],
+        points: [&[f64; 8]; 3],
+    ) -> Option<[f64; 8]> {
+        // SAFETY: each array has the vector's size.
+        let bytes = |bytes: &[u8; 64]| unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) };
+        let words = |words: &[u64; 8]| unsafe { _mm512_loadu_si512(words.as_ptr().cast()) };
+        let gradients = |bytes: &[i8; 64]| unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) };
+        let doubles = |numbers: &[f64; 8]| unsafe { _mm512_loadu_pd(numbers.as_ptr()) };
+        let every = |number: f64| _mm512_set1_pd(number);
+
+        // The base of the cell each point is in, and where in it that is.
+        let points = points.map(doubles);
+        let [x, y, z] = points;
+        let stretch = _mm512_mul_pd(_mm512_add_pd(_mm512_add_pd(x, y), z), every(-1.0 / 6.0));
+        let stretched = points.map(|along| _mm512_add_pd(along, stretch));
+        for along in stretched {
+            let far = _mm512_cmp_pd_mask::<_CMP_LT_OQ>(_mm512_abs_pd(along), every(1e9));
+            if far != 0xFF {
+                return None;
+            }
+        }
+        const DOWN: i32 = _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC;
+        let bases = stretched.map(|along| _mm512_cvttpd_epi32(_mm512_roundscale_pd::<DOWN>(along)));
+        let whole = bases.map(|base| _mm512_cvtepi32_pd(base));
+        let sum = _mm256_add_epi32(_mm256_add_epi32(bases[0], bases[1]), bases[2]);
+        let squish = _mm512_mul_pd(_mm512_cvtepi32_pd(sum), every(1.0 / 3.0));
+        let from = |axis: usize| _mm512_sub_pd(points[axis], _mm512_add_pd(whole[axis], squish));
+        let from = [from(0), from(1), from(2)];
+        let inside = |axis: usize| _mm512_sub_pd(stretched[axis], whole[axis]);
+        let [xi, yi, zi] = [inside(0), inside(1), inside(2)];
+
+        // The kind of place that is.
+        let sum = _mm512_add_pd(_mm512_add_pd(xi, yi), zi);
+        let beyond = |left, right| {
+            _mm512_cvttpd_epi32(_mm512_add_pd(_mm512_sub_pd(left, right), every(1.0)))
+        };
+        let beside = |own| _mm512_cvttpd_epi32(_mm512_add_pd(sum, own));
+        let hash = [
+            beyond(yi, zi),
+            _mm256_slli_epi32::<1>(beyond(xi, yi)),
+            _mm256_slli_epi32::<2>(beyond(xi, zi)),
+            _mm256_slli_epi32::<3>(_mm512_cvttpd_epi32(sum)),
+            _mm256_slli_epi32::<5>(beside(zi)),
+            _mm256_slli_epi32::<7>(beside(yi)),
+            _mm256_slli_epi32::<9>(beside(xi)),
+        ];
+        let hash = hash
+            .into_iter()
+            .reduce(|all, bits| _mm256_or_si256(all, bits))?;
+        let mut hashes = [0_u32; 8];
+        // SAFETY: the array has the vector's size.
+        unsafe { _mm256_storeu_si256(hashes.as_mut_ptr().cast(), hash) }
+        let mut corners = [[0_u64; 8]; 3];
+        for (lane, hash) in hashes.into_iter().enumerate() {
+            let kind = usize::from(*lookup.get(hash as usize)?).min(24);
+            for axis in 0..3 {
+                corners[axis][lane] = lattice.corners[kind][axis];
+            }
+        }
+        // Byte `8 * corner + point` of each.
+        const TURNED: [u8; 64] = {
+            let mut turned = [0; 64];
+            let mut index = 0;
+            while index < 64 {
+                turned[index] = (index % 8 * 8 + index / 8) as u8;
+                index += 1;
+            }
+            turned
+        };
+        let turned = bytes(&TURNED);
+        let corners =
+            [0, 1, 2].map(|axis: usize| _mm512_permutexvar_epi8(turned, words(&corners[axis])));
+        let exist = _mm512_movepi8_mask(corners[0]);
+
+        // The gradients at all corners.
+        let look = |table: &[u8; 256], index: __m512i| {
+            let (parts, _) = table.as_chunks::<64>();
+            let low = _mm512_permutex2var_epi8(bytes(&parts[0]), index, bytes(&parts[1]));
+            let high = _mm512_permutex2var_epi8(bytes(&parts[2]), index, bytes(&parts[3]));
+            _mm512_mask_blend_epi8(_mm512_movepi8_mask(index), low, high)
+        };
+        let along = |axis: usize| {
+            let base = _mm512_cvtepi64_epi8(_mm512_cvtepi32_epi64(bases[axis]));
+            let offset = _mm512_and_si512(corners[axis], _mm512_set1_epi8(3));
+            let offset = _mm512_sub_epi8(offset, _mm512_set1_epi8(1));
+            _mm512_add_epi8(_mm512_broadcastq_epi64(base), offset)
+        };
+        let place = look(permutations[0], along(0));
+        let place = look(permutations[0], _mm512_add_epi8(place, along(1)));
+        let place = look(permutations[1], _mm512_add_epi8(place, along(2)));
+        let mut slopes = [[[0_i8; 8]; 8]; 3];
+        let mut kinds = [[[0_u8; 8]; 8]; 3];
+        for axis in 0..3 {
+            let slope = _mm512_permutexvar_epi8(place, gradients(&lattice.gradients[axis]));
+            // SAFETY: the arrays have the vector's size.
+            unsafe {
+                _mm512_storeu_si512(slopes[axis].as_mut_ptr().cast(), slope);
+                _mm512_storeu_si512(kinds[axis].as_mut_ptr().cast(), corners[axis]);
+            }
+        }
+
+        let (deltas, _) = lattice.deltas.as_chunks::<8>();
+        let deltas = [doubles(&deltas[0]), doubles(&deltas[1])];
+        let mut value = _mm512_setzero_pd();
+        for corner in 0..8 {
+            let delta = |axis: usize| {
+                // SAFETY: eight bytes are read from as many.
+                let kind = unsafe { _mm_loadl_epi64(kinds[axis][corner].as_ptr().cast()) };
+                let kind = _mm512_cvtepu8_epi64(kind);
+                let delta = _mm512_permutex2var_pd(deltas[0], kind, deltas[1]);
+                _mm512_add_pd(from[axis], delta)
+            };
+            let slope = |axis: usize| {
+                // SAFETY: eight bytes are read from as many.
+                let slope = unsafe { _mm_loadl_epi64(slopes[axis][corner].as_ptr().cast()) };
+                _mm512_cvtepi32_pd(_mm256_cvtepi8_epi32(slope))
+            };
+            let [dx, dy, dz] = [delta(0), delta(1), delta(2)];
+            let fade = _mm512_sub_pd(every(2.0), _mm512_mul_pd(dx, dx));
+            let fade = _mm512_sub_pd(fade, _mm512_mul_pd(dy, dy));
+            let fade = _mm512_sub_pd(fade, _mm512_mul_pd(dz, dz));
+            let near = _mm512_cmp_pd_mask::<_CMP_GT_OQ>(fade, _mm512_setzero_pd());
+            let counts = near & (exist >> (8 * corner)) as u8;
+            let part = _mm512_add_pd(
+                _mm512_add_pd(_mm512_mul_pd(slope(0), dx), _mm512_mul_pd(slope(1), dy)),
+                _mm512_mul_pd(slope(2), dz),
+            );
+            let fade = _mm512_mul_pd(fade, fade);
+            let part = _mm512_mul_pd(_mm512_mul_pd(fade, fade), part);
+            value = _mm512_mask_add_pd(value, counts, value, part);
+        }
+        let mut noise = [0.0; 8];
+        // SAFETY: the array has the vector's size.
+        unsafe { _mm512_storeu_pd(noise.as_mut_ptr(), _mm512_mul_pd(value, every(1.0 / 103.0))) }
+        Some(noise)
     }
     #[target_feature(enable = "avx2")]
     pub fn mix_256(state: &mut u64, blocks: &mut [[[u8; 8]; 4]]) {
