@@ -607,15 +607,17 @@ impl ProgramCode {
                     Form::Function(number) => inner = Some(number),
                     Form::For { pattern } => pending.push((pattern, function)),
                     Form::Binary { op, .. } if op == ast::Op::DOT => {
-                        if let Some(Form::Name(name)) =
-                            node.children.get(1).map(|id| program.nodes[*id].form)
+                        if let Some(Form::Name(name)) = program
+                            .children(node)
+                            .get(1)
+                            .map(|id| program.nodes[*id].form)
                         {
                             members.insert(scratch.symbol(program, name, heap));
                         }
                     }
                     _ => {}
                 }
-                pending.extend(node.children.iter().map(|child| (*child, inner)));
+                pending.extend(program.children(node).iter().map(|child| (*child, inner)));
             }
             ModuleUses {
                 functions: functions
@@ -915,7 +917,7 @@ impl<'a, H: Host> Lower<'a, H> {
                 }
                 let mut imported = BTreeSet::new();
                 if function.imports {
-                    self.imported_names(number, node.children[0], &mut imported);
+                    self.imported_names(number, program.children(node)[0], &mut imported);
                 }
                 for position in imported {
                     let flag = self.next;
@@ -926,11 +928,11 @@ impl<'a, H: Host> Lower<'a, H> {
             }
             self.locals = self.next;
             self.size = self.next;
-            for default in &node.children[1..] {
+            for default in &program.children(node)[1..] {
                 let value = self.default(*default);
                 defaults.push(value);
             }
-            let mut statements = &program.nodes[node.children[0]].children[..];
+            let mut statements = program.children(&program.nodes[program.children(node)[0]]);
             while let [first, rest @ ..] = statements
                 && matches!(program.nodes[*first].form, Form::Global)
                 && yields < 900
@@ -978,7 +980,7 @@ impl<'a, H: Host> Lower<'a, H> {
     fn default(&mut self, id: Id) -> Option<Value> {
         let node = &self.program.nodes[id];
         match &node.form {
-            Form::Bracket => self.default(node.children[0]),
+            Form::Bracket => self.default(self.program.children(node)[0]),
             _ => self.fixed(id),
         }
     }
@@ -989,12 +991,12 @@ impl<'a, H: Host> Lower<'a, H> {
             Form::Literal(literal) => self.plain(literal),
             Form::Unary(op) if *op == *"-" => {
                 let Form::Literal(Literal::Number(number)) =
-                    self.program.nodes[node.children[0]].form
+                    self.program.nodes[self.program.children(node)[0]].form
                 else {
                     return None;
                 };
                 self.features |= 1 << feature_of(self.program, &node.form);
-                Some(Value::Number(-number))
+                Some(Value::Number(-number.get()))
             }
             _ => None,
         }
@@ -1002,7 +1004,7 @@ impl<'a, H: Host> Lower<'a, H> {
     /// The value of a literal that needs no heap object.
     fn plain(&mut self, literal: &Literal) -> Option<Value> {
         Some(match literal {
-            Literal::Number(number) => Value::Number(*number),
+            Literal::Number(number) => Value::Number(number.get()),
             Literal::Bool(truth) => Value::Bool(*truth),
             Literal::None => Value::None,
             Literal::Direction(direction) => Value::Direction(*direction),
@@ -1024,7 +1026,7 @@ impl<'a, H: Host> Lower<'a, H> {
                 names.extend(bound.iter().filter_map(local));
             }
             Form::Sequence | Form::If | Form::While | Form::For { .. } => {
-                for child in &node.children {
+                for child in self.program.children(node) {
                     self.imported_names(function, *child, names);
                 }
             }
@@ -1183,7 +1185,7 @@ impl<'a, H: Host> Lower<'a, H> {
     fn statements(&mut self, id: Id) -> Lowered<()> {
         let program = self.program;
         if matches!(program.nodes[id].form, Form::Sequence) {
-            for &child in &program.nodes[id].children {
+            for &child in program.children(&program.nodes[id]) {
                 self.statement(child)?;
             }
             Ok(())
@@ -1209,26 +1211,31 @@ impl<'a, H: Host> Lower<'a, H> {
         match form {
             Form::Assignment(op) => {
                 self.require(form);
-                self.assignment(node.children[0], op, node.children[1])
+                self.assignment(program.children(node)[0], op, program.children(node)[1])
             }
             Form::If => {
                 self.require(form);
                 self.branch(
-                    node.children[0],
-                    node.children[1],
-                    node.children.get(2).copied(),
+                    program.children(node)[0],
+                    program.children(node)[1],
+                    program.children(node).get(2).copied(),
                 )
             }
             Form::While => {
                 self.require(form);
-                if node.children.len() > 2 {
+                if program.children(node).len() > 2 {
                     return Err(Unsupported);
                 }
-                self.while_loop(form, node.children[0], node.children[1])
+                self.while_loop(form, program.children(node)[0], program.children(node)[1])
             }
             Form::For { pattern } => {
                 self.require(form);
-                self.for_loop(form, *pattern, node.children[0], node.children[1])
+                self.for_loop(
+                    form,
+                    *pattern,
+                    program.children(node)[0],
+                    program.children(node)[1],
+                )
             }
             Form::Pass => {
                 self.emit(Op::Pass);
@@ -1264,7 +1271,7 @@ impl<'a, H: Host> Lower<'a, H> {
                 Ok(())
             }
             Form::Return => {
-                let from = match node.children.first() {
+                let from = match program.children(node).first() {
                     Some(&child) => self.operand(child)?,
                     None => self.constant(Value::None)?,
                 };
@@ -1279,7 +1286,7 @@ impl<'a, H: Host> Lower<'a, H> {
             }
             Form::Definition { name, is_static } => {
                 self.require(form);
-                self.definition(*name, *is_static, node.children[0])
+                self.definition(*name, *is_static, program.children(node)[0])
             }
             Form::Import(import) => {
                 self.require(form);
@@ -1291,7 +1298,7 @@ impl<'a, H: Host> Lower<'a, H> {
                 }
                 let site = u16::try_from(self.imports.len()).map_err(|_| Unsupported)?;
                 self.imports.push(ImportSite {
-                    node: id as u32,
+                    node: id.number(),
                     targets,
                 });
                 let index = self.temporary()?;
@@ -1398,10 +1405,10 @@ impl<'a, H: Host> Lower<'a, H> {
         let top = self.next;
         let mut ranged = false;
         if matches!(program.nodes[source].form, Form::Call) {
-            let [callee, arguments] = program.nodes[source].children[..] else {
+            let [callee, arguments] = program.children(&program.nodes[source])[..] else {
                 return Err(Unsupported);
             };
-            let arguments = &program.nodes[arguments].children;
+            let arguments = program.children(&program.nodes[arguments]);
             if let Form::Name(name) = program.nodes[callee].form
                 && name.builtin() == Some(ast::builtin::RANGE)
                 && (1..=3).contains(&arguments.len())
@@ -1440,7 +1447,8 @@ impl<'a, H: Host> Lower<'a, H> {
                 }
             }
             Form::Tuple | Form::List => {
-                let targets = &program.nodes[program.nodes[pattern].children[0]].children;
+                let targets =
+                    program.children(&program.nodes[program.children(&program.nodes[pattern])[0]]);
                 pair = self.register_pair(targets)?;
             }
             _ => {}
@@ -1523,7 +1531,7 @@ impl<'a, H: Host> Lower<'a, H> {
     /// `id` without the brackets around it.
     fn bare(&self, mut id: Id) -> Id {
         while matches!(self.program.nodes[id].form, Form::Bracket) {
-            id = self.program.nodes[id].children[0];
+            id = self.program.children(&self.program.nodes[id])[0];
         }
         id
     }
@@ -1568,10 +1576,11 @@ impl<'a, H: Host> Lower<'a, H> {
                 self.zero()
             }
             Form::Tuple | Form::List => {
-                let targets = &program.nodes[node.children[0]].children;
+                let targets = program.children(&program.nodes[program.children(node)[0]]);
                 let source = self.bare(value);
                 if matches!(program.nodes[source].form, Form::Tuple) {
-                    let elements = &program.nodes[program.nodes[source].children[0]].children;
+                    let elements = program
+                        .children(&program.nodes[program.children(&program.nodes[source])[0]]);
                     if elements.len() == targets.len() && elements.len() <= SPREAD {
                         // The tuple is unpacked at once and never seen.
                         let base = self.arguments(elements)?;
@@ -1667,13 +1676,14 @@ impl<'a, H: Host> Lower<'a, H> {
                 }
                 self.zero()
             }
-            Form::Bracket => self.store(node.children[0], from),
-            Form::Tuple | Form::List => {
-                self.unpack(&program.nodes[node.children[0]].children, from)
-            }
+            Form::Bracket => self.store(program.children(node)[0], from),
+            Form::Tuple | Form::List => self.unpack(
+                program.children(&program.nodes[program.children(node)[0]]),
+                from,
+            ),
             Form::Binary { op, .. } if op == ast::Op::INDEX => {
-                let object = self.operand(node.children[0])?;
-                let [key] = program.nodes[node.children[1]].children[..] else {
+                let object = self.operand(program.children(node)[0])?;
+                let [key] = program.children(&program.nodes[program.children(node)[1]])[..] else {
                     return Err(Unsupported);
                 };
                 let key = self.operand(key)?;
@@ -1681,8 +1691,8 @@ impl<'a, H: Host> Lower<'a, H> {
                 Ok(())
             }
             Form::Binary { op, .. } if op == ast::Op::DOT => {
-                let (object, flag) = self.flagged_operand(node.children[0])?;
-                let member = self.member(node.children[1])?;
+                let (object, flag) = self.flagged_operand(program.children(node)[0])?;
+                let member = self.member(program.children(node)[1])?;
                 self.emit(Op::SetAttribute {
                     object,
                     member,
@@ -1758,8 +1768,8 @@ impl<'a, H: Host> Lower<'a, H> {
                 }
             },
             Form::Binary { op: access, .. } if access == ast::Op::INDEX => {
-                let object = self.operand(node.children[0])?;
-                let [key] = program.nodes[node.children[1]].children[..] else {
+                let object = self.operand(program.children(node)[0])?;
+                let [key] = program.children(&program.nodes[program.children(node)[1]])[..] else {
                     return Err(Unsupported);
                 };
                 let key = self.operand(key)?;
@@ -1771,8 +1781,8 @@ impl<'a, H: Host> Lower<'a, H> {
                 });
             }
             Form::Binary { op: access, .. } if access == ast::Op::DOT => {
-                let (object, flag) = self.flagged_operand(node.children[0])?;
-                let member = self.member(node.children[1])?;
+                let (object, flag) = self.flagged_operand(program.children(node)[0])?;
+                let member = self.member(program.children(node)[1])?;
                 self.emit(Op::UpdateAttribute {
                     op,
                     object,
@@ -1790,21 +1800,24 @@ impl<'a, H: Host> Lower<'a, H> {
     fn calls(&self, id: Id) -> bool {
         let node = &self.program.nodes[id];
         if matches!(node.form, Form::Call) {
-            let callee = &self.program.nodes[self.bare(node.children[0])];
+            let callee = &self.program.nodes[self.bare(self.program.children(node)[0])];
             let builtin = matches!(callee.form, Form::Name(name)
                 if name.builtin().is_some() && !self.is_local(name));
             if !builtin {
                 return true;
             }
         }
-        node.children.iter().any(|child| self.calls(*child))
+        self.program
+            .children(node)
+            .iter()
+            .any(|child| self.calls(*child))
     }
     /// The register or constant holding the value of `id`. No expression
     /// assigns a local, so a local's own register stays valid.
     fn operand(&mut self, id: Id) -> Lowered<u16> {
         let node = &self.program.nodes[id];
         match &node.form {
-            Form::Bracket => return self.operand(node.children[0]),
+            Form::Bracket => return self.operand(self.program.children(node)[0]),
             Form::Name(name) => {
                 if let Place::Register(register, _) = self.place(*name)? {
                     self.read(register);
@@ -1852,11 +1865,11 @@ impl<'a, H: Host> Lower<'a, H> {
                     self.emit(Op::Lazy {
                         to,
                         slot,
-                        node: id as u32,
+                        node: id.number(),
                     });
                 }
             }
-            Form::Bracket => return self.into(node.children[0], to),
+            Form::Bracket => return self.into(program.children(node)[0], to),
             Form::Name(name) => match self.place(*name)? {
                 Place::Register(from, _) => {
                     self.read(from);
@@ -1876,7 +1889,7 @@ impl<'a, H: Host> Lower<'a, H> {
                     self.emit(Op::Move { to, from });
                     return Ok(());
                 }
-                let from = self.operand(node.children[0])?;
+                let from = self.operand(program.children(node)[0])?;
                 self.emit(match &**op {
                     "-" => Op::Negate { to, from },
                     "+" => Op::Plus { to, from },
@@ -1888,8 +1901,8 @@ impl<'a, H: Host> Lower<'a, H> {
                 let operators = program.operators(*operators);
                 self.require(form);
                 if let [op] = operators {
-                    let left = self.operand(node.children[0])?;
-                    let right = self.operand(node.children[1])?;
+                    let left = self.operand(program.children(node)[0])?;
+                    let right = self.operand(program.children(node)[1])?;
                     self.emit(Op::Compare {
                         op: Operator::of(op),
                         to,
@@ -1897,14 +1910,14 @@ impl<'a, H: Host> Lower<'a, H> {
                         right,
                     });
                 } else {
-                    let base = self.arguments(&node.children)?;
+                    let base = self.arguments(program.children(node))?;
                     let start = self.operators.len() as u32;
                     self.operators
                         .extend(operators.iter().map(|op| Operator::of(op)));
                     self.emit(Op::CompareChain {
                         to,
                         base,
-                        count: node.children.len() as u16,
+                        count: program.children(node).len() as u16,
                         operators: start,
                     });
                 }
@@ -1919,14 +1932,14 @@ impl<'a, H: Host> Lower<'a, H> {
                         to
                     };
                     let end = self.label();
-                    let from = self.operand(node.children[0])?;
+                    let from = self.operand(program.children(node)[0])?;
                     self.emit(Op::Decide {
                         and: *op == *"and",
                         to: result,
                         from,
                         end: end.0,
                     });
-                    self.into(node.children[1], result)?;
+                    self.into(program.children(node)[1], result)?;
                     self.emit(Op::Pass);
                     self.bind(end);
                     if result != to {
@@ -1935,8 +1948,8 @@ impl<'a, H: Host> Lower<'a, H> {
                 }
                 "[]" => {
                     self.require(form);
-                    let object = self.operand(node.children[0])?;
-                    let keys = &program.nodes[node.children[1]].children;
+                    let object = self.operand(program.children(node)[0])?;
+                    let keys = program.children(&program.nodes[program.children(node)[1]]);
                     if let [key] = keys[..] {
                         let key = self.operand(key)?;
                         self.emit(Op::Index { to, object, key });
@@ -1951,13 +1964,13 @@ impl<'a, H: Host> Lower<'a, H> {
                     }
                 }
                 "." => {
-                    let (object, flag) = self.flagged_operand(node.children[0])?;
-                    self.attribute(to, object, flag, node.children[1], false)?;
+                    let (object, flag) = self.flagged_operand(program.children(node)[0])?;
+                    self.attribute(to, object, flag, program.children(node)[1], false)?;
                 }
                 _ => {
                     self.require(form);
-                    let left = self.operand(node.children[0])?;
-                    let right = self.operand(node.children[1])?;
+                    let left = self.operand(program.children(node)[0])?;
+                    let right = self.operand(program.children(node)[1])?;
                     self.emit(match Operator::of(op) {
                         Operator::Add => Op::Add { to, left, right },
                         Operator::Sub => Op::Sub { to, left, right },
@@ -1975,10 +1988,12 @@ impl<'a, H: Host> Lower<'a, H> {
             },
             Form::List | Form::Tuple | Form::Dict | Form::Set => {
                 self.require(form);
-                let elements = &program.nodes[node.children[0]].children;
-                self.literal_collection(id as u32, form, elements, to)?;
+                let elements = program.children(&program.nodes[program.children(node)[0]]);
+                self.literal_collection(id.number(), form, elements, to)?;
             }
-            Form::Call => return self.call(node.children[0], node.children[1], to),
+            Form::Call => {
+                return self.call(program.children(node)[0], program.children(node)[1], to);
+            }
             _ => return Err(Unsupported),
         }
         Ok(())
@@ -2081,7 +2096,7 @@ impl<'a, H: Host> Lower<'a, H> {
         let program = self.program;
         let node = &program.nodes[id];
         match node.form {
-            Form::Bracket => self.flagged_operand(node.children[0]),
+            Form::Bracket => self.flagged_operand(program.children(node)[0]),
             Form::Name(name) => match self.place(name)? {
                 Place::Register(register, flag) => {
                     self.read(register);
@@ -2100,8 +2115,8 @@ impl<'a, H: Host> Lower<'a, H> {
             },
             Form::Binary { op, .. } if op == ast::Op::DOT => {
                 let to = self.temporaries(2)?;
-                let (object, flag) = self.flagged_operand(node.children[0])?;
-                self.attribute(to, object, flag, node.children[1], true)?;
+                let (object, flag) = self.flagged_operand(program.children(node)[0])?;
+                self.attribute(to, object, flag, program.children(node)[1], true)?;
                 Ok((to, to + 1))
             }
             _ => {
@@ -2118,20 +2133,26 @@ impl<'a, H: Host> Lower<'a, H> {
         match &node.form {
             Form::Literal(_) | Form::List | Form::Tuple | Form::Dict | Form::Set => Ok(DYNAMIC),
             Form::Name(_) => Ok(self.flagged_operand(id)?.1),
-            Form::Bracket | Form::Unary(_) => self.leftover(node.children[0]),
-            Form::Comparison(_) => self.leftover(*node.children.last().ok_or(Unsupported)?),
+            Form::Bracket | Form::Unary(_) => self.leftover(program.children(node)[0]),
+            Form::Comparison(_) => {
+                self.leftover(*program.children(node).last().ok_or(Unsupported)?)
+            }
             Form::Binary { op, .. } => match &**op {
                 "and" | "or" | "." => Ok(UNKNOWN),
-                "[]" => match program.nodes[node.children[1]].children.last() {
+                "[]" => match program
+                    .children(&program.nodes[program.children(node)[1]])
+                    .last()
+                {
                     Some(&key) => self.leftover(key),
                     None => Ok(UNKNOWN),
                 },
-                _ => self.leftover(node.children[1]),
+                _ => self.leftover(program.children(node)[1]),
             },
             Form::Call => {
                 // Calling a builtin leaves the flag of its last argument, or
                 // its own. A script function leaves whatever it ends with.
-                let Form::Name(name) = program.nodes[self.bare(node.children[0])].form else {
+                let Form::Name(name) = program.nodes[self.bare(program.children(node)[0])].form
+                else {
                     return Ok(UNKNOWN);
                 };
                 let Some(code) = name.builtin() else {
@@ -2146,7 +2167,10 @@ impl<'a, H: Host> Lower<'a, H> {
                     to,
                     name,
                 });
-                match program.nodes[node.children[1]].children.last() {
+                match program
+                    .children(&program.nodes[program.children(node)[1]])
+                    .last()
+                {
                     Some(&argument) => self.leftover(argument),
                     None => Ok(to),
                 }
@@ -2157,7 +2181,7 @@ impl<'a, H: Host> Lower<'a, H> {
     fn call(&mut self, callee: Id, arguments: Id, to: u16) -> Lowered<()> {
         let program = self.program;
         let callee = self.bare(callee);
-        let arguments = &program.nodes[arguments].children;
+        let arguments = program.children(&program.nodes[arguments]);
         if arguments.len() > 200 {
             return Err(Unsupported);
         }
@@ -2212,7 +2236,7 @@ impl<'a, H: Host> Lower<'a, H> {
         if let Form::Binary { op, .. } = program.nodes[callee].form
             && op == ast::Op::DOT
         {
-            let children = &program.nodes[callee].children;
+            let children = program.children(&program.nodes[callee]);
             let (object, flag) = self.flagged_operand(children[0])?;
             let member = self.attribute_name(children[1])?;
             self.emit(Op::Method {
@@ -2261,10 +2285,10 @@ impl<'a, H: Host> Lower<'a, H> {
         let node = &program.nodes[id];
         let form = &node.form;
         match form {
-            Form::Bracket => return self.condition(node.children[0], then, otherwise),
+            Form::Bracket => return self.condition(program.children(node)[0], then, otherwise),
             Form::Unary(op) if *op == *"not" => {
                 self.require(form);
-                return self.condition(node.children[0], otherwise, then);
+                return self.condition(program.children(node)[0], otherwise, then);
             }
             Form::Binary { op, .. } if *op == *"and" || *op == *"or" => {
                 self.require(form);
@@ -2274,18 +2298,18 @@ impl<'a, H: Host> Lower<'a, H> {
                     charges: 0,
                 };
                 if *op == *"and" {
-                    self.condition(node.children[0], enter, otherwise.more()?)?;
+                    self.condition(program.children(node)[0], enter, otherwise.more()?)?;
                 } else {
-                    self.condition(node.children[0], then.more()?, enter)?;
+                    self.condition(program.children(node)[0], then.more()?, enter)?;
                 }
                 self.bind(right);
-                return self.condition(node.children[1], then.more()?, otherwise.more()?);
+                return self.condition(program.children(node)[1], then.more()?, otherwise.more()?);
             }
             Form::Comparison(operators) if operators.count == 1 => {
                 self.require(form);
                 let top = self.next;
-                let left = self.operand(node.children[0])?;
-                let right = self.operand(node.children[1])?;
+                let left = self.operand(program.children(node)[0])?;
+                let right = self.operand(program.children(node)[1])?;
                 self.next = top;
                 self.emit(Op::CompareJump {
                     op: Operator::of(&program.operators(*operators)[0]),
@@ -2300,7 +2324,7 @@ impl<'a, H: Host> Lower<'a, H> {
             }
             Form::Literal(literal) => {
                 let truth = match literal {
-                    Literal::Number(number) => Some(*number != 0.0),
+                    Literal::Number(number) => Some(number.get() != 0.0),
                     Literal::Bool(truth) => Some(*truth),
                     Literal::None => Some(false),
                     Literal::Direction(_) => Some(true),

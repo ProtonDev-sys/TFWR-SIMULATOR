@@ -545,7 +545,7 @@ fn collect_functions(
                 .get_or_init(|| Rc::new(function_unit(program, node, &entry, compiled, heap)));
         }
         output.insert(node, entry);
-        for child in &program.nodes[node].children {
+        for child in program.children(&program.nodes[node]) {
             collect_functions(
                 program,
                 *child,
@@ -558,7 +558,7 @@ fn collect_functions(
         }
         scopes.pop();
     } else {
-        for child in &program.nodes[node].children {
+        for child in program.children(&program.nodes[node]) {
             collect_functions(
                 program,
                 *child,
@@ -617,22 +617,30 @@ fn function_unit(
     let slot = |name| function.locals.iter().position(|local| local == name);
     let slots = function.parameters.iter().map(slot);
     builder.unit.parameters = slots.map(|slot| slot.unwrap() as u32).collect();
-    let children = &program.nodes[node].children;
+    let children = program.children(&program.nodes[node]);
     if compiled.observed {
-        builder.emit(Op::FunctionCheck { node: node as u32 });
+        builder.emit(Op::FunctionCheck {
+            node: node.number(),
+        });
         builder.emit(Op::Observe {
-            node: node as u32,
+            node: node.number(),
             depth: 0,
         });
     }
-    builder.emit(Op::FunctionStart { node: node as u32 });
+    builder.emit(Op::FunctionStart {
+        node: node.number(),
+    });
     for default in &children[1..] {
         builder.unit.defaults.push(builder.pc());
         builder.expression(*default, 1);
-        builder.emit(Op::DefaultSave { node: node as u32 });
+        builder.emit(Op::DefaultSave {
+            node: node.number(),
+        });
     }
     builder.unit.defaults.push(builder.pc());
-    builder.emit(Op::BindParameters { node: node as u32 });
+    builder.emit(Op::BindParameters {
+        node: node.number(),
+    });
     builder.statements(children[0], 1);
     builder.emit(Op::FunctionEnd);
     builder.unit.captures = contains_definition(program, children);
@@ -735,7 +743,8 @@ fn fuse(unit: &mut Unit) {
 fn contains_definition(program: &Program, nodes: &[Id]) -> bool {
     nodes.iter().any(|node| {
         let node = &program.nodes[*node];
-        matches!(node.form, Form::Definition { .. }) || contains_definition(program, &node.children)
+        matches!(node.form, Form::Definition { .. })
+            || contains_definition(program, program.children(node))
     })
 }
 
@@ -849,7 +858,7 @@ impl<'a> Builder<'a> {
     }
     /// Original Eval of `id`: leaves its value in the accumulator.
     fn expression(&mut self, id: Id, depth: usize) {
-        let node_id = id as u32;
+        let node_id = id.number();
         let form = &self.node(id).form;
         let enters = !matches!(form, Form::Sequence | Form::Bracket);
         if enters && depth > 1100 {
@@ -862,12 +871,12 @@ impl<'a> Builder<'a> {
                 depth: depth as u32,
             });
         }
-        let children = &self.node(id).children;
+        let children = self.program.children(self.node(id));
         match form {
             Form::Literal(literal) => {
                 self.blink(id);
                 match literal {
-                    Literal::Number(x) => self.literal(node_id, Value::Number(*x)),
+                    Literal::Number(x) => self.literal(node_id, Value::Number(x.get())),
                     Literal::Bool(x) => self.literal(node_id, Value::Bool(*x)),
                     Literal::None => self.literal(node_id, Value::None),
                     Literal::Direction(x) => self.literal(node_id, Value::Direction(*x)),
@@ -885,7 +894,7 @@ impl<'a> Builder<'a> {
                 });
             }
             Form::Sequence => {
-                let slot = self.compiled.sequence_slots[id];
+                let slot = self.compiled.sequence_slots[id.index()];
                 self.emit(Op::SeqBegin {
                     slot,
                     capacity: children.len() as u32,
@@ -913,7 +922,7 @@ impl<'a> Builder<'a> {
                 }
                 self.emit(Op::Construct {
                     kind,
-                    node: id as u32,
+                    node: id.number(),
                 });
             }
             Form::Unary(op) => {
@@ -966,7 +975,7 @@ impl<'a> Builder<'a> {
                             Form::Name(name) => self.text(name),
                             _ => NO_MEMBER,
                         };
-                        let right = children[1] as u32;
+                        let right = children[1].number();
                         self.emit(Op::Namespace {
                             node: node_id,
                             right,
@@ -1036,7 +1045,7 @@ impl<'a> Builder<'a> {
                 self.blink(id);
                 self.emit(Op::Define {
                     node: node_id,
-                    function: children[0] as u32,
+                    function: children[0].number(),
                     name: target,
                     is_static: *is_static,
                     text,
@@ -1238,7 +1247,7 @@ impl<'a> Builder<'a> {
     /// boundary) before any yield: its statement-value sequence is unobservable.
     fn statements(&mut self, id: Id, depth: usize) {
         if matches!(self.node(id).form, Form::Sequence) {
-            for &child in &self.node(id).children {
+            for &child in self.program.children(self.node(id)) {
                 self.expression(child, depth + 1);
             }
         } else {
@@ -1247,7 +1256,7 @@ impl<'a> Builder<'a> {
     }
     fn blink(&mut self, id: Id) {
         if self.compiled.observed {
-            self.emit(Op::Blink { node: id as u32 });
+            self.emit(Op::Blink { node: id.number() });
         }
     }
     fn literal(&mut self, node: u32, value: Value) {
@@ -1256,24 +1265,26 @@ impl<'a> Builder<'a> {
     fn enter(&mut self, id: Id) {
         let dependency = self.dependency(id);
         self.emit(Op::Enter {
-            node: id as u32,
+            node: id.number(),
             dependency,
         });
     }
     /// Original BranchCondition: literal conditions are tested without entry.
     fn condition(&self, mut id: Id) -> Option<Condition> {
-        while matches!(self.node(id).form, Form::Bracket) && !self.node(id).children.is_empty() {
-            id = self.node(id).children[0];
+        while matches!(self.node(id).form, Form::Bracket)
+            && !self.program.children(self.node(id)).is_empty()
+        {
+            id = self.program.children(self.node(id))[0];
         }
         let Form::Literal(literal) = &self.node(id).form else {
             return None;
         };
         Some(match literal {
-            Literal::Number(x) => Condition::Literal(Value::Number(*x)),
+            Literal::Number(x) => Condition::Literal(Value::Number(x.get())),
             Literal::Bool(x) => Condition::Literal(Value::Bool(*x)),
             Literal::None => Condition::Literal(Value::None),
             Literal::Direction(x) => Condition::Literal(Value::Direction(*x)),
-            _ => Condition::Lazy(id as u32),
+            _ => Condition::Lazy(id.number()),
         })
     }
     fn test(
@@ -1303,12 +1314,12 @@ impl<'a> Builder<'a> {
     }
     /// Original Assign task: the assigned value is on top of the operand stack.
     fn assign(&mut self, id: Id, op: AssignOp, depth: usize) {
-        let children = &self.node(id).children;
+        let children = self.program.children(self.node(id));
         match &self.node(id).form {
             Form::Name(name) => {
                 let name = self.resolve(*name);
                 self.emit(Op::Store {
-                    node: id as u32,
+                    node: id.number(),
                     name,
                     op,
                 });
@@ -1316,7 +1327,7 @@ impl<'a> Builder<'a> {
             }
             Form::Bracket => self.assign(children[0], op, depth),
             Form::List | Form::Tuple => {
-                let elements = &self.node(children[0]).children;
+                let elements = self.program.children(self.node(children[0]));
                 self.emit(Op::Unpack {
                     count: elements.len() as u32,
                 });
@@ -1335,7 +1346,7 @@ impl<'a> Builder<'a> {
                             _ => NO_MEMBER,
                         };
                         self.emit(Op::AssignAttribute {
-                            node: id as u32,
+                            node: id.number(),
                             member,
                             op,
                         });

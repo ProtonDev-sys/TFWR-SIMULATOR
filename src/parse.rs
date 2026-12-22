@@ -206,7 +206,7 @@ impl<'a> Parser<'a> {
         let mut parameters = vec![];
         let children = self.children.len();
         // The body comes before the defaults.
-        self.children.push(0);
+        self.children.push(Id::default());
         while self.kind() != Some(Kind::CloseParen) {
             let name = self.identifier(None)?;
             parameters.push(name);
@@ -243,7 +243,7 @@ impl<'a> Parser<'a> {
             Form::Function(number),
             token.start as i32,
             colon.end() as i32,
-            Children::None,
+            Children::default(),
         );
         self.scope.function = Some(number);
         if let Some(outer) = outer.function {
@@ -270,7 +270,7 @@ impl<'a> Parser<'a> {
             self.uses[name.index()] = uses;
         }
         self.scope = outer;
-        Ok(self.at_token(Form::Definition { name, is_static }, &token, [node]))
+        Ok(self.at_token(Form::Definition { name, is_static }, &token, node))
     }
     fn flow(&mut self, indentation: i32, is_elif: bool) -> Result<Id> {
         let token = self.take(
@@ -316,7 +316,7 @@ impl<'a> Parser<'a> {
         }
         let children = match otherwise {
             None => Children::from([condition, body]),
-            Some(otherwise) => Children::Many(Box::new([condition, body, otherwise])),
+            Some(otherwise) => self.program.list(&[condition, body, otherwise]),
         };
         let id = self.at_token(form, &token, children);
         self.inspect(id);
@@ -343,7 +343,7 @@ impl<'a> Parser<'a> {
             self.items(end, false, linebreaks)?;
         }
         let sequence = self.sequence_node(children);
-        Ok(self.node(Form::Tuple, self.start(), self.start(), [sequence]))
+        Ok(self.node(Form::Tuple, self.start(), self.start(), sequence))
     }
     /// Expressions up to `end` as children of a node to come, and whether
     /// they were pairs.
@@ -473,7 +473,7 @@ impl<'a> Parser<'a> {
             let token = self.take(None, None, false)?;
             let value = self.expression(level, linebreaks, Kind::NoToken, false)?;
             let form = Form::Unary(token.op());
-            (self.at_token(form, &token, [value]), level - 1)
+            (self.at_token(form, &token, value), level - 1)
         } else {
             (self.postfix(linebreaks, leftmost)?, 7)
         };
@@ -591,7 +591,7 @@ impl<'a> Parser<'a> {
                         node.end = name.end() as i32;
                     } else {
                         let form = Form::Name(self.word(&name));
-                        let right = self.at_token(form, &name, Children::None);
+                        let right = self.at_token(form, &name, Children::default());
                         left = self.at_token(
                             Form::Binary {
                                 op: Op::DOT,
@@ -640,7 +640,7 @@ impl<'a> Parser<'a> {
                 Form::Literal(Literal::None),
                 self.start(),
                 self.start(),
-                Children::None,
+                Children::default(),
             )
         } else {
             let first = self.expression(0, true, Kind::NoToken, false)?;
@@ -664,7 +664,7 @@ impl<'a> Parser<'a> {
                     Form::Bracket,
                     self.program.nodes[value].start,
                     self.program.nodes[value].end,
-                    [value],
+                    value,
                 ))
             }
             Some(Kind::OpenBracket | Kind::OpenBrace) => {
@@ -686,7 +686,7 @@ impl<'a> Parser<'a> {
                 } else {
                     Form::Set
                 };
-                Ok(self.at_token(form, &token, [sequence]))
+                Ok(self.at_token(form, &token, sequence))
             }
             Some(Kind::Number) => {
                 let token = self.consume(Kind::Number)?;
@@ -697,8 +697,8 @@ impl<'a> Parser<'a> {
                         .value
                         .iter()
                         .fold(0, |value: i64, unit| value * 10 + i64::from(unit - 48));
-                    let form = Form::Literal(Literal::Number(value as f64));
-                    return Ok(self.at_token(form, &token, Children::None));
+                    let form = Form::Literal(Literal::Number((value as f64).into()));
+                    return Ok(self.at_token(form, &token, Children::default()));
                 }
                 let text = token.text();
                 let digits = |byte: u8| byte.is_ascii_digit() || byte == b'.';
@@ -712,8 +712,8 @@ impl<'a> Parser<'a> {
                             token.end() as i32,
                         )
                     })?;
-                let form = Form::Literal(Literal::Number(value));
-                Ok(self.at_token(form, &token, Children::None))
+                let form = Form::Literal(Literal::Number(value.into()));
+                Ok(self.at_token(form, &token, Children::default()))
             }
             Some(Kind::String) => {
                 let token = self.consume(Kind::String)?;
@@ -721,7 +721,7 @@ impl<'a> Parser<'a> {
                 let value = &token.value[1..token.value.len() - 1];
                 self.program.texts.push(value.to_vec());
                 let form = Form::Literal(Literal::Text(text));
-                Ok(self.at_token(form, &token, Children::None))
+                Ok(self.at_token(form, &token, Children::default()))
             }
             Some(Kind::Identifier) => {
                 let token = self.consume(Kind::Identifier)?;
@@ -730,7 +730,7 @@ impl<'a> Parser<'a> {
                 }
                 let name = self.word(&token);
                 let form = name.constant().map_or(Form::Name(name), Form::Literal);
-                Ok(self.at_token(form, &token, Children::None))
+                Ok(self.at_token(form, &token, Children::default()))
             }
             _ => Err(self.error("error_invalid_expression")),
         }
@@ -866,7 +866,7 @@ fn flaw(program: &Program, id: Id) -> Option<Error> {
             end: node.end,
         })
     };
-    let child = |index: usize| &program.nodes[node.children[index]];
+    let child = |index: usize| &program.nodes[program.children(node)[index]];
     let bag = |node: &Node| match node.form {
         Form::Literal(Literal::Resource { bag, .. }) => Some(BAGS[usize::from(bag)]),
         _ => None,
@@ -930,7 +930,7 @@ pub fn validate(program: &Program) -> std::result::Result<(), Error> {
     while let Some((id, visited)) = pending.pop() {
         if !visited {
             pending.push((id, true));
-            let children = &program.nodes[id].children;
+            let children = program.children(&program.nodes[id]);
             pending.extend(children.iter().rev().map(|child| (*child, false)));
         } else if let Some(error) = flaw(program, id) {
             return Err(error);
@@ -992,7 +992,7 @@ impl<'a> Parser<'a> {
         self.take(Some(kind), None, false)
     }
     fn node(&mut self, form: Form, start: i32, end: i32, children: impl Into<Children>) -> Id {
-        let id = self.program.nodes.len();
+        let id = Id::new(self.program.nodes.len());
         self.program.nodes.push(Node {
             form,
             start,
@@ -1006,7 +1006,7 @@ impl<'a> Parser<'a> {
     }
     /// The children being parsed from number `first` on.
     fn children_from(&mut self, first: usize) -> Children {
-        let children = Children::from(&self.children[first..]);
+        let children = self.program.list(&self.children[first..]);
         self.children.truncate(first);
         children
     }
@@ -1113,9 +1113,9 @@ impl<'a> Parser<'a> {
                 let children = if token.kind == Kind::Return
                     && self.kind().is_some_and(|kind| kind != Kind::Newline)
                 {
-                    Children::One(self.tuple(false, Kind::CloseParen, None, false)?)
+                    self.tuple(false, Kind::CloseParen, None, false)?.into()
                 } else {
-                    Children::None
+                    Children::default()
                 };
                 Ok(self.at_token(form, &token, children))
             }
@@ -1135,7 +1135,7 @@ impl<'a> Parser<'a> {
                 if self.scope.serial == 0 {
                     self.assign(name);
                 }
-                Ok(self.at_token(Form::Global, &token, Children::None))
+                Ok(self.at_token(Form::Global, &token, Children::default()))
             }
             Some(Kind::Import) => {
                 let token = self.consume(Kind::Import)?;
@@ -1224,7 +1224,7 @@ impl<'a> Parser<'a> {
             Form::Import(self.program.imports.len() as u32 - 1),
             token.start as i32,
             end,
-            Children::None,
+            Children::default(),
         )
     }
     /// What the current scope did with a name so far.
@@ -1273,15 +1273,20 @@ impl<'a> Parser<'a> {
         match node.form {
             Form::Name(name) => self.bind(name),
             Form::Tuple | Form::List => {
-                let targets = node.children[0];
-                for index in 0..nodes[targets].children.len() {
-                    self.pattern(self.program.nodes[targets].children[index])?;
+                let targets = self.program.children(node)[0];
+                for index in 0..self.program.children(&self.program.nodes[targets]).len() {
+                    self.pattern(self.program.children(&self.program.nodes[targets])[index])?;
                 }
             }
-            Form::Bracket => self.pattern(node.children[0])?,
+            Form::Bracket => self.pattern(self.program.children(node)[0])?,
             Form::Binary { op, .. }
                 if op == Op::DOT
-                    || (op == Op::INDEX && nodes[node.children[1]].children.len() == 1) => {}
+                    || (op == Op::INDEX
+                        && self
+                            .program
+                            .children(&nodes[self.program.children(node)[1]])
+                            .len()
+                            == 1) => {}
             _ => return Err(self.span_error("error_invalid_assign_expr", node.start, node.end)),
         }
         Ok(())

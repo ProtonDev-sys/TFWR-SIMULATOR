@@ -346,7 +346,7 @@ impl Code {
         }
     }
     fn cached(&self, node: Id) -> Option<Value> {
-        let slot = self.compiled.sequence_slots[node] as usize;
+        let slot = self.compiled.sequence_slots[node.index()] as usize;
         self.cache
             .get(slot)
             .copied()
@@ -375,7 +375,7 @@ impl Code {
         }
     }
     fn cache_value(&mut self, node: Id, value: Value) {
-        let slot = self.compiled.sequence_slots[node];
+        let slot = self.compiled.sequence_slots[node.index()];
         self.set_slot(slot, value);
     }
     fn cache_values(&self) -> impl Iterator<Item = Value> + '_ {
@@ -481,7 +481,7 @@ impl Vm {
     pub fn valid_location(&self, location: Location) -> bool {
         self.codes
             .get(location.module as usize)
-            .is_some_and(|c| c.live && location.node < c.program.nodes.len())
+            .is_some_and(|c| c.live && location.node.index() < c.program.nodes.len())
     }
     pub fn scope_snapshot_v1(&self, id: u32) -> Result<ScopeSnapshotV1> {
         let s = self
@@ -974,7 +974,7 @@ impl Vm {
         let Implementation::Script { module, node } = function.implementation else {
             return Err(ValueError::new("error_spawn_drone_builtin"));
         };
-        let node = node as usize;
+        let node = Id::from(node);
         let location = Location { module, node };
         if !matches!(self.node(location).form, Form::Function { .. }) {
             return Err(ValueError::new("InvalidCastException"));
@@ -1155,7 +1155,7 @@ impl Vm {
     fn enter(&mut self, thread: &mut Thread, module: u32, node: u32, dependency: u8) {
         thread.active.current = Some(Location {
             module,
-            node: node as usize,
+            node: Id::from(node),
         });
         if dependency != 0
             && (self.observe_nodes
@@ -1189,7 +1189,7 @@ impl Vm {
                 compile::DEPENDENCIES[dependency as usize],
                 Location {
                     module,
-                    node: node as usize,
+                    node: Id::from(node),
                 },
             ));
         }
@@ -1206,7 +1206,7 @@ impl Vm {
             unreachable!()
         };
         let value = match literal {
-            Literal::Number(x) => Value::Number(x),
+            Literal::Number(x) => Value::Number(x.get()),
             Literal::Bool(x) => Value::Bool(x),
             Literal::None => Value::None,
             Literal::Direction(x) => Value::Direction(x),

@@ -84,7 +84,7 @@ impl Vm {
             ($node:expr) => {
                 Location {
                     module,
-                    node: $node as usize,
+                    node: Id::from($node),
                 }
             };
         }
@@ -842,7 +842,7 @@ impl Vm {
                     else {
                         unreachable!()
                     };
-                    let function_node = function_node as usize;
+                    let function_node = Id::from(function_node);
                     let lexical = function.lexical_scope;
                     let callee_unit = check!(self.function_unit(callee, function_node));
                     let scope = self.function_scope(
@@ -874,7 +874,7 @@ impl Vm {
                 Op::FunctionCheck { node } | Op::FunctionStart { node } => {
                     let code = &self.codes[module as usize];
                     let arguments = check!(
-                        self.sequence_len(code.cached(node as usize).expect("function arguments"))
+                        self.sequence_len(code.cached(Id::from(node)).expect("function arguments"))
                     );
                     let Form::Function(number) = code.program.nodes[node as usize].form else {
                         unreachable!()
@@ -886,7 +886,8 @@ impl Vm {
                         if self.observe_nodes {
                             let name = &code.program.words[function.name];
                             let name = name.encode_utf16().collect();
-                            let values = check!(self.sequence(code.cached(node as usize).unwrap()));
+                            let values =
+                                check!(self.sequence(code.cached(Id::from(node)).unwrap()));
                             let name = self.heap.text(name);
                             let values = self.heap.tuple(values);
                             check!(host.format_error(
@@ -906,7 +907,7 @@ impl Vm {
                 }
                 Op::DefaultSave { node } => {
                     let arguments = self.codes[module as usize]
-                        .cached(node as usize)
+                        .cached(Id::from(node))
                         .expect("function arguments");
                     let Some(values) = self.heap.sequence_mut(arguments) else {
                         unreachable!()
@@ -915,7 +916,7 @@ impl Vm {
                 }
                 Op::BindParameters { node } => {
                     let arguments = self.codes[module as usize]
-                        .cached(node as usize)
+                        .cached(Id::from(node))
                         .expect("function arguments");
                     let Some(Object::Sequence(values)) = self.heap.get(arguments) else {
                         fail!("InvalidCastException");
@@ -1135,7 +1136,7 @@ impl Vm {
                         };
                         let location = Location {
                             module: importer.module,
-                            node: node as usize,
+                            node: Id::from(node),
                         };
                         self.import_loaded(thread, location, loaded)?;
                         let Some(Is::Number(index)) = thread.stack.last().map(|top| top.kind())

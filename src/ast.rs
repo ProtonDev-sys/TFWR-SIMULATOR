@@ -2,11 +2,46 @@ use crate::lexer::Kind;
 use std::{
     collections::BTreeSet,
     fmt,
-    ops::{Deref, Index},
+    ops::{Deref, Index, IndexMut},
     sync::RwLock,
 };
 
-pub type Id = usize;
+/// The number of a node in its program.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Id(u32);
+impl Id {
+    #[inline]
+    pub(crate) fn new(index: usize) -> Self {
+        Self(index as u32)
+    }
+    #[inline]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+    #[inline]
+    pub fn number(self) -> u32 {
+        self.0
+    }
+}
+impl From<u32> for Id {
+    #[inline]
+    fn from(number: u32) -> Self {
+        Self(number)
+    }
+}
+impl Index<Id> for Vec<Node> {
+    type Output = Node;
+    #[inline]
+    fn index(&self, id: Id) -> &Node {
+        &self[id.index()]
+    }
+}
+impl IndexMut<Id> for Vec<Node> {
+    #[inline]
+    fn index_mut(&mut self, id: Id) -> &mut Node {
+        &mut self[id.index()]
+    }
+}
 
 /// A name in a program, as its number in the program's `Words`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -164,9 +199,25 @@ impl fmt::Display for Op {
     }
 }
 
+/// A number that needs no more alignment than what else is in a node.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(Rust, packed(4))]
+pub struct Number(f64);
+impl Number {
+    #[inline]
+    pub fn get(self) -> f64 {
+        self.0
+    }
+}
+impl From<f64> for Number {
+    fn from(number: f64) -> Self {
+        Self(number)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Literal {
-    Number(f64),
+    Number(Number),
     /// One of the program's `texts`.
     Text(u32),
     Bool(bool),
@@ -253,61 +304,30 @@ pub struct Import {
     pub bound: Box<[Word]>,
 }
 
-/// The children of a node. Most have at most two, which need no memory.
-#[derive(Clone)]
-pub enum Children {
-    None,
-    One(Id),
-    Two([Id; 2]),
-    Many(Box<[Id]>),
+/// The children of a node: see `Program::children`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Children {
+    count: u32,
+    /// If there are more, the first is the place of all in `Program::lists`.
+    ids: [Id; 2],
 }
-impl Deref for Children {
-    type Target = [Id];
-    #[inline]
-    fn deref(&self) -> &[Id] {
-        match self {
-            Self::None => &[],
-            Self::One(id) => std::slice::from_ref(id),
-            Self::Two(ids) => ids,
-            Self::Many(ids) => ids,
+impl From<Id> for Children {
+    fn from(id: Id) -> Self {
+        Self {
+            count: 1,
+            ids: [id, Id::default()],
         }
-    }
-}
-impl From<&[Id]> for Children {
-    #[inline]
-    fn from(ids: &[Id]) -> Self {
-        match *ids {
-            [] => Self::None,
-            [id] => Self::One(id),
-            [first, second] => Self::Two([first, second]),
-            _ => Self::Many(ids.into()),
-        }
-    }
-}
-impl From<[Id; 1]> for Children {
-    fn from([id]: [Id; 1]) -> Self {
-        Self::One(id)
     }
 }
 impl From<[Id; 2]> for Children {
     fn from(ids: [Id; 2]) -> Self {
-        Self::Two(ids)
-    }
-}
-impl<'a> IntoIterator for &'a Children {
-    type Item = &'a Id;
-    type IntoIter = std::slice::Iter<'a, Id>;
-    fn into_iter(self) -> Self::IntoIter {
-        self.iter()
-    }
-}
-impl std::fmt::Debug for Children {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        (**self).fmt(f)
+        Self { count: 2, ids }
     }
 }
 
-#[derive(Clone, Debug)]
+/// Programs have very many, and they are the first that is written to memory
+/// the process gets.
+#[derive(Clone, Copy, Debug)]
 pub struct Node {
     pub form: Form,
     pub start: i32,
@@ -315,9 +335,13 @@ pub struct Node {
     pub children: Children,
 }
 
+const _: () = assert!(size_of::<Node>() == 32);
+
 #[derive(Clone, Debug, Default)]
 pub struct Program {
     pub nodes: Vec<Node>,
+    /// The children of all nodes with more than two.
+    pub lists: Vec<Id>,
     pub root: Id,
     pub words: Words,
     pub texts: Vec<Vec<u16>>,
@@ -335,6 +359,32 @@ pub struct Program {
     pub flawed: bool,
 }
 impl Program {
+    #[inline]
+    pub fn children<'a>(&'a self, node: &'a Node) -> &'a [Id] {
+        let Children { count, ids } = &node.children;
+        let count = *count as usize;
+        match ids.get(..count) {
+            Some(ids) => ids,
+            None => &self.lists[ids[0].index()..][..count],
+        }
+    }
+    /// Children for a new node.
+    #[inline]
+    pub fn list(&mut self, ids: &[Id]) -> Children {
+        match *ids {
+            [] => Children::default(),
+            [id] => id.into(),
+            [first, second] => [first, second].into(),
+            _ => {
+                let place = Id::new(self.lists.len());
+                self.lists.extend_from_slice(ids);
+                Children {
+                    count: ids.len() as u32,
+                    ids: [place, Id::default()],
+                }
+            }
+        }
+    }
     pub fn operators(&self, operators: Operators) -> &[Op] {
         let first = operators.first as usize;
         &self.operators[first..first + operators.count as usize]

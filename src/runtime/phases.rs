@@ -394,7 +394,7 @@ mod tests {
         json!({"global":run.global_ops.to_bits(),"next":run.next_time.0,"stopped":run.stopped,
             "states":run.states.iter().map(|state| state.as_ref().map(|s| json!([
                 s.drone_id,s.op_count.to_bits(),s.start_ops.to_bits(),s.last_consumed.to_bits(),s.awaited,
-                s.active.current.map(|l|(l.module,l.node)),run.vm.heap.graph_shape(s.active.value).unwrap()
+                s.active.current.map(|l|(l.module,l.node.index())),run.vm.heap.graph_shape(s.active.value).unwrap()
             ]))).collect::<Vec<_>>(),
             "return":run.return_value.map(|v|run.vm.heap.graph_shape(v).unwrap()),
             "error":run.failure.as_ref().map(|f|(&f.key,f.start,f.end))})

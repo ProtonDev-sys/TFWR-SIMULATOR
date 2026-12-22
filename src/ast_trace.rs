@@ -29,7 +29,7 @@ pub(crate) fn details(program: &Program, form: &Form) -> (&'static str, String) 
         Form::Literal(value) => (
             "LiteralNode",
             match value {
-                Literal::Number(number) => format!("number:{:016X}", number.to_bits()),
+                Literal::Number(number) => format!("number:{:016X}", number.get().to_bits()),
                 Literal::Bool(value) => format!("bool:{}", u8::from(*value)),
                 Literal::None => "none".into(),
                 Literal::Text(text) => {
@@ -116,7 +116,7 @@ pub fn records(program: &Program) -> Vec<Record> {
             end: node.end,
             payload: payload.encode_utf16().collect(),
         });
-        for (index, child) in node.children.iter().enumerate().rev() {
+        for (index, child) in program.children(node).iter().enumerate().rev() {
             stack.push((*child, format!("{path}.{index}")));
         }
         if let Form::For { pattern } = node.form {
