@@ -40,16 +40,19 @@ impl Table {
     pub(super) fn new(is_set: bool, capacity: usize) -> Self {
         Self {
             entries: vec![],
-            buckets: if capacity == 0 {
-                vec![]
-            } else {
-                vec![None; prime(capacity)]
-            },
-            free: vec![],
-            count: 0,
+            buckets: Self::empty_buckets(if capacity == 0 { 0 } else { prime(capacity) }),
+            free: None,
             version: 0,
             is_set,
         }
+    }
+    pub(super) fn empty_buckets(count: usize) -> Box<[Option<Slot>]> {
+        vec![None; count].into_boxed_slice()
+    }
+    /// How many keys it has.
+    #[inline]
+    pub fn count(&self) -> usize {
+        self.entries.len() - self.free.as_ref().map_or(0, |free| free.len())
     }
     fn resize(&mut self) {
         self.rebucket(prime(if self.buckets.is_empty() {
@@ -72,10 +75,10 @@ impl Table {
     }
     /// Chains every entry, in slot order, into `capacity` new buckets.
     pub(super) fn rebucket(&mut self, capacity: usize) {
-        self.buckets = vec![None; capacity];
+        self.buckets = Self::empty_buckets(capacity);
         for (index, entry) in self.entries.iter_mut().enumerate() {
             if let Some(entry) = entry {
-                let bucket = bucket_of(entry.hash, capacity);
+                let bucket = bucket_of(entry.hash.get(), capacity);
                 entry.next = self.buckets[bucket];
                 self.buckets[bucket] = Some(Slot::new(index));
             }
@@ -98,11 +101,11 @@ impl Table {
     /// in slot order, and a version equal to its count. Hashes are fixed for
     /// the session, so the stored ones are the ones a copy would compute.
     pub(super) fn canonical(&self, scalar_only: bool) -> bool {
-        if self.count == 0
-            || self.version as usize != self.count
-            || !self.free.is_empty()
-            || self.entries.len() != self.count
-            || self.buckets.len() != Self::grown_capacity(self.count)
+        let count = self.count();
+        if count == 0
+            || self.version as usize != count
+            || self.entries.len() != count
+            || self.buckets.len() != Self::grown_capacity(count)
         {
             return false;
         }
@@ -128,7 +131,7 @@ impl Table {
             if scalar_only && (!scalar(entry.key) || !value_copies) {
                 return false;
             }
-            let bucket = bucket_of(entry.hash, capacity);
+            let bucket = bucket_of(entry.hash.get(), capacity);
             let expected = match entry.next {
                 Some(slot) => slot.index() as u32,
                 None => u32::MAX,
@@ -139,7 +142,7 @@ impl Table {
             last[bucket] = index as u32;
         }
         last.iter()
-            .zip(&self.buckets)
+            .zip(&self.buckets[..])
             .all(|(&last, bucket)| last == bucket.map_or(u32::MAX, |s| s.index() as u32))
     }
     /// Appends an entry without growing. The caller has sized the buckets
@@ -150,37 +153,34 @@ impl Table {
         self.entries.push(Some(Entry {
             key,
             value,
-            hash,
+            hash: KeyHash::new(hash),
             next: self.buckets[bucket],
         }));
         self.buckets[bucket] = Some(Slot::new(index));
-        self.count += 1;
     }
     fn insert_new(&mut self, key: Value, value: Value, hash: i32) {
-        if self.buckets.is_empty()
-            || (self.free.is_empty() && self.entries.len() == self.buckets.len())
-        {
-            self.resize();
-        }
-        let index = if let Some(index) = self.free.pop() {
-            index
-        } else {
-            self.entries.push(None);
-            self.entries.len() - 1
+        let index = match self.free.as_mut().and_then(|free| free.pop()) {
+            Some(index) => index,
+            None => {
+                if self.entries.len() == self.buckets.len() {
+                    self.resize();
+                }
+                self.entries.push(None);
+                self.entries.len() - 1
+            }
         };
         let bucket = bucket_of(hash, self.buckets.len());
         self.entries[index] = Some(Entry {
             key,
             value,
-            hash,
+            hash: KeyHash::new(hash),
             next: self.buckets[bucket],
         });
         self.buckets[bucket] = Some(Slot::new(index));
-        self.count += 1;
     }
     fn remove_slot(&mut self, index: usize) -> Value {
         let entry = self.entries[index].take().unwrap();
-        let bucket = bucket_of(entry.hash, self.buckets.len());
+        let bucket = bucket_of(entry.hash.get(), self.buckets.len());
         let link = Some(Slot::new(index));
         if self.buckets[bucket] == link {
             self.buckets[bucket] = entry.next;
@@ -196,14 +196,13 @@ impl Table {
             }
             self.entries[previous].as_mut().unwrap().next = entry.next;
         }
-        self.count -= 1;
         self.version = self.version.wrapping_add(1);
-        if self.is_set && self.count == 0 {
+        if self.is_set && self.count() == 1 {
             self.entries.clear();
-            self.free.clear();
+            self.free = None;
             self.buckets.fill(None);
         } else {
-            self.free.push(index);
+            self.free.get_or_insert_default().push(index);
         }
         entry.value
     }
@@ -305,6 +304,7 @@ impl Heap {
             return Ok(None);
         }
         let mut slot = table.buckets[bucket_of(hash, table.buckets.len())];
+        let hash = KeyHash::new(hash);
         while let Some(link) = slot {
             let index = link.index();
             let Some(entry) = &table.entries[index] else {
@@ -950,8 +950,9 @@ impl Heap {
             self.set_insert(set, value)?;
         }
         let table = self.table_mut(set)?;
-        if table.count > 0 && table.buckets.len() / table.count > 3 {
-            table.rebucket(prime(table.count));
+        let count = table.count();
+        if count > 0 && table.buckets.len() / count > 3 {
+            table.rebucket(prime(count));
         }
         Ok(Costed {
             value: set,

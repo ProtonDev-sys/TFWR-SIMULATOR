@@ -740,6 +740,7 @@ impl Engine {
         let Some(lexical) = target.lexical_scope else {
             return abort("function without a scope");
         };
+        let index = index as usize;
         let unit = self.function_unit(index)?;
         let mut registers = vec![Value::Null; unit.size as usize + 64];
         let count = copied.len() - 1;

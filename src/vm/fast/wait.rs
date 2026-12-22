@@ -1145,6 +1145,7 @@ impl Engine {
         if function.method_object.is_some() || stage.levels.len() >= NESTED {
             return Ok(None);
         }
+        let node = node as usize;
         let unit = self.function_unit(node)?;
         if unit.captures {
             return Ok(None);

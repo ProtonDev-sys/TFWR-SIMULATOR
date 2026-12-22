@@ -251,7 +251,7 @@ pub struct Costed {
 
 #[derive(Clone, Debug)]
 pub enum Implementation {
-    Script { module: u32, node: usize },
+    Script { module: u32, node: u32 },
     Builtin { index: u16 },
 }
 #[derive(Clone, Debug)]
@@ -328,19 +328,36 @@ impl Slot {
         (self.0.get() - 1) as usize
     }
 }
+/// The hash of a key, which is not negative, stored as hash + 1, so an entry
+/// that may be free takes no more room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct KeyHash(std::num::NonZeroU32);
+impl KeyHash {
+    #[inline(always)]
+    fn new(hash: i32) -> Self {
+        debug_assert!(hash >= 0);
+        Self(std::num::NonZeroU32::MIN.saturating_add(hash as u32))
+    }
+    #[inline(always)]
+    fn get(self) -> i32 {
+        (self.0.get() - 1) as i32
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub key: Value,
     pub value: Value,
-    hash: i32,
+    hash: KeyHash,
     next: Option<Slot>,
 }
 #[derive(Clone, Debug)]
 pub struct Table {
     entries: Vec<Option<Entry>>,
-    buckets: Vec<Option<Slot>>,
-    free: Vec<usize>,
-    pub count: usize,
+    buckets: Box<[Option<Slot>]>,
+    /// Free entries, if there ever were any. An object is to fit in a cache
+    /// line.
+    #[allow(clippy::box_collection)]
+    free: Option<Box<Vec<usize>>>,
     pub version: u32,
     is_set: bool,
 }
@@ -394,14 +411,14 @@ impl Heap {
                     e.as_ref().map(|e| TableEntryV1 {
                         key: e.key,
                         value: e.value,
-                        hash: e.hash,
+                        hash: e.hash.get(),
                         next: e.next.map(Slot::index),
                     })
                 })
                 .collect(),
             buckets: table.buckets.iter().map(|b| b.map(Slot::index)).collect(),
-            free: table.free.clone(),
-            count: table.count,
+            free: table.free.as_deref().cloned().unwrap_or_default(),
+            count: table.count(),
             version: table.version,
             is_set: table.is_set,
         })
@@ -472,7 +489,7 @@ impl Heap {
                     e.map(|e| Entry {
                         key: e.key,
                         value: e.value,
-                        hash: e.hash,
+                        hash: KeyHash::new(e.hash),
                         next: e.next.map(Slot::new),
                     })
                 })
@@ -482,8 +499,7 @@ impl Heap {
                 .into_iter()
                 .map(|b| b.map(Slot::new))
                 .collect(),
-            free: state.free,
-            count: state.count,
+            free: (!state.free.is_empty()).then(|| Box::new(state.free)),
             version: state.version,
             is_set: state.is_set,
         };
@@ -789,6 +805,10 @@ impl Split {
         self.space == space || self.find(space).is_some()
     }
 }
+
+// An object is no more than a cache line, and an entry of a table is small.
+const _: () = assert!(size_of::<Option<HeapObject>>() == 64);
+const _: () = assert!(size_of::<Option<Entry>>() == 24);
 
 #[derive(Default, Debug)]
 pub struct Heap {
@@ -1557,7 +1577,7 @@ impl Heap {
             self.sequence_count(value)
         } else {
             match self.get(value) {
-                Some(Object::Dict(t) | Object::Set(t)) => Ok(t.count as i32),
+                Some(Object::Dict(t) | Object::Set(t)) => Ok(t.count() as i32),
                 _ => Err(ValueError::new("error_wrong_args")),
             }
         }
@@ -1693,7 +1713,7 @@ impl Heap {
                     let Some(Object::Dict(b)) = self.get(right) else {
                         return Ok(false);
                     };
-                    if a.count != b.count {
+                    if a.count() != b.count() {
                         return Ok(false);
                     }
                     for entry in a.entries.iter().flatten() {
@@ -1717,7 +1737,7 @@ impl Heap {
                     let Some(Object::Set(b)) = self.get(right) else {
                         return Ok(false);
                     };
-                    if a.count != b.count {
+                    if a.count() != b.count() {
                         return Ok(false);
                     }
                     for entry in a.entries.iter().flatten() {

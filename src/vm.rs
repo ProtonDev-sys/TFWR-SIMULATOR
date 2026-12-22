@@ -970,6 +970,7 @@ impl Vm {
         let Implementation::Script { module, node } = function.implementation else {
             return Err(ValueError::new("error_spawn_drone_builtin"));
         };
+        let node = node as usize;
         let location = Location { module, node };
         if !matches!(self.node(location).form, Form::Function { .. }) {
             return Err(ValueError::new("InvalidCastException"));

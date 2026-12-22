@@ -195,7 +195,7 @@ impl Engine {
             name: Rc::clone(&name.text),
             implementation: Implementation::Script {
                 module,
-                node: (self.modules[module as usize].first + function) as usize,
+                node: self.modules[module as usize].first + function,
             },
             lexical_scope: Some(scope),
             method_object: None,
@@ -423,7 +423,7 @@ impl Engine {
                             let receiver = if $bound { None } else { function.method_object };
                             let (index, lexical) = match function.implementation {
                                 Implementation::Script { node, .. } => {
-                                    (node, function.lexical_scope)
+                                    (node as usize, function.lexical_scope)
                                 }
                                 Implementation::Builtin { index } => {
                                     let charged = !free && function.is_free;

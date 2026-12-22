@@ -340,7 +340,7 @@ impl Heap {
             Object::Dict(table) | Object::Set(table) => Kind::Table {
                 set: table.is_set,
                 slots: table.entries.len(),
-                live: table.count,
+                live: table.count(),
             },
             Object::Module(module) => Kind::Module(module.clone()),
             Object::Function(function) => Kind::Function {
@@ -409,13 +409,13 @@ impl Heap {
                 // part of one), so it is built aside and installed at the end.
                 let mut table = Table::new(set, 0);
                 table.entries = Vec::with_capacity(live);
-                table.buckets = vec![None; Table::grown_capacity(live)];
+                table.buckets = Table::empty_buckets(Table::grown_capacity(live));
                 let mut result = Ok(());
                 for position in 0..slots {
                     let (orig_key, value, orig_hash) = match self.get(Value::Object(id)) {
                         Some(Object::Dict(table) | Object::Set(table)) => {
                             match &table.entries[position] {
-                                Some(entry) => (entry.key, entry.value, entry.hash),
+                                Some(entry) => (entry.key, entry.value, entry.hash.get()),
                                 None => continue,
                             }
                         }
@@ -498,7 +498,7 @@ impl Heap {
                             None => scopes.copy_scope(source, self, copies)?,
                         };
                         if let Implementation::Script { node, .. } = implementation {
-                            scopes.copied_function(node, source, scope);
+                            scopes.copied_function(node as usize, source, scope);
                         }
                         Some(scope)
                     }
@@ -655,10 +655,11 @@ impl Heap {
             }
         };
         let mut slot = table.buckets[bucket_of(hash, table.buckets.len())];
+        let own = KeyHash::new(hash);
         while let Some(link) = slot {
             let index = link.index();
             let entry = table.entries[index].as_ref().unwrap();
-            if entry.hash == hash {
+            if entry.hash == own {
                 let mut steps = -1;
                 let equal = if matches!(entry.key, Value::Null) {
                     matches!(key, Value::Null)
@@ -934,7 +935,7 @@ impl Heap {
         let empty = match self.get(Value::Object(id)) {
             Some(Object::List(values)) => values.is_empty(),
             Some(Object::Tuple(values)) => values.is_empty(),
-            Some(Object::Dict(table) | Object::Set(table)) => table.count == 0,
+            Some(Object::Dict(table) | Object::Set(table)) => table.count() == 0,
             _ => true,
         };
         let shared = if banned || empty {
@@ -1075,13 +1076,13 @@ impl Heap {
                 }
                 if !same {
                     // As in `deep_copy_with`. Equal contents have equal hashes.
-                    let live = table.count;
+                    let live = table.count();
                     let mut copy = Table::new(table.is_set, 0);
                     copy.entries = Vec::with_capacity(live);
-                    copy.buckets = vec![None; Table::grown_capacity(live)];
+                    copy.buckets = Table::empty_buckets(Table::grown_capacity(live));
                     for entry in table.entries.iter().flatten() {
                         let value = (!table.is_set).then_some(entry.value);
-                        self.insert_copied(&mut copy, entry.key, value, Some(entry.hash))
+                        self.insert_copied(&mut copy, entry.key, value, Some(entry.hash.get()))
                             .ok()?;
                     }
                     if copy.entries.len() != live {

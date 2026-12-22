@@ -842,6 +842,7 @@ impl Vm {
                     else {
                         unreachable!()
                     };
+                    let function_node = function_node as usize;
                     let lexical = function.lexical_scope;
                     let callee_unit = check!(self.function_unit(callee, function_node));
                     let scope = self.function_scope(
@@ -947,7 +948,7 @@ impl Vm {
                         name: unit.texts[text as usize].clone(),
                         implementation: Implementation::Script {
                             module,
-                            node: function as usize,
+                            node: function,
                         },
                         lexical_scope: Some(thread.active.scope()),
                         method_object: None,
