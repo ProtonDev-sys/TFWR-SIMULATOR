@@ -6,32 +6,30 @@ use crate::fxhash::FxHashMap;
 /// a new epoch instead of touching every entry.
 #[derive(Default, Debug)]
 pub struct ObjectCopies {
-    epochs: Vec<u32>,
-    targets: Vec<ObjId>,
+    /// The epoch a copy was made in, and the copy.
+    copies: Vec<(u32, ObjId)>,
     epoch: u32,
 }
 impl ObjectCopies {
     #[inline]
     pub fn get(&self, id: ObjId) -> Option<ObjId> {
-        let index = id.0 as usize;
-        (self.epochs.get(index) == Some(&self.epoch)).then(|| self.targets[index])
+        let (epoch, target) = *self.copies.get(id.0 as usize)?;
+        (epoch == self.epoch).then_some(target)
     }
     #[inline]
     fn insert(&mut self, id: ObjId, target: ObjId) {
         let index = id.0 as usize;
-        if index >= self.epochs.len() {
-            let len = (index + 1).max(self.epochs.len() * 2);
-            self.epochs.resize(len, 0);
-            self.targets.resize(len, ObjId(0));
+        if index >= self.copies.len() {
+            let len = (index + 1).max(self.copies.len() * 2);
+            self.copies.resize(len, (0, ObjId(0)));
         }
-        self.epochs[index] = self.epoch;
-        self.targets[index] = target;
+        self.copies[index] = (self.epoch, target);
     }
     pub(super) fn clear(&mut self) {
         // Epoch 0 marks entries never written.
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.epochs.fill(0);
+            self.copies.fill((0, ObjId(0)));
             self.epoch = 1;
         }
     }
@@ -150,8 +148,8 @@ impl Heap {
         failure.map_or(Ok(()), Err)
     }
     fn take_store(&mut self, store: StoreId) -> Namespace {
-        let slot = self.stores[store.0 as usize].as_mut();
-        std::mem::take(slot.expect("live namespace"))
+        let slot = &mut self.stores[store.0 as usize];
+        slot.take().expect("live namespace")
     }
     /// Fills the store `target`, which is new or was emptied, like `source`,
     /// with nothing in place of objects. What it knows of functions holds for
@@ -317,7 +315,7 @@ impl Heap {
             },
             Object::Dict(table) | Object::Set(table) => Kind::Table {
                 set: table.is_set,
-                slots: table.entries.len(),
+                slots: table.slots.len(),
                 live: table.count(),
             },
             Object::Module(module) => Kind::Module(module.clone()),
@@ -396,13 +394,13 @@ impl Heap {
                 // reads a dict or set during a copy (neither can be a key or
                 // part of one), so it is built aside and installed at the end.
                 let mut table = Table::new(set, 0);
-                table.entries = Vec::with_capacity(live);
+                table.slots = Vec::with_capacity(live);
                 table.buckets = Table::empty_buckets(Table::grown_capacity(live));
                 let mut result = Ok(());
                 for position in 0..slots {
                     let (orig_key, value, orig_hash) = match self.get(Value::Object(id)) {
                         Some(Object::Dict(table) | Object::Set(table)) => {
-                            match &table.entries[position] {
+                            match table.entry(position) {
                                 Some(entry) => (entry.key, entry.value, entry.hash.get()),
                                 None => continue,
                             }
@@ -428,8 +426,8 @@ impl Heap {
                 // Growing one insert at a time ends with the chains of one
                 // resize at the final capacity, as built here when no entry
                 // merged or failed.
-                if table.entries.len() != live {
-                    table.rebucket(Table::grown_capacity(table.entries.len()));
+                if table.slots.len() != live {
+                    table.rebucket(Table::grown_capacity(table.slots.len()));
                 }
                 self.objects[target.object().unwrap().0 as usize] =
                     Some(HeapObject::Owned(if set {
@@ -509,8 +507,8 @@ impl Heap {
             return Some(table.compacted());
         }
         let mut position = 0;
-        while let Some(entry) = self.table(Value::Object(id)).ok()?.entries.get(position) {
-            if let Some(key) = entry.as_ref().map(|entry| entry.key)
+        while let Some(seat) = self.table(Value::Object(id)).ok()?.slots.get(position) {
+            if let Some(key) = seat.entry().map(|entry| entry.key)
                 && self.leafness(key) == 0
             {
                 return None;
@@ -527,7 +525,7 @@ impl Heap {
         copies: &mut CloneMap,
         scopes: &mut impl ScopeCloner,
     ) -> Result<Table> {
-        for entry in table.entries.iter_mut().flatten() {
+        for entry in table.entries_mut() {
             if entry.value.object().is_some() || entry.value == Value::Null {
                 entry.value = self.deep_copy_with(entry.value, copies, scopes)?;
             }
@@ -607,7 +605,7 @@ impl Heap {
                     if position == 0 && !(table.is_whole() && self.distinct_keys(table)) {
                         return false;
                     }
-                    let entry = table.entries.get(position / 2).and_then(Option::as_ref);
+                    let entry = table.entry(position / 2);
                     entry.map(|entry| {
                         if position % 2 == 0 {
                             entry.key
@@ -649,10 +647,10 @@ impl Heap {
     /// Whether no two keys of `table` are equal. A copy compares keys with
     /// equal hashes, so it would merge them.
     pub(super) fn distinct_keys(&self, table: &Table) -> bool {
-        table.entries.iter().flatten().all(|entry| {
+        table.entries().all(|entry| {
             let mut next = entry.next;
             while let Some(link) = next {
-                let other = table.entries[link.index()].as_ref().unwrap();
+                let other = table.entry(link.index()).unwrap();
                 let mut steps = -1;
                 if other.hash == entry.hash
                     && self.py_equals(other.key, entry.key, &mut steps) != Ok(false)
@@ -678,15 +676,17 @@ impl Heap {
             ),
         }
     }
-    /// Gives elements to a copy being made, whose handle nobody else has.
-    fn set_elements(&mut self, sequence: Value, elements: Items) {
+    /// Gives elements to a list or tuple being made, whose handle nobody else
+    /// has.
+    pub(crate) fn set_elements(&mut self, sequence: Value, elements: Items) {
         let index = sequence.object().unwrap().0 as usize;
-        self.slots[index] = Room::Owner;
-        match &mut self.objects[index] {
-            Some(HeapObject::Owned(Object::List(values))) => *values = elements,
-            Some(HeapObject::Owned(Object::Tuple(values))) => *values = elements.into(),
+        let slot = self.objects[index].as_mut().expect("live value");
+        match slot {
+            HeapObject::Owned(Object::List(values)) => *values = elements,
+            HeapObject::Owned(Object::Tuple(values)) => *values = elements.into(),
             _ => unreachable!(),
         }
+        self.slots[index] = room(slot);
     }
     /// Takes back those of a tuple.
     fn take_elements(&mut self, tuple: Value) -> Items {
@@ -759,7 +759,7 @@ impl Heap {
         let own = KeyHash::new(hash);
         while let Some(link) = slot {
             let index = link.index();
-            let entry = table.entries[index].as_ref().unwrap();
+            let entry = table.entry(index).unwrap();
             if entry.hash == own {
                 let mut steps = -1;
                 let equal = if matches!(entry.key, Value::Null) {
@@ -769,7 +769,7 @@ impl Heap {
                 };
                 if equal {
                     if let Some(value) = value {
-                        table.entries[index].as_mut().unwrap().value = value;
+                        table.entry_mut(index).unwrap().value = value;
                     }
                     return Ok(());
                 }
@@ -1001,9 +1001,7 @@ impl Heap {
             Object::List(values) => values.iter().copied().all(check),
             Object::Tuple(values) => values.iter().copied().all(check),
             Object::Dict(table) | Object::Set(table) => table
-                .entries
-                .iter()
-                .flatten()
+                .entries()
                 .all(|entry| check(entry.key) && check(entry.value)),
             _ => true,
         }
@@ -1032,7 +1030,7 @@ impl Heap {
             Object::List(values) => values.iter().copied().for_each(&mut hold),
             Object::Tuple(values) => values.iter().copied().for_each(&mut hold),
             Object::Dict(table) | Object::Set(table) => {
-                for entry in table.entries.iter().flatten() {
+                for entry in table.entries() {
                     hold(entry.key);
                     hold(entry.value);
                 }
@@ -1157,8 +1155,8 @@ impl Heap {
                 Some(true)
             }
             Object::Dict(table) | Object::Set(table) => {
-                for (slot, entry) in table.entries.iter().enumerate() {
-                    let Some(entry) = entry else {
+                for (slot, seat) in table.slots.iter().enumerate() {
+                    let Seat::Taken(entry) = seat else {
                         continue;
                     };
                     note(2 * slot, entry.key)?;
@@ -1188,7 +1186,7 @@ impl Heap {
             }
             Object::Dict(table) | Object::Set(table) => {
                 for &(place, shared) in nested {
-                    let entry = table.entries[place as usize / 2].as_mut()?;
+                    let entry = table.entry_mut(place as usize / 2)?;
                     let part = if place % 2 == 0 {
                         &mut entry.key
                     } else {
@@ -1202,15 +1200,15 @@ impl Heap {
                     // As in `deep_copy_with`. Equal contents have equal hashes.
                     let live = table.count();
                     let mut copy = Table::new(table.is_set, 0);
-                    copy.entries = Vec::with_capacity(live);
+                    copy.slots = Vec::with_capacity(live);
                     copy.buckets = Table::empty_buckets(Table::grown_capacity(live));
-                    for entry in table.entries.iter().flatten() {
+                    for entry in table.entries() {
                         let value = (!table.is_set).then_some(entry.value);
                         self.insert_copied(&mut copy, entry.key, value, Some(entry.hash.get()))
                             .ok()?;
                     }
-                    if copy.entries.len() != live {
-                        copy.rebucket(Table::grown_capacity(copy.entries.len()));
+                    if copy.slots.len() != live {
+                        copy.rebucket(Table::grown_capacity(copy.slots.len()));
                     }
                     *table = copy;
                 }

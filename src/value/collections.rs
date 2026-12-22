@@ -40,9 +40,10 @@ pub(super) fn bucket_of(hash: i32, buckets: usize) -> usize {
 impl Table {
     pub(super) fn new(is_set: bool, capacity: usize) -> Self {
         Self {
-            entries: vec![],
+            slots: vec![],
             buckets: Self::empty_buckets(if capacity == 0 { 0 } else { prime(capacity) }),
             free: None,
+            vacant: 0,
             version: 0,
             first: HASHED,
             width: 0,
@@ -55,7 +56,38 @@ impl Table {
     /// How many keys it has.
     #[inline]
     pub fn count(&self) -> usize {
-        self.entries.len() - self.free.as_ref().map_or(0, |free| free.len())
+        self.slots.len() - self.vacant as usize
+    }
+    /// Its entries, in the order of their slots.
+    #[inline]
+    pub(super) fn entries(&self) -> impl Iterator<Item = &Entry> {
+        self.slots.iter().filter_map(Seat::entry)
+    }
+    #[inline]
+    pub(super) fn entries_mut(&mut self) -> impl Iterator<Item = &mut Entry> {
+        self.slots.iter_mut().filter_map(Seat::entry_mut)
+    }
+    #[inline]
+    pub(super) fn entry(&self, slot: usize) -> Option<&Entry> {
+        self.slots.get(slot)?.entry()
+    }
+    #[inline]
+    pub(super) fn entry_mut(&mut self, slot: usize) -> Option<&mut Entry> {
+        self.slots.get_mut(slot)?.entry_mut()
+    }
+    /// The free slots. The last one is used first.
+    pub(super) fn free_slots(&self) -> Vec<usize> {
+        let mut slots = vec![];
+        let mut next = self.free;
+        while let Some(slot) = next {
+            slots.push(slot.index());
+            let Seat::Free(before) = self.slots[slot.index()] else {
+                unreachable!()
+            };
+            next = before;
+        }
+        slots.reverse();
+        slots
     }
     pub(super) fn resize(&mut self) {
         self.rebucket(self.next_capacity());
@@ -65,7 +97,7 @@ impl Table {
         prime(if self.buckets.is_empty() {
             3
         } else {
-            self.entries.len() * 2
+            self.slots.len() * 2
         })
     }
     /// The bucket count after `entries` inserts into a new table with no
@@ -84,8 +116,8 @@ impl Table {
     pub(super) fn rebucket(&mut self, capacity: usize) {
         self.first = HASHED;
         self.buckets = Self::empty_buckets(capacity);
-        for (index, entry) in self.entries.iter_mut().enumerate() {
-            if let Some(entry) = entry {
+        for (index, seat) in self.slots.iter_mut().enumerate() {
+            if let Seat::Taken(entry) = seat {
                 let bucket = bucket_of(entry.hash.get(), capacity);
                 entry.next = self.buckets[bucket];
                 self.buckets[bucket] = Some(Slot::new(index));
@@ -95,9 +127,9 @@ impl Table {
     /// The marks `known` of this table that adding an entry keeps, if that is
     /// of the same kind. A free entry may have taken the place of another.
     fn leaf_marks(&self, known: u32) -> u32 {
-        if self.free.is_some() {
+        if self.vacant != 0 {
             0
-        } else if self.entries.is_empty() {
+        } else if self.slots.is_empty() {
             LEAF | BARE
         } else {
             known
@@ -105,7 +137,7 @@ impl Table {
     }
     /// Whether there is nothing between its entries.
     pub(super) fn is_whole(&self) -> bool {
-        self.free.as_ref().is_none_or(|free| free.is_empty())
+        self.vacant == 0
     }
     /// Whether this table holds only scalars and a deep copy would rebuild its
     /// layout exactly, apart from merging keys that are equal (which
@@ -116,7 +148,7 @@ impl Table {
     /// the session, so the stored ones are the ones a copy would compute.
     pub(super) fn canonical(&self) -> bool {
         let count = self.count();
-        if count == 0 || self.version as usize != count || self.entries.len() != count {
+        if count == 0 || self.version as usize != count || self.slots.len() != count {
             return false;
         }
         if !self.is_hashed() {
@@ -134,8 +166,8 @@ impl Table {
             heap_last = vec![u32::MAX; capacity];
             &mut heap_last
         };
-        for (index, entry) in self.entries.iter().enumerate() {
-            let Some(entry) = entry else {
+        for (index, seat) in self.slots.iter().enumerate() {
+            let Seat::Taken(entry) = seat else {
                 return false;
             };
             let scalar = |value: Value| !matches!(value.kind(), Is::Object(_) | Is::Null);
@@ -164,9 +196,9 @@ impl Table {
     /// Appends an entry without growing. The caller has sized the buckets
     /// and the table has no free slots.
     pub(super) fn push_entry(&mut self, key: Value, value: Value, hash: i32) {
-        let index = self.entries.len();
+        let index = self.slots.len();
         let bucket = bucket_of(hash, self.buckets.len());
-        self.entries.push(Some(Entry {
+        self.slots.push(Seat::Taken(Entry {
             key,
             value,
             hash: KeyHash::new(hash),
@@ -184,22 +216,29 @@ impl Table {
                 Some(bucket)
             }
             Bucket::Unknown => {
-                self.rebucket(Self::grown_capacity(self.entries.len() + 1));
+                self.rebucket(Self::grown_capacity(self.slots.len() + 1));
                 None
             }
         };
-        let index = match self.free.as_mut().and_then(|free| free.pop()) {
-            Some(index) => index,
+        let index = match self.free {
+            Some(slot) => {
+                let Seat::Free(before) = self.slots[slot.index()] else {
+                    unreachable!()
+                };
+                self.free = before;
+                self.vacant -= 1;
+                slot.index()
+            }
             None => {
-                if own.is_none() && self.entries.len() == self.buckets.len() {
+                if own.is_none() && self.slots.len() == self.buckets.len() {
                     self.resize();
                 }
-                self.entries.push(None);
-                self.entries.len() - 1
+                self.slots.push(Seat::Free(None));
+                self.slots.len() - 1
             }
         };
         let bucket = own.unwrap_or_else(|| bucket_of(hash, self.buckets.len()));
-        self.entries[index] = Some(Entry {
+        self.slots[index] = Seat::Taken(Entry {
             key,
             value,
             hash: KeyHash::new(hash),
@@ -209,30 +248,27 @@ impl Table {
     }
     /// Removes an entry, whose bucket is `own` unless that depends on its hash.
     fn remove_slot(&mut self, index: usize, own: Option<usize>) -> Value {
-        let entry = self.entries[index].take().unwrap();
+        let entry = *self.entry(index).unwrap();
         let bucket = own.unwrap_or_else(|| bucket_of(entry.hash.get(), self.buckets.len()));
         let link = Some(Slot::new(index));
         if self.buckets[bucket] == link {
             self.buckets[bucket] = entry.next;
         } else {
             let mut previous = self.buckets[bucket].unwrap().index();
-            while self.entries[previous].as_ref().unwrap().next != link {
-                previous = self.entries[previous]
-                    .as_ref()
-                    .unwrap()
-                    .next
-                    .unwrap()
-                    .index();
+            while self.entry(previous).unwrap().next != link {
+                previous = self.entry(previous).unwrap().next.unwrap().index();
             }
-            self.entries[previous].as_mut().unwrap().next = entry.next;
+            self.entry_mut(previous).unwrap().next = entry.next;
         }
         self.version = self.version.wrapping_add(1);
-        if self.is_set && self.count() == 1 {
-            self.entries.clear();
+        self.slots[index] = Seat::Free(self.free);
+        self.free = link;
+        self.vacant += 1;
+        if self.is_set && self.count() == 0 {
+            self.slots.clear();
             self.free = None;
+            self.vacant = 0;
             self.buckets.fill(None);
-        } else {
-            self.free.get_or_insert_default().push(index);
         }
         entry.value
     }
@@ -272,9 +308,12 @@ impl Heap {
     pub fn module(&mut self, module: Module) -> Value {
         self.alloc(Object::Module(module))
     }
-    /// Notes that an object now has memory of its own.
-    fn owns(&mut self, value: Value) {
-        if let Some(id) = value.object() {
+    /// Notes that a list has more elements, which may be in memory of its own
+    /// now.
+    fn longer(&mut self, list: Value, count: usize) {
+        if let Some(id) = list.object()
+            && count > elements::FEW
+        {
             self.slots[id.0 as usize] = Room::Owner;
         }
     }
@@ -308,9 +347,7 @@ impl Heap {
     pub fn table_entries(&self, value: Value) -> Result<Vec<(Value, Value)>> {
         Ok(self
             .table(value)?
-            .entries
-            .iter()
-            .flatten()
+            .entries()
             .map(|entry| (entry.key, entry.value))
             .collect())
     }
@@ -371,7 +408,7 @@ impl Heap {
         let hash = KeyHash::new(hash);
         while let Some(link) = slot {
             let index = link.index();
-            let Some(entry) = &table.entries[index] else {
+            let Seat::Taken(entry) = &table.slots[index] else {
                 unreachable!()
             };
             if entry.hash == hash && is_it(entry.key)? {
@@ -467,7 +504,7 @@ impl Heap {
         match self.get(container)? {
             Object::Dict(table) => {
                 let (slot, size, _) = self.look_up(table, key).ok()??;
-                Some((table.entries[slot?].as_ref()?.value, size.max(1)))
+                Some((table.entry(slot?)?.value, size.max(1)))
             }
             object @ (Object::List(_) | Object::Tuple(_)) => {
                 let values = object.elements()?;
@@ -485,12 +522,9 @@ impl Heap {
         }
     }
     pub fn dict_get(&self, dict: Value, key: Value) -> Result<Option<Value>> {
-        Ok(self.table_slot(dict, key)?.map(|index| {
-            self.table(dict).unwrap().entries[index]
-                .as_ref()
-                .unwrap()
-                .value
-        }))
+        Ok(self
+            .table_slot(dict, key)?
+            .map(|index| self.table(dict).unwrap().entry(index).unwrap().value))
     }
     /// Existing PyObjectBox values change without invalidating dictionary iterators.
     pub fn dict_set(&mut self, dict: Value, key: Value, value: Value) -> Result<()> {
@@ -518,7 +552,7 @@ impl Heap {
             table.version = table.version.wrapping_add(1);
         }
         match slot {
-            Some(index) => table.entries[index].as_mut().unwrap().value = value,
+            Some(index) => table.entry_mut(index).unwrap().value = value,
             None => table.insert_new(key, value, hash, bucket),
         }
         self.stays_leaf(dict, known, [key, value]);
@@ -630,10 +664,10 @@ impl Heap {
                 }
                 loop {
                     iterator.index = iterator.index.wrapping_add(1);
-                    let Some(entry) = table.entries.get(iterator.index as usize) else {
+                    let Some(seat) = table.slots.get(iterator.index as usize) else {
                         return Ok(None);
                     };
-                    if let Some(entry) = entry {
+                    if let Seat::Taken(entry) = seat {
                         return Ok(Some(entry.key));
                     }
                 }
@@ -653,8 +687,11 @@ impl Heap {
         }
     }
     pub fn materialize(&self, value: Value) -> Result<Vec<Value>> {
-        let mut values = vec![];
+        if let Some(elements) = self.elements(value) {
+            return Ok(elements.to_vec());
+        }
         let mut iterator = self.iterator(value)?;
+        let mut values = Vec::with_capacity(self.table(value).map_or(0, Table::count));
         while let Some(value) = self.next(&mut iterator)? {
             values.push(value);
         }
@@ -808,9 +845,8 @@ impl Heap {
             known
         };
         elements.push(item);
-        if elements.len() == elements::FEW + 1 {
-            self.owns(list);
-        }
+        let count = elements.len();
+        self.longer(list, count);
         self.stays_leaf(list, known, [item, Value::None]);
         Ok(Costed {
             value: Value::None,
@@ -931,6 +967,8 @@ impl Heap {
         }
         let steps = count - position + 1;
         elements.insert(position as usize, item);
+        let count = elements.len();
+        self.longer(list, count);
         Ok(Costed {
             value: Value::None,
             steps,
@@ -985,6 +1023,8 @@ impl Heap {
                 unreachable!()
             };
             elements.extend(&extra);
+            let count = elements.len();
+            self.longer(left, count);
             return Ok(Costed { value: left, steps });
         }
         let mut result = self.concat(left, right)?;
@@ -1004,10 +1044,13 @@ impl Heap {
         if self.is_sequence(input) && self.sequence_count(input)? > 100000 {
             return Err(ValueError::new("error_sequence_too_large"));
         }
-        let elements = self.materialize(input)?;
+        let elements: Items = match self.elements(input) {
+            Some(elements) => elements.into(),
+            None => self.materialize(input)?.into(),
+        };
         let steps = 1 + elements.len() as i32;
         Ok(Costed {
-            value: self.list(elements),
+            value: self.alloc(Object::List(elements)),
             steps,
         })
     }

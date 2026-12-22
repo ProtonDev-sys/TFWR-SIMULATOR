@@ -77,28 +77,33 @@ impl Table {
     /// between them.
     pub(super) fn compacted(&self) -> Self {
         let mut table = Self {
-            entries: Vec::with_capacity(self.count()),
+            slots: Vec::with_capacity(self.count()),
             buckets: self.buckets.clone(),
             free: None,
+            vacant: 0,
             ..*self
         };
-        table
-            .entries
-            .extend(self.entries.iter().flatten().cloned().map(Some));
-        table.version = table.entries.len() as u32;
-        if table.entries.len() == self.entries.len() {
+        if self.is_whole() {
+            table.slots.extend_from_slice(&self.slots);
+        } else {
+            table
+                .slots
+                .extend(self.entries().map(|entry| Seat::Taken(*entry)));
+        }
+        table.version = table.slots.len() as u32;
+        if self.is_whole() {
             return table;
         }
         if self.is_hashed() {
-            table.rebucket(Self::grown_capacity(table.entries.len()));
+            table.rebucket(Self::grown_capacity(table.slots.len()));
             return table;
         }
         let mut before = 0;
         let moved: Vec<_> = self
-            .entries
+            .slots
             .iter()
-            .map(|entry| {
-                before += usize::from(entry.is_some());
+            .map(|seat| {
+                before += usize::from(seat.entry().is_some());
                 before
             })
             .collect();
@@ -111,7 +116,7 @@ impl Table {
         self.first = places.first;
         self.width = places.width;
         self.buckets = places.buckets;
-        for entry in self.entries.iter_mut().flatten() {
+        for entry in self.entries_mut() {
             entry.next = None;
         }
     }
@@ -119,7 +124,7 @@ impl Table {
     /// order of the slots.
     pub(super) fn hashed(&self) -> Self {
         let mut table = self.clone();
-        table.rebucket(Self::grown_capacity(self.entries.len()));
+        table.rebucket(Self::grown_capacity(self.slots.len()));
         table
     }
 }
@@ -178,8 +183,8 @@ impl Heap {
     #[inline]
     pub(super) fn new_bucket(&self, table: &Table, key: Value) -> Bucket {
         if table.is_hashed() {
-            let full = table.entries.len() == table.buckets.len() && table.is_whole();
-            if !full || table.entries.len() < 3 {
+            let full = table.slots.len() == table.buckets.len() && table.is_whole();
+            if !full || table.slots.len() < 3 {
                 return Bucket::Hashed;
             }
         } else if self.spot(key).is_some()
@@ -216,7 +221,7 @@ impl Heap {
             return;
         };
         if table.is_hashed()
-            && table.entries.len() > 3
+            && table.slots.len() > 3
             && let Some(places) = self.places(table, None)
             && let Ok(table) = self.table_mut(container)
         {
@@ -227,7 +232,7 @@ impl Heap {
     /// keys among them or they are too far apart.
     fn places(&self, table: &Table, new: Option<Spot>) -> Option<Places> {
         let keys = || {
-            let known = table.entries.iter().flatten();
+            let known = table.entries();
             known.map(|entry| self.spot(entry.key)).chain(new.map(Some))
         };
         let (mut least, mut most, mut widest) = (u32::MAX, 0, None);
@@ -279,8 +284,8 @@ impl Heap {
         }
         let first = u16::try_from(first).ok().filter(|first| *first != HASHED)?;
         let mut buckets = Table::empty_buckets(rows * each);
-        for (index, entry) in table.entries.iter().enumerate() {
-            let Some(entry) = entry else {
+        for (index, seat) in table.slots.iter().enumerate() {
+            let Seat::Taken(entry) = seat else {
                 continue;
             };
             let place = match self.spot(entry.key)? {

@@ -134,7 +134,7 @@ impl Heap {
                                 work.extend(values.iter().copied().filter_map(object_root))
                             }
                             Object::Dict(table) | Object::Set(table) => {
-                                for entry in table.entries.iter().flatten() {
+                                for entry in table.entries() {
                                     work.extend(object_root(entry.key));
                                     work.extend(object_root(entry.value));
                                 }

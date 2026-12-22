@@ -317,21 +317,43 @@ impl KeyHash {
         (self.0.get() - 1) as i32
     }
 }
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct Entry {
     pub key: Value,
     pub value: Value,
     hash: KeyHash,
     next: Option<Slot>,
 }
+/// What a slot of a table has: an entry, or the slot that was free before it
+/// if it is free.
+#[derive(Clone, Copy, Debug)]
+enum Seat {
+    Taken(Entry),
+    Free(Option<Slot>),
+}
+impl Seat {
+    #[inline]
+    fn entry(&self) -> Option<&Entry> {
+        match self {
+            Self::Taken(entry) => Some(entry),
+            Self::Free(_) => None,
+        }
+    }
+    #[inline]
+    fn entry_mut(&mut self) -> Option<&mut Entry> {
+        match self {
+            Self::Taken(entry) => Some(entry),
+            Self::Free(_) => None,
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Table {
-    entries: Vec<Option<Entry>>,
+    slots: Vec<Seat>,
     buckets: Box<[Option<Slot>]>,
-    /// Free entries, if there ever were any. An object is to fit in a cache
-    /// line.
-    #[allow(clippy::box_collection)]
-    free: Option<Box<Vec<usize>>>,
+    /// The slot that became free last, and how many are free.
+    free: Option<Slot>,
+    vacant: u32,
     pub version: u32,
     /// `HASHED`, or what says which bucket is a key's own (see `places`).
     first: u16,
@@ -390,10 +412,10 @@ impl Heap {
         Ok(TableSnapshotV1 {
             format_version: 1,
             entries: table
-                .entries
+                .slots
                 .iter()
-                .map(|e| {
-                    e.as_ref().map(|e| TableEntryV1 {
+                .map(|seat| {
+                    seat.entry().map(|e| TableEntryV1 {
                         key: e.key,
                         value: e.value,
                         hash: e.hash.get(),
@@ -402,7 +424,7 @@ impl Heap {
                 })
                 .collect(),
             buckets: table.buckets.iter().map(|b| b.map(Slot::index)).collect(),
-            free: table.free.as_deref().cloned().unwrap_or_default(),
+            free: table.free_slots(),
             count: table.count(),
             version: table.version,
             is_set: table.is_set,
@@ -466,25 +488,32 @@ impl Heap {
         else {
             return Err(invalid());
         };
+        let mut slots: Vec<_> = state
+            .entries
+            .into_iter()
+            .map(|e| match e {
+                Some(e) => Seat::Taken(Entry {
+                    key: e.key,
+                    value: e.value,
+                    hash: KeyHash::new(e.hash),
+                    next: e.next.map(Slot::new),
+                }),
+                None => Seat::Free(None),
+            })
+            .collect();
+        let mut free = None;
+        for &index in &state.free {
+            slots[index] = Seat::Free(free.replace(Slot::new(index)));
+        }
         *destination = Table {
-            entries: state
-                .entries
-                .into_iter()
-                .map(|e| {
-                    e.map(|e| Entry {
-                        key: e.key,
-                        value: e.value,
-                        hash: KeyHash::new(e.hash),
-                        next: e.next.map(Slot::new),
-                    })
-                })
-                .collect(),
+            slots,
             buckets: state
                 .buckets
                 .into_iter()
                 .map(|b| b.map(Slot::new))
                 .collect(),
-            free: (!state.free.is_empty()).then(|| Box::new(state.free)),
+            free,
+            vacant: state.free.len() as u32,
             version: state.version,
             first: places::HASHED,
             width: 0,
@@ -756,7 +785,7 @@ impl Split {
 
 // An object is no more than a cache line, and an entry of a table is small.
 const _: () = assert!(size_of::<Option<HeapObject>>() == 64);
-const _: () = assert!(size_of::<Option<Entry>>() == 24);
+const _: () = assert!(size_of::<Seat>() == 24);
 
 /// Whether a slot holds an object, and whether that has memory of its own. A
 /// dead object that has none stays where it is until the slot is used again.
@@ -765,6 +794,18 @@ enum Room {
     Free,
     Plain,
     Owner,
+}
+#[inline(always)]
+fn room(object: &HeapObject) -> Room {
+    match object {
+        HeapObject::Owned(
+            Object::List(Items::Few(_))
+            | Object::Tuple(Elements::Pair(_) | Elements::Few(_))
+            | Object::Range(_)
+            | Object::Drone(_),
+        ) => Room::Plain,
+        _ => Room::Owner,
+    }
 }
 
 #[derive(Default, Debug)]
@@ -930,20 +971,21 @@ impl Sharing {
     }
     /// Marks an object and everything that reaches it as `TOUCHED`.
     fn touch(&mut self, object: ObjId) {
-        let mut pending = vec![object];
-        while let Some(object) = pending.pop() {
+        // Mostly nothing holds it.
+        let (mut next, mut pending) = (Some(object), vec![]);
+        while let Some(object) = next {
             let mark = &mut self.marks[object.0 as usize];
-            if *mark & TOUCHED != 0 {
-                continue;
+            if *mark & TOUCHED == 0 {
+                *mark |= TOUCHED;
+                let holders = self.holders[object.0 as usize];
+                pending.extend(holders.iter().filter(|holder| **holder != NOBODY));
+                if *mark & HELD != 0
+                    && let Some(more) = self.more.get(&object)
+                {
+                    pending.extend(more);
+                }
             }
-            *mark |= TOUCHED;
-            let holders = self.holders[object.0 as usize];
-            pending.extend(holders.iter().filter(|holder| **holder != NOBODY));
-            if *mark & HELD != 0
-                && let Some(more) = self.more.get(&object)
-            {
-                pending.extend(more);
-            }
+            next = pending.pop();
         }
     }
     /// Notes a write. True when the writer needs its own version.
@@ -1053,17 +1095,13 @@ impl Heap {
     }
     fn alloc_slot(&mut self, object: HeapObject) -> Value {
         self.allocations_since_collection += 1;
-        let slot = match &object {
-            HeapObject::Owned(
-                Object::List(Items::Few(_))
-                | Object::Tuple(Elements::Pair(_) | Elements::Few(_))
-                | Object::Range(_)
-                | Object::Drone(_),
-            ) => Room::Plain,
-            _ => Room::Owner,
-        };
+        let slot = room(&object);
         let id = if let Some(id) = self.free_objects.pop() {
-            self.objects[id.0 as usize] = Some(object);
+            // Nothing to drop: what is still there has no memory of its own.
+            // Asking it would mean to wait for a slot that is seldom at hand.
+            let dead = self.objects[id.0 as usize].replace(object);
+            debug_assert!(dead.as_ref().is_none_or(|dead| room(dead) == Room::Plain));
+            std::mem::forget(dead);
             self.slots[id.0 as usize] = slot;
             id
         } else {
@@ -1196,6 +1234,7 @@ impl Heap {
         sharing.ban(index);
         sharing.touch(ObjId(index as u32));
         sharing.marks[index] &= !(LEAF | BARE);
+        self.slots[index] = Room::Owner;
         self.allocations_since_collection += 1;
         let (space, slot) = (self.space, &mut self.objects[index]);
         let base = match slot.take().expect("live value") {
@@ -1277,16 +1316,19 @@ impl Heap {
         self.allocations_since_collection += 1;
     }
     pub fn new_store(&mut self) -> StoreId {
+        self.add_store(Namespace::default())
+    }
+    fn add_store(&mut self, store: Namespace) -> StoreId {
         self.allocations_since_collection += 1;
         if let Some(id) = self.free_stores.pop() {
             self.store_generations[id.0 as usize] = self.store_generations[id.0 as usize]
                 .checked_add(1)
                 .expect("store identity exhausted");
-            self.stores[id.0 as usize] = Some(Namespace::default());
+            self.stores[id.0 as usize] = Some(store);
             id
         } else {
             let id = StoreId(self.stores.len() as u32);
-            self.stores.push(Some(Namespace::default()));
+            self.stores.push(Some(store));
             self.store_generations.push(0);
             id
         }
@@ -1402,10 +1444,7 @@ impl Heap {
     }
     /// A new store with the same fields as `template`.
     pub(crate) fn new_store_like(&mut self, template: StoreId) -> StoreId {
-        let namespace = self.store(template).clone();
-        let id = self.new_store();
-        self.stores[id.0 as usize] = Some(namespace);
-        id
+        self.add_store(self.store(template).clone())
     }
     pub fn store_set_symbol(&mut self, id: StoreId, symbol: u32, value: Value, is_static: bool) {
         let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
@@ -1701,7 +1740,7 @@ impl Heap {
                     if a.count() != b.count() {
                         return Ok(false);
                     }
-                    for entry in a.entries.iter().flatten() {
+                    for entry in a.entries() {
                         let Some(other) = self.table_slot(right, entry.key)? else {
                             return Ok(false);
                         };
@@ -1709,8 +1748,8 @@ impl Heap {
                             .table_slot(left, entry.key)?
                             .ok_or_else(|| ValueError::new("KeyNotFoundException"))?;
                         if !self.py_equals(
-                            a.entries[own].as_ref().unwrap().value,
-                            b.entries[other].as_ref().unwrap().value,
+                            a.entry(own).unwrap().value,
+                            b.entry(other).unwrap().value,
                             steps,
                         )? {
                             return Ok(false);
@@ -1725,7 +1764,7 @@ impl Heap {
                     if a.count() != b.count() {
                         return Ok(false);
                     }
-                    for entry in a.entries.iter().flatten() {
+                    for entry in a.entries() {
                         if self.table_slot(right, entry.key)?.is_none() {
                             return Ok(false);
                         }
@@ -2024,7 +2063,7 @@ impl Heap {
                 }
             }
             Some(Object::Dict(table) | Object::Set(table)) => {
-                for entry in table.entries.iter().flatten() {
+                for entry in table.entries() {
                     total = total
                         .checked_add(self.size(entry.key)?)
                         .ok_or_else(|| ValueError::new("OverflowException"))?;

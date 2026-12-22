@@ -90,7 +90,7 @@ impl Heap {
                     }
                     Object::Dict(table) | Object::Set(table) => {
                         let mut children = vec![];
-                        for entry in table.entries.iter().flatten() {
+                        for entry in table.entries() {
                             let key = self.graph_at(entry.key, seen)?;
                             children.push(if table.is_set {
                                 key
@@ -200,7 +200,7 @@ impl Heap {
                     }
                     let mut output = vec![123];
                     let mut first = true;
-                    for entry in table.entries.iter().flatten() {
+                    for entry in table.entries() {
                         if !first {
                             output.push(44);
                         }

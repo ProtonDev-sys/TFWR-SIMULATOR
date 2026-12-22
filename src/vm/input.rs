@@ -234,11 +234,7 @@ impl<'a, H: Host> Decoder<'a, '_, H> {
                     .iter()
                     .map(|item| self.build(item, depth + 1))
                     .collect::<Result<Vec<_>>>()?;
-                match self.heap.get_mut(value).unwrap() {
-                    Object::List(elements) => *elements = values.into(),
-                    Object::Tuple(elements) => *elements = values.into(),
-                    _ => unreachable!(),
-                }
+                self.heap.set_elements(value, values.into());
             }
             "set" => {
                 for item in items(map, "items")? {
