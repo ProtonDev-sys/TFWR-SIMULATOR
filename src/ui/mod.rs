@@ -23,11 +23,15 @@ use tfwr_sim::{assets::Catalogue, run};
 
 const PAGE: &str = include_str!("index.html");
 const MAX_BODY: usize = 16 << 20;
-/// The pasted script's module name, as shown in error locations.
-const ENTRY: &str = "main";
+/// How much of a seed's output the page gets.
+const MAX_LINES: usize = 2000;
+const MAX_OUTPUT: usize = 200_000;
 /// Each seed stops after this much simulated time, so a script that never
 /// reaches the goal cannot run forever. Every route takes well under it.
 const TIME_LIMIT_NS: i64 = 4 * 3600 * 1_000_000_000;
+/// Each seed also stops after about this many lines of output, which would
+/// take up all memory.
+const MOST_LINES: usize = 1_000_000;
 
 struct Server {
     host: String,
@@ -40,10 +44,12 @@ struct Server {
 }
 
 struct Job {
+    /// The script that runs.
+    entry: String,
     total: u32,
     began: Instant,
     rows: Mutex<Vec<Value>>,
-    stop: AtomicBool,
+    stop: Arc<AtomicBool>,
     finished: Mutex<Option<f64>>,
 }
 
@@ -256,7 +262,17 @@ impl Server {
     /// leaderboard, on every logical CPU.
     fn start(&self, body: &[u8]) -> Result<Value, String> {
         let options: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
-        let code = options["code"].as_str().ok_or("missing script")?;
+        let entry = options["entry"].as_str().ok_or("missing script")?;
+        let sources = options["files"]
+            .as_array()
+            .ok_or("missing script")?
+            .iter()
+            .map(|file| {
+                let text = |key: &str| file[key].as_str().map(str::to_owned);
+                Some((text("name")?, text("code")?))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("invalid script")?;
         let (leaderboard, mining) = self
             .leaderboards
             .iter()
@@ -280,23 +296,32 @@ impl Server {
                 simulation: None,
                 seed,
                 mining: *mining,
-                maximum: Some(TIME_LIMIT_NS),
+                maximum: None,
             },
-            ENTRY,
-            vec![(ENTRY.to_owned(), code.to_owned())],
+            entry,
+            sources,
         )?;
-        let prepared = match run::Prepared::prepare_value(Arc::clone(&self.catalogue), &request)? {
-            run::Preparation::Ready(prepared) => prepared,
-            run::Preparation::ParseError(report) => {
-                return Ok(json!({"parse_error": describe(&report)}));
-            }
-        };
+        let mut prepared =
+            match run::Prepared::prepare_value(Arc::clone(&self.catalogue), &request)? {
+                run::Preparation::Ready(prepared) => prepared,
+                run::Preparation::ParseError(report) => {
+                    return Ok(json!({"parse_error": describe(&report, entry)}));
+                }
+            };
+        let stop = Arc::new(AtomicBool::new(false));
+        prepared.set_patience(run::Patience {
+            stop: Arc::clone(&stop),
+            time_ns: TIME_LIMIT_NS,
+            lines: MOST_LINES,
+            reported: MAX_LINES + 1,
+        });
         let workers = run::worker_count(usize::MAX, count);
         let job = Arc::new(Job {
+            entry: entry.to_owned(),
             total: count,
             began: Instant::now(),
             rows: Mutex::new(Vec::with_capacity(count as usize)),
-            stop: AtomicBool::new(false),
+            stop,
             finished: Mutex::new(None),
         });
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -328,7 +353,15 @@ impl Server {
                     let row = row.unwrap_or_else(|error| {
                         json!({"seed": seed, "status": "engine_error", "error": {"key": error}})
                     });
-                    job.rows.lock().unwrap().push(compact(&row));
+                    if row["status"] == "simulation_limit" && job.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    let mut brief = compact(&row, &job.entry);
+                    // One seed's output is enough to see what a script prints.
+                    if seed == prepared.seed() {
+                        brief["output"] = Value::from(printed(&row));
+                    }
+                    job.rows.lock().unwrap().push(brief);
                 },
             );
             *job.finished.lock().unwrap() = Some(job.began.elapsed().as_secs_f64());
@@ -356,21 +389,39 @@ impl Server {
 
 /// One seed's result as the page needs it: its simulated time when it met the
 /// goal, otherwise why it failed.
-fn compact(row: &Value) -> Value {
+fn compact(row: &Value, entry: &str) -> Value {
     let passed = run::passed(row, true);
     json!({
         "seed": row["seed"],
         "ns": if passed { row["simulated_ns"].clone() } else { Value::Null },
-        "reason": if passed { Value::Null } else { Value::from(describe(row)) },
+        "reason": if passed { Value::Null } else { Value::from(describe(row, entry)) },
     })
+}
+
+/// What a seed printed, up to a limit.
+fn printed(row: &Value) -> String {
+    let lines = row["output"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut text = String::new();
+    for (index, line) in lines.iter().filter_map(Value::as_str).enumerate() {
+        if index == MAX_LINES || text.len() + line.len() > MAX_OUTPUT {
+            text.push('…');
+            break;
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
 }
 
 /// Why a seed failed or the script did not parse, in words: an error key such
 /// as `error_division_by_zero` becomes "Division by zero on line 3".
-fn describe(row: &Value) -> String {
+fn describe(row: &Value, entry: &str) -> String {
     let error = &row["error"];
     let Some(key) = error["key"].as_str() else {
         if row["status"] == "simulation_limit" {
+            if row["simulated_ns"].as_i64() < Some(TIME_LIMIT_NS) {
+                return "Printed over a million lines without reaching the goal".into();
+            }
             return format!(
                 "Did not reach the goal within {} hours",
                 TIME_LIMIT_NS / 3_600_000_000_000
@@ -393,7 +444,7 @@ fn describe(row: &Value) -> String {
         .as_u64()
         .or_else(|| location["line"].as_u64());
     match (location["module"].as_str(), line) {
-        (Some(module), Some(line)) if module != ENTRY => {
+        (Some(module), Some(line)) if module != entry => {
             format!("{text} ({module}.py, line {line})")
         }
         (_, Some(line)) => format!("{text} on line {line}"),
@@ -494,7 +545,7 @@ fn decode(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, integer};
+    use super::{MAX_LINES, decode, integer, printed};
     use serde_json::json;
 
     #[test]
@@ -503,6 +554,15 @@ mod tests {
         assert_eq!(decode("a+b%"), "a b%");
         assert_eq!(decode("%zz"), "%zz");
         assert_eq!(decode("%E2%9C%93"), "\u{2713}");
+    }
+
+    #[test]
+    fn shortens_long_output() {
+        assert_eq!(printed(&json!({"output": ["a", "b"]})), "a\nb\n");
+        assert_eq!(printed(&json!({"output": null})), "");
+        let long = printed(&json!({"output": vec!["a"; MAX_LINES + 1]}));
+        assert_eq!(long.lines().count(), MAX_LINES + 1);
+        assert!(long.ends_with('…'));
     }
 
     #[test]

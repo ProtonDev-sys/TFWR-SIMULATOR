@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>TFWR Simulator</title>
+<link rel="icon" href="data:,">
 <style>
 :root {
   color-scheme: light dark;
@@ -51,6 +52,12 @@ h1 { font-size: 18px; font-weight: 600; margin: 0; }
   font-weight: 500;
 }
 .link-btn:hover { color: var(--text); }
+.tabs { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 8px; }
+.tab { display: inline-flex; align-items: center; background: var(--surface); border: 1px solid var(--border); border-radius: 6px; font-size: 13px; }
+.tab.open { border-color: var(--accent); }
+.tab button { background: none; border: 0; font: inherit; color: var(--muted); cursor: pointer; padding: 4px 4px 4px 10px; }
+.tab button + button { padding: 4px 8px 4px 2px; }
+.tab.open button:first-child, .tab button:hover { color: var(--text); }
 textarea {
   width: 100%;
   height: 50vh;
@@ -111,25 +118,40 @@ details.more summary:hover { color: var(--text); }
 .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin: 14px 0; }
 @media (max-width: 600px) { .stats { grid-template-columns: repeat(2, 1fr); } }
 .stat { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }
-.stat span { display: block; color: var(--muted); font-size: 13px; }
+.stat span span { display: inline; }
+.stat > span { display: block; color: var(--muted); font-size: 13px; }
 .stat b { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
 ul { margin: 8px 0 0; padding-left: 20px; }
 li { margin: 4px 0; }
 .seeds { color: var(--muted); }
+#output { margin: 14px 0; }
+#output summary { cursor: pointer; width: fit-content; }
+#output pre {
+  max-height: 40vh;
+  overflow: auto;
+  margin: 8px 0 0;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  font: 13px/1.5 ui-monospace, "Cascadia Mono", Consolas, monospace;
+  white-space: pre-wrap;
+}
 [hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
   <header>
-    <h1>TFWR Simulator</h1>
+    <h1 id="title">TFWR Simulator</h1>
     <div class="sub-actions">
-      <button id="open-btn" class="link-btn" type="button" title="Load a .py script file">Open .py</button>
-      <input id="file" type="file" accept=".py,.txt" hidden>
+      <button id="open-btn" class="link-btn" type="button" title="Open one or more .py files. Scripts can import each other.">Open files</button>
+      <input id="file" type="file" accept=".py,.txt" multiple hidden>
     </div>
   </header>
+  <div class="tabs" id="tabs" hidden></div>
   <textarea id="code" spellcheck="false" autocomplete="off" aria-label="Script"
-    placeholder="Paste your script here or drop a .py file"></textarea>
+    placeholder="Paste your script here, or drop your .py files or save folder"></textarea>
   <div class="controls">
     <label>Leaderboard <select id="board"></select></label>
     <label>Seeds <input id="count" type="number" min="1" value="100"></label>
@@ -140,7 +162,7 @@ li { margin: 4px 0; }
     <summary>Options</summary>
     <div class="more-row">
       <label>Start seed <input id="seed" type="number" value="1"></label>
-      <label class="check"><input id="repeatable" type="checkbox"> Repeatable worlds</label>
+      <label class="check" title="The same seed always gives the same world, to compare two versions of a script."><input id="repeatable" type="checkbox"> Repeatable worlds</label>
     </div>
   </details>
   <div class="bar" id="bar" hidden><div></div></div>
@@ -152,13 +174,17 @@ li { margin: 4px 0; }
     <div class="stats">
       <div class="stat"><span>Mean</span><b id="mean"></b></div>
       <div class="stat"><span>Median</span><b id="median"></b></div>
-      <div class="stat"><span>Best</span><b id="best"></b></div>
-      <div class="stat"><span>Worst</span><b id="worst"></b></div>
+      <div class="stat"><span>Best<span id="best-seed"></span></span><b id="best"></b></div>
+      <div class="stat"><span>Worst<span id="worst-seed"></span></span><b id="worst"></b></div>
     </div>
     <div id="failures" hidden>
       <strong class="error">Failed seeds</strong>
       <ul id="failure-list"></ul>
     </div>
+    <details id="output" hidden>
+      <summary id="output-title"></summary>
+      <pre id="output-text"></pre>
+    </details>
   </section>
 </main>
 <script>
@@ -166,36 +192,117 @@ li { margin: 4px 0; }
 const $ = (id) => document.getElementById(id);
 const code = $("code"), board = $("board"), count = $("count"), seedInput = $("seed");
 const repeatable = $("repeatable"), runButton = $("run"), copyButton = $("copy"), fileInput = $("file");
+const tabs = $("tabs");
 let run = null;
 let lastSummary = "";
 
-code.value = localStorage.getItem("code") || "";
 count.value = localStorage.getItem("count") || "100";
 seedInput.value = localStorage.getItem("seed") || "1";
 repeatable.checked = localStorage.getItem("repeatable") === "1";
 
-code.addEventListener("input", () => localStorage.setItem("code", code.value));
 count.addEventListener("change", () => localStorage.setItem("count", count.value));
 board.addEventListener("change", () => localStorage.setItem("board", board.value));
 seedInput.addEventListener("change", () => localStorage.setItem("seed", seedInput.value));
 repeatable.addEventListener("change", () => localStorage.setItem("repeatable", repeatable.checked ? "1" : "0"));
 
-function loadFile(file) {
-  if (!file) return;
-  file.text().then((text) => {
-    code.value = text;
-    localStorage.setItem("code", text);
-    setStatus(`Loaded ${file.name}`);
-  }).catch((error) => setStatus(error.message, true));
+// The scripts and the one shown, which is the one that runs. The others are
+// there for it to import. A pasted script is called main.
+let files = [{ name: "main", code: localStorage.getItem("code") || "" }];
+let shown = 0;
+try {
+  const saved = JSON.parse(localStorage.getItem("files"));
+  if (saved?.files.length) ({ files, shown } = saved);
+} catch {}
+if (!files[shown]) shown = 0;
+
+function save() {
+  try {
+    localStorage.setItem("files", JSON.stringify({ files, shown }));
+  } catch {}
+}
+function openTab(index) {
+  shown = index;
+  code.value = files[index].code;
+  tabs.hidden = files.length === 1 && files[0].name === "main";
+  tabs.replaceChildren(...files.map((file, at) => {
+    const tab = document.createElement("span");
+    tab.className = at === shown ? "tab open" : "tab";
+    const name = document.createElement("button");
+    name.type = "button";
+    name.textContent = `${file.name}.py`;
+    name.addEventListener("click", () => openTab(at));
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "×";
+    close.title = `Close ${file.name}.py`;
+    close.setAttribute("aria-label", close.title);
+    close.addEventListener("click", () => {
+      files.splice(at, 1);
+      if (!files.length) files.push({ name: "main", code: "" });
+      openTab(Math.min(shown > at ? shown - 1 : shown, files.length - 1));
+    });
+    tab.append(name, close);
+    return tab;
+  }));
+  save();
+}
+code.addEventListener("input", () => { files[shown].code = code.value; save(); });
+openTab(shown);
+
+async function load(list) {
+  const scripts = [...list].filter((file) => /\.(py|txt)$/i.test(file.name) && file.name !== "__builtins__.py");
+  if (!scripts.length) return setStatus("Choose .py files.", true);
+  try {
+    const texts = await Promise.all(scripts.map((file) => file.text()));
+    if (files.length === 1 && files[0].name === "main" && !files[0].code.trim()) files = [];
+    let first = files.length;
+    scripts.forEach((file, index) => {
+      const name = file.name.replace(/\.[^.]*$/, "");
+      const at = files.findIndex((other) => other.name === name);
+      if (at < 0) {
+        files.push({ name, code: texts[index] });
+      } else {
+        files[at].code = texts[index];
+        if (scripts.length === 1) first = at;
+      }
+    });
+    openTab(Math.min(first, files.length - 1));
+    setStatus(scripts.length === 1 ? `Opened ${scripts[0].name}` : `Opened ${scripts.length} files. The one shown is the one that runs.`);
+  } catch (error) {
+    setStatus(error.message, true);
+  }
 }
 $("open-btn").addEventListener("click", () => fileInput.click());
-fileInput.addEventListener("change", () => { loadFile(fileInput.files[0]); fileInput.value = ""; });
+fileInput.addEventListener("change", () => { load([...fileInput.files]); fileInput.value = ""; });
+
+// What was dropped: files, and the files directly inside folders.
+async function dropped(transfer) {
+  const entries = [...transfer.items].map((item) => item.webkitGetAsEntry?.()).filter(Boolean);
+  if (!entries.some((entry) => entry.isDirectory)) return [...transfer.files];
+  const found = [];
+  for (const entry of entries) {
+    let inside = [entry];
+    if (entry.isDirectory) {
+      inside = [];
+      const reader = entry.createReader();
+      for (;;) {
+        const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+        if (!batch.length) break;
+        inside.push(...batch);
+      }
+    }
+    for (const file of inside.filter((item) => item.isFile)) {
+      found.push(await new Promise((resolve, reject) => file.file(resolve, reject)));
+    }
+  }
+  return found.sort((a, b) => a.name.localeCompare(b.name));
+}
 code.addEventListener("dragover", (event) => { event.preventDefault(); code.classList.add("drop"); });
 code.addEventListener("dragleave", () => code.classList.remove("drop"));
 code.addEventListener("drop", (event) => {
   event.preventDefault();
   code.classList.remove("drop");
-  loadFile(event.dataTransfer.files[0]);
+  dropped(event.dataTransfer).then(load).catch((error) => setStatus(error.message, true));
 });
 
 // Tab indents, Shift+Tab dedents.
@@ -266,6 +373,15 @@ function show(rows, done, total, wallSeconds, finished) {
   const goal = rows.length ? ` · ${times.length} reached the goal` : "";
   setStatus(`${progress}${goal} · ${wallSeconds.toFixed(1)} s${rate}`);
   $("results").hidden = rows.length === 0;
+  const seedOf = (ns) => run?.repeatable && times.length > 1 ? ` (seed ${rows.find((row) => row.ns === ns).seed})` : "";
+  $("best-seed").textContent = seedOf(times[0]);
+  $("worst-seed").textContent = seedOf(times[times.length - 1]);
+  const printed = rows.find((row) => row.output);
+  $("output").hidden = !printed;
+  if (printed) {
+    $("output-title").textContent = `Output of seed ${printed.seed}`;
+    if ($("output-text").textContent !== printed.output) $("output-text").textContent = printed.output;
+  }
   copyButton.hidden = !(finished && rows.length > 0);
   const middle = times.length >> 1;
   const median = times.length % 2 ? times[middle] : (times[middle - 1] + times[middle]) / 2;
@@ -308,6 +424,7 @@ copyButton.addEventListener("click", () => {
 async function start() {
   const total = parseInt(count.value, 10);
   const startSeed = parseInt(seedInput.value, 10);
+  const name = files[shown].name;
   if (!code.value.trim()) return setStatus("Paste a script first.", true);
   if (!(total > 0)) return setStatus("The number of seeds must be positive.", true);
   if (!Number.isFinite(startSeed)) return setStatus("Start seed must be an integer.", true);
@@ -315,7 +432,8 @@ async function start() {
   copyButton.hidden = true;
   try {
     const started = await api("/api/runs", {
-      code: code.value,
+      entry: name,
+      files,
       leaderboard: board.value,
       count: total,
       seed: startSeed,
@@ -325,7 +443,7 @@ async function start() {
       $("results").hidden = true;
       return setStatus(started.parse_error, true);
     }
-    const current = run = { id: started.id, rows: [] };
+    const current = run = { id: started.id, rows: [], repeatable: repeatable.checked };
     runButton.disabled = false;
     runButton.textContent = "Stop";
     runButton.className = "primary stop";
@@ -355,6 +473,7 @@ runButton.addEventListener("click", () => {
 });
 
 api("/api/info").then((info) => {
+  $("title").title = `Version ${info.version}`;
   const dlc = new Set(info.mining_leaderboards || []);
   for (const name of info.leaderboards) {
     const label = dlc.has(name) ? `${title(name)} (Mining DLC)` : title(name);
