@@ -538,8 +538,7 @@ impl Engine {
                             }
                             if place >= limit {
                                 self.keys.0[id] = place;
-                                self.rounds.step(drone.event, made - drone.mark);
-                                drone.mark = made;
+                                arrive!(made);
                                 pc = at;
                                 switch!(self.drones[id] = Some(drone));
                             }
@@ -547,12 +546,19 @@ impl Engine {
                         round
                     }};
                 }
+                // Counts the steps up to a request at `$made`. The request may
+                // begin a new power count, so this comes before it.
+                macro_rules! arrive {
+                    ($made:expr) => {{
+                        self.rounds.step(drone.event, $made - drone.mark);
+                        drone.mark = $made;
+                    }};
+                }
                 // Finishes a request made at `$made` in `$round`, which cost
                 // `$cost` operations, `$used` of them with power.
                 macro_rules! served {
                     ($round:expr, $made:expr, $cost:expr, $used:expr) => {{
                         let made: i64 = $made;
-                        self.rounds.step(drone.event, made - drone.mark);
                         self.rounds.request($round, $used);
                         drone.event = $round;
                         ops = made + $cost;
@@ -645,6 +651,7 @@ impl Engine {
                                 self.furthest = self.furthest.max(place);
                                 window[to as usize] = value;
                                 drone.paid = false;
+                                arrive!(made);
                                 let cost = i64::from(index != builtin::GET_TIME);
                                 if cost != 0 {
                                     self.reads.push(place);
@@ -662,6 +669,7 @@ impl Engine {
                                 drone.pending.zeros = u32::from(unit.zeros[at]);
                                 leave!(Request, round);
                             }
+                            arrive!(made);
                             self.world.clock.now = self.time(made);
                             let Reply {
                                 value,

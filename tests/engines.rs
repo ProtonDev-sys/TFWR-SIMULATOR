@@ -733,6 +733,9 @@ impl Script {
         let (many, index) = (self.below(14) + 1, self.below(3) + 1);
         self.line(&format!("for i in range({many}):"));
         self.line(&format!("\tspawn_drone(w{index}, i, 7)"));
+        if self.chance(50) {
+            self.flowers();
+        }
         for _ in 0..self.below(5) + 1 {
             let index = self.below(3) + 1;
             match self.below(4) {
@@ -743,6 +746,41 @@ impl Script {
             }
         }
         self.line("quick_print(get_time(), get_tick_count(), num_drones())");
+    }
+    /// Drones that grow sunflowers: the first power sets the speed and begins
+    /// a new power count.
+    fn flowers(&mut self) {
+        self.line("def flowers(count, way):");
+        self.line("\tfor i in range(count):");
+        self.line("\t\tif get_ground_type() != Grounds.Soil:");
+        self.line("\t\t\ttill()");
+        self.line("\t\tplant(Entities.Sunflower)");
+        self.indent += 2;
+        for _ in 0..self.below(3) {
+            let text = self.pick(&[
+                "use_item(Items.Fertilizer)",
+                "use_item(Items.Water)",
+                "measure()",
+                "move(North)",
+                "move(way)",
+            ]);
+            self.line(&text);
+        }
+        let text = self.pick(&[
+            "while get_entity_type() != None and not can_harvest():",
+            "while get_entity_type() != None and not ready():",
+            "for wait in range(600):",
+        ]);
+        self.line(&text);
+        self.line("\tpass");
+        self.line("harvest()");
+        self.line("move(way)");
+        self.indent -= 2;
+        let (drones, count, way) = (self.below(6), self.below(4) + 1, self.direction());
+        self.line(&format!("for i in range({drones}):"));
+        self.line(&format!("\tspawn_drone(flowers, {count}, {way})"));
+        self.line(&format!("\tmove({way})"));
+        self.line(&format!("flowers({count}, {way})"));
     }
     /// One loop that mostly changes nothing, and what comes after it.
     fn wait(&mut self) {
@@ -890,7 +928,7 @@ fn start(catalogue: &Catalogue, script: &mut Script) -> (Json, Json) {
         "power",
     ] {
         if script.chance(80) {
-            let most = if name == "power" { 6 } else { 100_000 };
+            let most = if name == "power" { 3 } else { 100_000 };
             items.insert(name.into(), json!(script.below(most)));
         }
     }
