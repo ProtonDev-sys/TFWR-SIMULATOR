@@ -36,12 +36,12 @@ pub fn snapshot(world: &World) -> Json {
     let cells=world.cells.iter().enumerate().map(|(index,cell)|{
         let position=world.size.position(index);
         let entity=cell.entity.and_then(|id|world.entity(id)).map(|entity|{
-            let mut value=json!({"name":world.entity_def(entity).name,"orientation":entity.orientation as i32});
+            let mut value=json!({"name":world.entity_def(entity).name,"orientation":world.orientation(entity) as i32});
             if let Some(g)=&entity.growth {value["growth"]=json!({"grown":g.grown,"grow_time":g.grow_time.0,"start":g.grow_start.0,"percent":bits(g.grown_percent),"previous_factor":bits(g.previous_factor),"random_factor":format!("{:08X}",g.random_factor.to_bits()),"weird":g.weird,"goo":g.goo_index});}
             if let Some((def_id,pos))=entity.companion(){value["companion"]=json!([world.def(def_id).name,pos.x,pos.y]);}
             match &entity.kind{
                 Kind::Cactus{number,..}=>value["number"]=json!(number),
-                Kind::Pumpkin{number}=>value["number"]=json!(number.get() as f64),
+                Kind::Pumpkin{..}=>value["number"]=json!(world.pumpkin_number(entity).get() as f64),
                 Kind::Sunflower{number,boost,..}=>{value["number"]=json!(number);value["boost"]=json!(boost);},
                 Kind::Hedge{walls,corner,size}|Kind::Treasure{walls,corner,size,..}=>{value["walls"]=json!(walls);value["corner"]=json!([corner.x,corner.y]);value["maze_size"]=json!(size);},
                 Kind::Apple{next:Some(next)}=>value["next"]=json!([next.x,next.y]),_=>()

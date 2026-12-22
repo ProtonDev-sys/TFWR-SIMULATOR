@@ -20,6 +20,7 @@ use std::{
 mod carve;
 mod companion;
 mod field;
+mod pumpkins;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EntityId {
@@ -443,7 +444,7 @@ pub struct World {
     pub(crate) starting_chunk: i32,
     entities: Vec<Entity>,
     free_entities: Vec<usize>,
-    pumpkin_grid: PumpkinGrid,
+    pumpkins: pumpkins::Pumpkins,
     snakes: Vec<Option<Box<Snake>>>,
     retired: crate::fxhash::FxHashMap<EntityId, (Entity, usize)>,
     unbounded_goal: bool,
@@ -506,273 +507,6 @@ pub(crate) struct CachedIds {
     polyculture_unlock: Option<usize>,
     watering_unlock: Option<usize>,
     fertilizer_unlock: Option<usize>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct PumpkinGrid {
-    n: i32,
-    ids: Vec<Option<EntityId>>,
-    depth: Vec<Option<i32>>,
-    sq: Vec<i32>,
-    groups: Vec<Option<Rectangle>>,
-    overflow_ids: BTreeMap<Position, EntityId>,
-    overflow_groups: BTreeMap<EntityId, Rectangle>,
-}
-
-impl PumpkinGrid {
-    fn reset(&mut self, n: i32) {
-        self.n = n.max(0);
-        let len = (self.n * self.n) as usize;
-        self.ids.clear();
-        self.ids.resize(len, None);
-        self.depth.clear();
-        self.depth.resize(len, None);
-        self.sq.clear();
-        self.sq.resize(len, 0);
-        self.groups.clear();
-        self.groups.resize(len, None);
-        self.overflow_ids.clear();
-        self.overflow_groups.clear();
-    }
-    #[inline]
-    fn in_bounds(&self, p: Position) -> bool {
-        p.x >= 0 && p.y >= 0 && p.x < self.n && p.y < self.n
-    }
-    #[inline]
-    fn index(&self, x: i32, y: i32) -> usize {
-        (x + self.n * y) as usize
-    }
-    #[inline]
-    fn get_id(&self, p: Position) -> Option<EntityId> {
-        if self.in_bounds(p) {
-            self.ids[self.index(p.x, p.y)]
-        } else {
-            self.overflow_ids.get(&p).copied()
-        }
-    }
-    #[inline]
-    fn get_group(&self, p: Position, id: EntityId) -> Option<Rectangle> {
-        if self.in_bounds(p) {
-            let idx = self.index(p.x, p.y);
-            if self.ids[idx] == Some(id) {
-                return self.groups[idx];
-            }
-        }
-        self.overflow_groups.get(&id).copied()
-    }
-    #[inline]
-    fn set_group(&mut self, p: Position, id: EntityId, rect: Rectangle) {
-        if self.in_bounds(p) {
-            let idx = self.index(p.x, p.y);
-            if self.ids[idx] == Some(id) {
-                self.groups[idx] = Some(rect);
-                return;
-            }
-        }
-        self.overflow_groups.insert(id, rect);
-    }
-    #[inline]
-    fn cell_sq(&self, x: i32, y: i32) -> i32 {
-        let n = self.n;
-        let idx = (x + n * y) as usize;
-        let Some(own) = self.depth[idx] else {
-            return 0;
-        };
-        if x + 1 < n && y + 1 < n {
-            let row = n as usize;
-            let same = |other: usize| {
-                if self.depth[other] == Some(own) {
-                    self.sq[other]
-                } else {
-                    0
-                }
-            };
-            1 + same(idx + 1).min(same(idx + row)).min(same(idx + row + 1))
-        } else {
-            1
-        }
-    }
-    /// Insert a pumpkin at `p` and incrementally update `sq`. Returns the
-    /// largest side of any same-depth square containing `p`.
-    fn insert(&mut self, p: Position, id: EntityId, depth: i32) -> i32 {
-        if !self.in_bounds(p) {
-            self.overflow_ids.insert(p, id);
-            return 1;
-        }
-        let idx = self.index(p.x, p.y);
-        self.ids[idx] = Some(id);
-        self.depth[idx] = Some(depth);
-        let sq_here = self.cell_sq(p.x, p.y);
-        self.sq[idx] = sq_here;
-        let mut max_containing = sq_here;
-        let mut prev_min_x = p.x;
-        let mut prev_max_x = p.x;
-        // Row p.y to the left of p.x.
-        let mut right_changed = true;
-        for x in (0..p.x).rev() {
-            if !right_changed {
-                break;
-            }
-            let i = self.index(x, p.y);
-            let new_sq = self.cell_sq(x, p.y);
-            if new_sq != self.sq[i] {
-                self.sq[i] = new_sq;
-                prev_min_x = x;
-                if x + new_sq > p.x {
-                    max_containing = max_containing.max(new_sq);
-                }
-            } else {
-                right_changed = false;
-            }
-        }
-        // Rows above p.y (smaller y).
-        for y in (0..p.y).rev() {
-            let mut cur_min_x = i32::MAX;
-            let mut cur_max_x = i32::MIN;
-            let mut right_changed = false;
-            for x in (0..=prev_max_x).rev() {
-                if x + 1 < prev_min_x && !right_changed {
-                    break;
-                }
-                let i = self.index(x, y);
-                let new_sq = self.cell_sq(x, y);
-                if new_sq != self.sq[i] {
-                    self.sq[i] = new_sq;
-                    cur_min_x = cur_min_x.min(x);
-                    cur_max_x = cur_max_x.max(x);
-                    right_changed = true;
-                    if x + new_sq > p.x && y + new_sq > p.y {
-                        max_containing = max_containing.max(new_sq);
-                    }
-                } else {
-                    right_changed = false;
-                }
-            }
-            if cur_max_x < cur_min_x {
-                break;
-            }
-            prev_min_x = cur_min_x;
-            prev_max_x = cur_max_x;
-        }
-        max_containing
-    }
-    fn remove_rect(&mut self, rect: Rectangle) {
-        let mut any_in = false;
-        for p in rect.positions() {
-            if self.in_bounds(p) {
-                let idx = self.index(p.x, p.y);
-                if let Some(member) = self.ids[idx].take() {
-                    self.overflow_groups.remove(&member);
-                }
-                self.groups[idx] = None;
-                self.depth[idx] = None;
-                self.sq[idx] = 0;
-                any_in = true;
-            } else if let Some(member) = self.overflow_ids.remove(&p) {
-                self.overflow_groups.remove(&member);
-            }
-        }
-        if !any_in || self.n <= 0 {
-            return;
-        }
-        let x0 = rect.minimum.x.max(0);
-        let x1 = (rect.minimum.x + rect.size).min(self.n - 1);
-        let y0 = rect.minimum.y.max(0);
-        let y1 = (rect.minimum.y + rect.size).min(self.n - 1);
-        if x0 > x1 || y0 > y1 {
-            return;
-        }
-        let mut prev_min_x = i32::MAX;
-        let mut prev_max_x = i32::MIN;
-        for y in (0..=y1).rev() {
-            let in_rect_y = y >= y0;
-            let start_x = if in_rect_y {
-                prev_max_x.max(x1)
-            } else {
-                prev_max_x
-            };
-            let min_active = if in_rect_y {
-                prev_min_x.min(x0)
-            } else {
-                prev_min_x
-            };
-            if start_x < 0 {
-                break;
-            }
-            let mut cur_min_x = i32::MAX;
-            let mut cur_max_x = i32::MIN;
-            let mut right_changed = false;
-            for x in (0..=start_x).rev() {
-                if in_rect_y && x >= x0 && x <= x1 {
-                    cur_min_x = cur_min_x.min(x);
-                    cur_max_x = cur_max_x.max(x);
-                    right_changed = true;
-                    continue;
-                }
-                if x + 1 < min_active && !right_changed {
-                    break;
-                }
-                let i = self.index(x, y);
-                let new_sq = self.cell_sq(x, y);
-                if new_sq != self.sq[i] {
-                    self.sq[i] = new_sq;
-                    cur_min_x = cur_min_x.min(x);
-                    cur_max_x = cur_max_x.max(x);
-                    right_changed = true;
-                } else {
-                    right_changed = false;
-                }
-            }
-            if cur_max_x < cur_min_x {
-                break;
-            }
-            prev_min_x = cur_min_x;
-            prev_max_x = cur_max_x;
-        }
-    }
-    /// Perimeter-only overlap test: an existing axis-aligned square `old`
-    /// overlaps `rect` without being contained in `rect` iff at least one
-    /// boundary cell of `rect` belongs to such an `old`.
-    #[inline]
-    fn overlaps(&self, rect: Rectangle) -> bool {
-        let x0 = rect.minimum.x;
-        let y0 = rect.minimum.y;
-        let x1 = x0 + rect.size;
-        let y1 = y0 + rect.size;
-        let check = |x: i32, y: i32| {
-            let old = if x >= 0 && y >= 0 && x < self.n && y < self.n {
-                self.groups[(x + self.n * y) as usize]
-            } else {
-                self.overflow_ids
-                    .get(&Position::new(x, y))
-                    .and_then(|id| self.overflow_groups.get(id).copied())
-            };
-            old.is_some_and(|old| {
-                old.minimum.x < x0
-                    || old.minimum.y < y0
-                    || old.minimum.x + old.size > x1
-                    || old.minimum.y + old.size > y1
-            })
-        };
-        for x in x0..=x1 {
-            if check(x, y0) {
-                return true;
-            }
-        }
-        if y1 > y0 {
-            for x in x0..=x1 {
-                if check(x, y1) {
-                    return true;
-                }
-            }
-            for y in (y0 + 1)..y1 {
-                if check(x0, y) || (x1 > x0 && check(x1, y)) {
-                    return true;
-                }
-            }
-        }
-        false
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -890,38 +624,6 @@ impl Rectangle {
             (self.minimum.y..=self.minimum.y + self.size).map(move |y| Position::new(x, y))
         })
     }
-}
-
-/// For each cell of an n-by-n board (row-major, `x + n * y`), the side of the
-/// largest square whose top-left corner is that cell and whose cells all hold
-/// pumpkins of one depth, plus the largest such side (at least 1).
-#[cfg(test)]
-fn pumpkin_squares<T: Copy + PartialEq>(depth: &[Option<T>], n: i32) -> (Vec<i32>, i32) {
-    let mut squares = vec![0_i32; depth.len()];
-    let mut largest = 1;
-    let row = n.max(0) as usize;
-    for y in (0..n).rev() {
-        for x in (0..n).rev() {
-            let index = (x + n * y) as usize;
-            let Some(own) = depth[index] else { continue };
-            squares[index] = if x + 1 < n && y + 1 < n {
-                let same = |other: usize| {
-                    if depth[other] == Some(own) {
-                        squares[other]
-                    } else {
-                        0
-                    }
-                };
-                1 + same(index + 1)
-                    .min(same(index + row))
-                    .min(same(index + row + 1))
-            } else {
-                1
-            };
-            largest = largest.max(squares[index]);
-        }
-    }
-    (squares, largest)
 }
 
 fn stream_error(error: impl std::fmt::Display) -> Error {
@@ -1065,7 +767,7 @@ impl World {
             Action::Clear => {
                 self.remove_spawned_drones()?;
                 self.count_non_zero_depths();
-                self.pumpkin_grid.reset(self.size.height);
+                self.pumpkins.reset(self.size.height);
                 self.clear_grid()?;
                 self.reset_drone(0)?;
                 clear_spawned = true;
@@ -2924,161 +2626,6 @@ impl World {
         }
         Ok(())
     }
-    /// Groups a newly grown pumpkin into the largest square that contains it.
-    ///
-    /// The game sweeps an n-by-n DP once per possible square size and then
-    /// scans every cell in row-major order. This computes the same table with
-    /// the equivalent single-pass recurrence (largest same-depth square whose
-    /// top-left corner is each cell) and scans only the cells whose square can
-    /// contain the new pumpkin, in the same order, so the selection is identical.
-    fn add_pumpkin(&mut self, id: EntityId) -> Result<()> {
-        let (position, depth) = {
-            let entity = self
-                .entity(id)
-                .ok_or_else(|| Error("stale_entity".into()))?;
-            (entity.position, entity.depth)
-        };
-        let n = self.size.height;
-        if self.pumpkin_grid.n != n {
-            self.pumpkin_grid.reset(n);
-        }
-        let largest = self.pumpkin_grid.insert(position, id, depth);
-        let mut selected = Rectangle {
-            minimum: position,
-            size: 0,
-        };
-        let mut side = largest;
-        'search: while side > 1 {
-            let reach = side - 1;
-            for y in (position.y - reach).max(0)..=position.y.min(n - 1) {
-                for x in (position.x - reach).max(0)..=position.x.min(n - 1) {
-                    let rect = Rectangle {
-                        minimum: Position::new(x, y),
-                        size: reach,
-                    };
-                    if self.pumpkin_grid.sq[(x + n * y) as usize] >= side
-                        && !self.pumpkin_grid.overlaps(rect)
-                    {
-                        selected = rect;
-                        break 'search;
-                    }
-                }
-            }
-            side -= 1;
-        }
-        let first = selected.positions().next().unwrap();
-        let first_id = self
-            .pumpkin_grid
-            .get_id(first)
-            .ok_or_else(|| Error("missing_pumpkin_group".into()))?;
-        let number = match self.entity(first_id).unwrap().kind {
-            Kind::Pumpkin { number } => number,
-            _ => return Err(Error("invalid_pumpkin_group".into())),
-        };
-        for p in selected.positions() {
-            let id = self
-                .pumpkin_grid
-                .get_id(p)
-                .ok_or_else(|| Error("missing_pumpkin_group".into()))?;
-            self.pumpkin_grid.set_group(p, id, selected);
-            if let Some(entity) = self.entity_mut(id) {
-                entity.kind = Kind::Pumpkin { number };
-                let [n, e, s, w] = [
-                    p.y < selected.minimum.y + selected.size,
-                    p.x < selected.minimum.x + selected.size,
-                    p.y > selected.minimum.y,
-                    p.x > selected.minimum.x,
-                ];
-                entity.orientation = match [n, e, s, w].into_iter().filter(|v| *v).count() {
-                    3 => {
-                        if !n {
-                            Direction::South
-                        } else if !w {
-                            Direction::East
-                        } else if s {
-                            Direction::West
-                        } else {
-                            Direction::North
-                        }
-                    }
-                    2 => {
-                        if n && s {
-                            Direction::North
-                        } else if e && w {
-                            Direction::East
-                        } else if !n {
-                            if !w {
-                                Direction::East
-                            } else {
-                                Direction::South
-                            }
-                        } else if w {
-                            Direction::West
-                        } else {
-                            Direction::North
-                        }
-                    }
-                    1 => {
-                        if n {
-                            Direction::North
-                        } else if w {
-                            Direction::West
-                        } else if !s {
-                            Direction::East
-                        } else {
-                            Direction::South
-                        }
-                    }
-                    _ => Direction::North,
-                };
-            }
-        }
-        Ok(())
-    }
-    pub(crate) fn pumpkin_mesh(&self, entity: &Entity) -> i32 {
-        let Some(group) = self.pumpkin_grid.get_group(entity.position, entity.id) else {
-            return 0;
-        };
-        let p = entity.position;
-        let maximum = Position::new(group.minimum.x + group.size, group.minimum.y + group.size);
-        let horizontal = i32::from(p.x > group.minimum.x) + i32::from(p.x < maximum.x);
-        let vertical = i32::from(p.y > group.minimum.y) + i32::from(p.y < maximum.y);
-        let mesh = match horizontal + vertical {
-            4 => 5,
-            3 => 4,
-            2 if horizontal == 1 => 3,
-            count => count,
-        };
-        if mesh != 0 && p == Position::new((maximum.x + 1) / 2, (maximum.y + 1) / 2) {
-            mesh + 5
-        } else {
-            mesh
-        }
-    }
-
-    fn remove_pumpkin_group(&mut self, id: EntityId, position: Position) -> Result<(i32, i32)> {
-        let Some(rect) = self.pumpkin_grid.get_group(position, id) else {
-            self.remove_entity(position, true)?;
-            return Ok((0, 0));
-        };
-        self.pumpkin_grid.remove_rect(rect);
-        let mut weird = 0;
-        for p in rect.positions() {
-            if self
-                .at(p)
-                .entity
-                .and_then(|id| self.entity(id))
-                .is_some_and(|e| {
-                    matches!(e.kind, Kind::Pumpkin { .. })
-                        && e.growth.as_ref().is_some_and(|g| g.weird)
-                })
-            {
-                weird += 1;
-            }
-            self.remove_entity(p, true)?;
-        }
-        Ok((rect.size + 1, weird))
-    }
     fn remove_maze(&mut self, corner: Position, size: i32) -> Result<()> {
         for x in corner.x..corner.x + size {
             for y in corner.y..corner.y + size {
@@ -3806,7 +3353,7 @@ impl World {
             Kind::Cactus { number, .. } | Kind::Sunflower { number, .. } => {
                 Value::Number(number as f64)
             }
-            Kind::Pumpkin { number } => Value::Number(number.get() as f64),
+            Kind::Pumpkin { .. } => Value::Number(self.pumpkin_number(entity).get() as f64),
             Kind::Treasure { .. } => Value::Position(position),
             Kind::Hedge { corner, size, .. } => {
                 let is_treasure = |p: Position| {
@@ -4004,7 +3551,7 @@ impl World {
             starting_chunk: config.starting_chunk,
             entities: vec![],
             free_entities: vec![],
-            pumpkin_grid: PumpkinGrid::default(),
+            pumpkins: pumpkins::Pumpkins::default(),
             snakes: vec![],
             retired: Default::default(),
             unbounded_goal: false,
@@ -4525,7 +4072,7 @@ impl World {
         self.snake_cells.clear();
         self.snake_cells.resize(self.cells.len().div_ceil(64), 0);
         self.wet_cells = self.cells.iter().filter(|c| c.water != 0.0).count();
-        self.pumpkin_grid.reset(self.size.height);
+        self.pumpkins.reset(self.size.height);
         self.clear_grid()
     }
     pub(crate) fn clear_grid(&mut self) -> Result<()> {
@@ -4796,180 +4343,6 @@ impl World {
         self.remove_spawned_drones()?;
         self.clock.paused = false;
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod pumpkin_tests {
-    use super::pumpkin_squares;
-
-    /// The game's original multi-pass sweep, kept verbatim as the reference.
-    fn sweep(depth: &[Option<i32>], n: i32) -> (Vec<i32>, i32) {
-        let mut dp: Vec<(i32, i32)> = depth
-            .iter()
-            .map(|cell| cell.map_or((0, 0), |depth| (1, depth)))
-            .collect();
-        let mut growing = true;
-        let mut side = 1;
-        while growing {
-            side += 1;
-            growing = false;
-            for index in 0..dp.len() {
-                let x = index as i32 % n;
-                let y = index as i32 / n;
-                if x + 1 < n && y + 1 < n {
-                    let a = dp[index];
-                    let b = dp[(x + 1 + n * y) as usize];
-                    let c = dp[(x + n * (y + 1)) as usize];
-                    let d = dp[(x + 1 + n * (y + 1)) as usize];
-                    if a.0 == side - 1
-                        && b.0 == side - 1
-                        && c.0 == side - 1
-                        && d.0 == side - 1
-                        && a.1 == b.1
-                        && a.1 == c.1
-                        && a.1 == d.1
-                    {
-                        dp[index].0 = side;
-                        growing = true;
-                    }
-                }
-            }
-        }
-        (dp.into_iter().map(|cell| cell.0).collect(), side - 1)
-    }
-
-    #[test]
-    fn matches_the_original_sweep_on_random_boards() {
-        let mut state = 0x2545_f491_4f6c_dd1d_u64;
-        let mut next = move |limit: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % limit
-        };
-        for _ in 0..4000 {
-            let n = 1 + next(12) as i32;
-            let density = 1 + next(10);
-            let depths = 1 + next(3) as i32;
-            let depth: Vec<Option<i32>> = (0..n * n)
-                .map(|_| (next(10) < density).then(|| next(depths as u64) as i32))
-                .collect();
-            let (expected, largest) = sweep(&depth, n);
-            let (squares, fast_largest) = pumpkin_squares(&depth, n);
-            assert_eq!(squares, expected, "n={n} depth={depth:?}");
-            assert_eq!(fast_largest, largest.max(1));
-        }
-    }
-
-    #[test]
-    fn incremental_pumpkin_grid_and_perimeter_overlap_match_reference() {
-        use super::{EntityId, Position, PumpkinGrid, Rectangle};
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut next = move |limit: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % limit
-        };
-        for _ in 0..200 {
-            let n = 1 + next(10) as i32;
-            let mut grid = PumpkinGrid::default();
-            grid.reset(n);
-            let mut ref_depth: Vec<Option<i32>> = vec![None; (n * n) as usize];
-            let mut ref_groups: Vec<Option<Rectangle>> = vec![None; (n * n) as usize];
-            let mut next_slot = 1usize;
-            for _ in 0..80 {
-                let px = next(n as u64) as i32;
-                let py = next(n as u64) as i32;
-                let p = Position::new(px, py);
-                let idx = (px + n * py) as usize;
-                if ref_depth[idx].is_some() {
-                    let rect = ref_groups[idx].unwrap_or(Rectangle {
-                        minimum: p,
-                        size: 0,
-                    });
-                    grid.remove_rect(rect);
-                    for q in rect.positions() {
-                        let qi = (q.x + n * q.y) as usize;
-                        ref_depth[qi] = None;
-                        ref_groups[qi] = None;
-                    }
-                    let (expected_sq, _) = sweep(&ref_depth, n);
-                    assert_eq!(grid.sq, expected_sq);
-                } else {
-                    let d = next(3) as i32;
-                    let id = EntityId::new(next_slot, 0);
-                    next_slot += 1;
-                    ref_depth[idx] = Some(d);
-                    let max_containing = grid.insert(p, id, d);
-                    let (expected_sq, expected_largest) = sweep(&ref_depth, n);
-                    assert_eq!(grid.sq, expected_sq);
-                    let ref_overlap = |rect: Rectangle| {
-                        rect.positions().any(|q| {
-                            ref_groups[(q.x + n * q.y) as usize].is_some_and(|old| {
-                                old.minimum.x < rect.minimum.x
-                                    || old.minimum.y < rect.minimum.y
-                                    || old.minimum.x + old.size > rect.minimum.x + rect.size
-                                    || old.minimum.y + old.size > rect.minimum.y + rect.size
-                            })
-                        })
-                    };
-                    let mut ref_sel = Rectangle {
-                        minimum: p,
-                        size: 0,
-                    };
-                    let mut side = expected_largest;
-                    'ref_s: while side > 1 {
-                        let reach = side - 1;
-                        for y in (p.y - reach).max(0)..=p.y.min(n - 1) {
-                            for x in (p.x - reach).max(0)..=p.x.min(n - 1) {
-                                let rect = Rectangle {
-                                    minimum: Position::new(x, y),
-                                    size: reach,
-                                };
-                                if expected_sq[(x + n * y) as usize] >= side {
-                                    assert_eq!(grid.overlaps(rect), ref_overlap(rect));
-                                    if !ref_overlap(rect) {
-                                        ref_sel = rect;
-                                        break 'ref_s;
-                                    }
-                                }
-                            }
-                        }
-                        side -= 1;
-                    }
-                    let mut fast_sel = Rectangle {
-                        minimum: p,
-                        size: 0,
-                    };
-                    let mut side = max_containing;
-                    'fast_s: while side > 1 {
-                        let reach = side - 1;
-                        for y in (p.y - reach).max(0)..=p.y.min(n - 1) {
-                            for x in (p.x - reach).max(0)..=p.x.min(n - 1) {
-                                let rect = Rectangle {
-                                    minimum: Position::new(x, y),
-                                    size: reach,
-                                };
-                                if grid.sq[(x + n * y) as usize] >= side && !grid.overlaps(rect) {
-                                    fast_sel = rect;
-                                    break 'fast_s;
-                                }
-                            }
-                        }
-                        side -= 1;
-                    }
-                    assert_eq!(fast_sel, ref_sel);
-                    for q in fast_sel.positions() {
-                        let qi = (q.x + n * q.y) as usize;
-                        ref_groups[qi] = Some(fast_sel);
-                        let qid = grid.get_id(q).unwrap();
-                        grid.set_group(q, qid, fast_sel);
-                    }
-                }
-            }
-        }
     }
 }
 

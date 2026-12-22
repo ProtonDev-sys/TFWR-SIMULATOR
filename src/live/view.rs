@@ -194,7 +194,7 @@ pub(super) fn snapshot(
                     });
                     let variant = match entity.kind {
                         Kind::Sunflower { number, .. } | Kind::Cactus { number, .. } => number,
-                        Kind::Pumpkin { number } => number.get(),
+                        Kind::Pumpkin { .. } => world.pumpkin_number(entity).get(),
                         Kind::Bamboo { height, .. } => height,
                         _ => 0,
                     };
@@ -238,7 +238,7 @@ pub(super) fn snapshot(
                         growth,
                         grown,
                         variant,
-                        orientation: entity.orientation as u8,
+                        orientation: world.orientation(entity) as u8,
                         goo_index: entity
                             .growth
                             .as_ref()
