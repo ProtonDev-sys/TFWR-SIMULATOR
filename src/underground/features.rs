@@ -794,6 +794,10 @@ impl Context<'_> {
             asset(self.catalogue.design.object("balancingDesignConstants"))?
                 .integer("maxStability"),
         )?;
+        let skip_all = self.single(r, "skipAllChance")?;
+        let skip_tile = self.single(r, "skipTileChance")?;
+        let base = self.int(r, "baseHardness")? as f64;
+        let increase = self.single(r, "hardnessIncreaseFrequency")?;
         let mut bounds = vec![];
         let rock = self.material(Name::ROCK)?;
         for x in (0..self.size.width).step_by(horizontal as usize) {
@@ -810,7 +814,7 @@ impl Context<'_> {
                     .step_by(vertical as usize)
                 {
                     let rz = vertical.min(self.chunk.starting_depth + 16 - z) - 2;
-                    if rz < 0 || self.random.next_double() < self.single(r, "skipAllChance")? {
+                    if rz < 0 || self.random.next_double() < skip_all {
                         continue;
                     }
                     let origin = Point::new(
@@ -821,13 +825,9 @@ impl Context<'_> {
                     for dx in 0..2 {
                         for dy in 0..2 {
                             for dz in 0..2 {
-                                if (self.random.next_i32() as f64)
-                                    >= self.single(r, "skipTileChance")?
-                                {
-                                    let hardness = (self.int(r, "baseHardness")? as f64
-                                        + self.single(r, "hardnessIncreaseFrequency")?
-                                            * (origin.z + dz - self.loop_start_depth) as f64)
-                                        as i32;
+                                if self.random.next_i32() as f64 >= skip_tile {
+                                    let depth = origin.z + dz - self.loop_start_depth;
+                                    let hardness = (base + increase * depth as f64) as i32;
                                     let mut tile = rock;
                                     tile.hardness = hardness;
                                     tile.stability = hardness.min(maximum);
@@ -926,6 +926,8 @@ impl Context<'_> {
         depths.sort_by_key(|(key, _)| *key);
         let limit = ((self.size.width * self.size.width) as f64 * 0.8_f32 as f64) as i32;
         let ground = self.ground(r, "coal")?;
+        let skip_corner = self.single(r, "veinCornerSkipChance")?;
+        let mut visited = vec![false; self.size.width as usize * self.size.height as usize];
         let mut result = vec![];
         for (_, z) in depths.into_iter().take(count.max(0) as usize) {
             let p = Position::new(
@@ -934,22 +936,22 @@ impl Context<'_> {
             );
             let mut bounds = Bounds::point(Point::new(p.x, p.y, z));
             let mut queue = VecDeque::from([p]);
-            let mut visited = BTreeSet::new();
+            visited.fill(false);
             let mut count = 0;
             while !queue.is_empty() && count < limit {
                 let p = queue.pop_front().unwrap();
-                visited.insert(p);
+                visited[self.size.index(p)] = true;
                 self.put(Point::new(p.x, p.y, z), ground)?;
                 bounds.encapsulate(Point::new(p.x, p.y, z));
                 for neighbor in crate::mining::neighbors4(p) {
-                    if self.size.contains(neighbor) && !visited.contains(&neighbor) {
+                    if self.size.contains(neighbor) && !visited[self.size.index(neighbor)] {
                         queue.push_back(neighbor);
                     }
                 }
                 for neighbor in crate::mining::diagonals(p) {
                     if self.size.contains(neighbor)
-                        && self.random.next_double() > self.single(r, "veinCornerSkipChance")?
-                        && !visited.contains(&neighbor)
+                        && self.random.next_double() > skip_corner
+                        && !visited[self.size.index(neighbor)]
                     {
                         queue.push_back(neighbor);
                     }
