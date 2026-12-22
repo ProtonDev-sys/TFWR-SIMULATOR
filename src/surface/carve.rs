@@ -1,6 +1,6 @@
 //! Carves mazes.
 use super::*;
-use crate::{simd::ranks, streams::RandomStream};
+use crate::streams::RandomStream;
 
 const ALL: u8 = 0b1111;
 /// For each outcome of `ranks` and each set of free neighbors, the free one
@@ -41,25 +41,39 @@ const WAYS: [[u8; 16]; 64] = {
     }
     ways
 };
-/// The same with all that a step needs, for rows of `ROW` cells: the wall to
-/// open in bits 0..=3, the walls the next cell is left with in bits 4..=7,
-/// four times the way in bits 8..=11, and the distance to the next cell above.
-struct Steps<const ROW: usize>;
-impl<const ROW: usize> Steps<ROW> {
-    const TABLE: [[u32; 16]; 64] = {
-        let distances = [ROW as i32, 1, -(ROW as i32), -1];
-        let mut table = [[0; 16]; 64];
-        let mut index = 0;
-        while index < 64 * 16 {
-            let way = WAYS[index / 16][index % 16] as usize;
-            let next = ALL ^ 1 << (way ^ 2);
-            table[index / 16][index % 16] = 1 << way
-                | (next as u32) << 4
-                | (4 * way as u32) << 8
-                | (distances[way] as u32) << 16;
-            index += 1;
+/// The same, but four times the way, in four bits for each set of neighbors.
+/// Only the first 64 are used; any byte may look.
+const CHOICES: [u64; 256] = {
+    let mut choices = [0; 256];
+    let mut index = 0;
+    while index < 64 * 16 {
+        choices[index / 16] |= (4 * WAYS[index / 16][index % 16] as u64) << (4 * (index % 16));
+        index += 1;
+    }
+    choices
+};
+/// For four times each way, the wall that it opens in the cell it leads to.
+const OPENS: [u8; 16] = {
+    let mut opens = [0; 16];
+    let mut way = 0;
+    while way < 4 {
+        opens[4 * way] = 1 << ((way + 2) % 4);
+        way += 1;
+    }
+    opens
+};
+/// The distances in rows of `ROW` cells that the ways lead, 16 bits each.
+struct Rows<const ROW: usize>;
+impl<const ROW: usize> Rows<ROW> {
+    const DISTANCES: u64 = {
+        let distances = [ROW as i16, 1, -(ROW as i16), -1];
+        let mut all = 0;
+        let mut way = 0;
+        while way < 4 {
+            all |= (distances[way] as u16 as u64) << (16 * way);
+            way += 1;
         }
-        table
+        all
     };
 }
 
@@ -69,9 +83,11 @@ impl<const ROW: usize> Steps<ROW> {
 pub(super) struct Carver {
     /// Bits 0..=3 of each cell: walls to the north, east, south and west.
     pub walls: Vec<u8>,
-    /// The same in long rows.
-    bordered: Vec<u8>,
-    /// Neighbors in the same directions that the maze has not reached.
+    /// The wall that was opened to get into each cell, in long rows. The
+    /// first cell and the border have none.
+    opened: Vec<u8>,
+    /// Neighbors in the same directions that the maze has not reached, in
+    /// bits 2..=5.
     free: Vec<u8>,
     /// `free` before the maze begins, and the side of its square.
     untouched: Vec<u8>,
@@ -101,19 +117,19 @@ impl Carver {
             self.untouched.resize(CELLS, 0);
             for y in 1..=side {
                 for x in 1..=side {
-                    self.untouched[y * ROW + x] = u8::from(y < side)
-                        | u8::from(x < side) << 1
-                        | u8::from(y > 1) << 2
-                        | u8::from(x > 1) << 3;
+                    self.untouched[y * ROW + x] = u8::from(y < side) << 2
+                        | u8::from(x < side) << 3
+                        | u8::from(y > 1) << 4
+                        | u8::from(x > 1) << 5;
                 }
             }
             self.free.resize(CELLS, 0);
-            self.bordered.resize(CELLS, ALL);
+            self.opened.clear();
+            self.opened.resize(CELLS, 0);
             self.path.resize(CELLS, 0);
         }
         let used = (side + 2) * ROW;
         self.free[..used].copy_from_slice(&self.untouched[..used]);
-        self.bordered[..used].fill(ALL);
         self.dead_ends.clear();
     }
     /// Searches depth first.
@@ -129,6 +145,7 @@ impl Carver {
         self.prepare::<ROW, CELLS>(side);
         self.at = (start / side + 1) * ROW + start % side + 1;
         self.depth = 0;
+        self.opened[self.at] = 0;
         Self::take::<ROW, CELLS>((&mut self.free[..]).try_into().expect("cells"), self.at);
         let mut done = false;
         while !done {
@@ -151,18 +168,38 @@ impl Carver {
             (_, skipped, done) = self.search::<ROW, CELLS>(&words);
             random.skip_draws(skipped).map_err(stream_error)?;
         }
-        self.walls.clear();
-        for y in 1..=side {
-            let line = &self.bordered[y * ROW + 1..][..side];
-            self.walls.extend_from_slice(line);
-        }
+        self.stand::<ROW>(side);
         let index = random
             .below(self.dead_ends.len() as i32 - 1)
             .map_err(stream_error)?;
         let end = self.dead_ends[index as usize] as usize;
         Ok((end / ROW - 1) * side + end % ROW - 1)
     }
-    /// The free neighbors of each neighbor of `at`, four bits each.
+    /// Works out which walls still stand.
+    fn stand<const ROW: usize>(&mut self, side: usize) {
+        self.walls.clear();
+        for y in 1..=side {
+            let line = |first: usize| &self.opened[first..][..side];
+            let at = y * ROW + 1;
+            // What opened the way to a neighbor from here, and the way here.
+            let neighbors = line(at + ROW)
+                .iter()
+                .zip(line(at + 1))
+                .zip(line(at - ROW).iter().zip(line(at - 1)));
+            let walls =
+                line(at)
+                    .iter()
+                    .zip(neighbors)
+                    .map(|(own, ((north, east), (south, west)))| {
+                        let after = (north & OPENS[0] | east & OPENS[4]) >> 2;
+                        let before = (south & OPENS[8] | west & OPENS[12]) << 2;
+                        ALL ^ (own | after | before)
+                    });
+            self.walls.extend(walls);
+        }
+    }
+    /// The free neighbors of each neighbor of `at`, in four bits each from
+    /// bit 2 on.
     #[inline(always)]
     fn around<const ROW: usize, const CELLS: usize>(free: &[u8; CELLS], at: usize) -> u32 {
         assert!((ROW..CELLS - ROW).contains(&at));
@@ -175,13 +212,13 @@ impl Carver {
     #[inline(always)]
     fn take<const ROW: usize, const CELLS: usize>(free: &mut [u8; CELLS], at: usize) -> u32 {
         assert!((ROW..CELLS - ROW).contains(&at));
-        let a = free[at + ROW] & !(1 << 2);
+        let a = free[at + ROW] & !(4 << 2);
         free[at + ROW] = a;
-        let b = free[at + 1] & !(1 << 3);
+        let b = free[at + 1] & !(4 << 3);
         free[at + 1] = b;
-        let c = free[at - ROW] & !(1 << 0);
+        let c = free[at - ROW] & !4;
         free[at - ROW] = c;
-        let d = free[at - 1] & !(1 << 1);
+        let d = free[at - 1] & !(4 << 1);
         free[at - 1] = d;
         u32::from(a) | u32::from(b) << 4 | u32::from(c) << 8 | u32::from(d) << 12
     }
@@ -193,33 +230,36 @@ impl Carver {
         bytes: &[u8],
     ) -> (usize, usize, bool) {
         let free: &mut [u8; CELLS] = (&mut self.free[..]).try_into().expect("cells");
-        let bordered: &mut [u8; CELLS] = (&mut self.bordered[..]).try_into().expect("cells");
+        let opened: &mut [u8; CELLS] = (&mut self.opened[..]).try_into().expect("cells");
         let path: &mut [u32; CELLS] = (&mut self.path[..]).try_into().expect("cells");
-        let steps = bytes.as_chunks::<16>().0;
-        let (mut at, mut depth, mut used) = (self.at, self.depth, 0);
+        let mut ranks = [0; 256];
+        let (steps, _) = bytes.as_chunks::<16>();
+        let count = steps.len().min(ranks.len());
+        let ranks = &mut ranks[..count];
+        crate::simd::ranks(&steps[..count], ranks);
+        let mut ranks = ranks.iter();
+        let (mut at, mut depth) = (self.at, self.depth);
         let mut near = u32::from(free[at]);
         let mut around = Self::around::<ROW, CELLS>(free, at);
-        let (skipped, done) = loop {
-            while near != 0
-                && let Some(words) = steps.get(used)
-            {
-                used += 1;
-                let step = Steps::<ROW>::TABLE[ranks(words) % 64][near as usize % 16];
+        let (skipped, done) = 'search: loop {
+            while near != 0 {
+                let Some(rank) = ranks.next() else {
+                    break 'search (0, false);
+                };
+                // The bits above the way's are no part of a shift.
+                let way = (CHOICES[usize::from(*rank)] >> (near % 64)) as u32;
                 path[depth % CELLS] = at as u32;
                 depth += 1;
-                bordered[at % CELLS] ^= (step & 0b1111) as u8;
-                at = at.wrapping_add_signed((step as i32 >> 16) as isize) % CELLS;
-                bordered[at] = (step >> 4 & 0b1111) as u8;
+                let distance = (Rows::<ROW>::DISTANCES >> ((way << 2) % 64)) as i16;
+                at = at.wrapping_add_signed(distance.into());
                 // Known before anything is read at the new cell.
-                near = around >> (step >> 8 & 0b1111) & 0b1111;
+                near = around >> (way % 32) & 0b1111 << 2;
                 around = Self::take::<ROW, CELLS>(free, at);
-            }
-            if used == steps.len() {
-                break (0, false);
+                opened[at] = OPENS[(way % 16) as usize];
             }
             self.dead_ends.push(at as u32);
             // Every cell on the way back without a free neighbor draws too.
-            used += 1;
+            let mut steps = 1;
             let mut done = true;
             while depth > 0 {
                 depth -= 1;
@@ -230,16 +270,16 @@ impl Carver {
                     around = Self::around::<ROW, CELLS>(free, at);
                     break;
                 }
-                used += 1;
+                steps += 1;
             }
-            if done || used > steps.len() {
-                let over = used.saturating_sub(steps.len());
-                used -= over;
-                break (4 * over, done);
+            let skipped = steps - ranks.len().min(steps);
+            ranks = ranks.as_slice()[steps - skipped..].iter();
+            if done || skipped > 0 {
+                break (4 * skipped, done);
             }
         };
         (self.at, self.depth) = (at, depth);
-        (16 * used, skipped, done)
+        (16 * (count - ranks.len()), skipped, done)
     }
 }
 
@@ -268,9 +308,11 @@ mod tests {
             let expected = sorted(draws)
                 .into_iter()
                 .find(|direction| free >> direction & 1 != 0);
+            let mut rank = [0];
             let bytes = draws.map(i32::to_le_bytes);
-            let ranks = ranks(bytes.as_flattened().try_into().unwrap());
-            let way = (free != 0).then(|| usize::from(WAYS[ranks][free]));
+            crate::simd::ranks(bytes.as_flattened().as_chunks().0, &mut rank);
+            let choice = CHOICES[usize::from(rank[0])] >> (4 * free);
+            let way = (free != 0).then_some(choice as usize / 4 % 4);
             assert_eq!(way, expected, "{draws:?}");
         }
     }

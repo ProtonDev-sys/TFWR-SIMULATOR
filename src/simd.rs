@@ -98,9 +98,23 @@ pub fn mix_words(state: &mut u64, words: &mut [[u8; 8]]) {
 /// How four draws compare: whether, in this order, the second is less than
 /// the first, the third than the first, the fourth than the first, the third
 /// than the second, the fourth than the second and the fourth than the third.
-/// `words` are the bytes that `BufferedCrypto::next_i32` makes them from.
+/// `words` are the bytes that `BufferedCrypto::next_i32` makes each four from.
+pub fn ranks(words: &[[u8; 16]], output: &mut [u8]) {
+    let mut done = 0;
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f") {
+        // SAFETY: the processor has the feature.
+        done = unsafe { wide::ranks_512(words, output) };
+    } else if is_x86_feature_detected!("avx2") {
+        // SAFETY: the processor has the feature.
+        done = unsafe { wide::ranks_256(words, output) };
+    }
+    for (rank, words) in output[done..].iter_mut().zip(&words[done..]) {
+        *rank = rank_of(words);
+    }
+}
 #[inline(always)]
-pub fn ranks(words: &[u8; 16]) -> usize {
+fn rank_of(words: &[u8; 16]) -> u8 {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
@@ -118,20 +132,20 @@ pub fn ranks(words: &[u8; 16]) -> usize {
             let earlier = _mm_shuffle_epi32::<0b10_01_10_01>(draws);
             let later = _mm_shuffle_epi32::<0b11_11_11_11>(draws);
             let second = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(earlier, later)));
-            (first | (second & 3) << 4) as usize
+            (first | (second & 3) << 4) as u8
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    plain_ranks(words)
+    plain_rank(words)
 }
 #[cfg(any(test, not(target_arch = "x86_64")))]
-fn plain_ranks(words: &[u8; 16]) -> usize {
+fn plain_rank(words: &[u8; 16]) -> u8 {
     let draw = |index: usize| {
         let word: [u8; 4] = words[4 * index..][..4].try_into().unwrap();
         (u32::from_le_bytes(word) & 0x7fff_ffff).min(0x7fff_fffe)
     };
     let [a, b, c, d] = [0, 1, 2, 3].map(draw);
-    let less = |later: u32, earlier: u32| usize::from(later < earlier);
+    let less = |later: u32, earlier: u32| u8::from(later < earlier);
     less(b, a)
         | less(c, a) << 1
         | less(d, a) << 2
@@ -522,6 +536,76 @@ mod wide {
         halves
     }
 
+    /// Ranks draws sixteen times four at a time and returns how many that is.
+    #[target_feature(enable = "avx512f")]
+    pub fn ranks_512(words: &[[u8; 16]], output: &mut [u8]) -> usize {
+        let every = |number: i32| _mm512_set1_epi32(number);
+        // The first of each four are those of four vectors.
+        let order = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let (blocks, _) = words.as_chunks::<4>();
+        let (blocks, _) = blocks.as_chunks::<4>();
+        for (block, output) in blocks.iter().zip(output.as_chunks_mut::<16>().0) {
+            let [a, b, c, d] = block.each_ref().map(|words| {
+                // SAFETY: the words have the vector's size.
+                let words = unsafe { _mm512_loadu_si512(words.as_ptr().cast()) };
+                // The largest draw becomes the one before it.
+                let draws = _mm512_and_si512(words, every(i32::MAX));
+                _mm512_min_epu32(draws, every(i32::MAX - 1))
+            });
+            let (e, f) = (_mm512_unpacklo_epi32(a, b), _mm512_unpackhi_epi32(a, b));
+            let (g, h) = (_mm512_unpacklo_epi32(c, d), _mm512_unpackhi_epi32(c, d));
+            let (a, b) = (_mm512_unpacklo_epi64(e, g), _mm512_unpackhi_epi64(e, g));
+            let (c, d) = (_mm512_unpacklo_epi64(f, h), _mm512_unpackhi_epi64(f, h));
+            let mut ranks = _mm512_setzero_si512();
+            for (bit, (earlier, later)) in [(a, b), (a, c), (a, d), (b, c), (b, d), (c, d)]
+                .into_iter()
+                .enumerate()
+            {
+                let less = _mm512_cmpgt_epi32_mask(earlier, later);
+                ranks = _mm512_mask_or_epi32(ranks, less, ranks, every(1 << bit));
+            }
+            let ranks = _mm_shuffle_epi8(_mm512_cvtepi32_epi8(ranks), order);
+            // SAFETY: the ranks take 16 bytes.
+            unsafe { _mm_storeu_si128(output.as_mut_ptr().cast(), ranks) }
+        }
+        blocks.len() * 16
+    }
+    #[target_feature(enable = "avx2")]
+    pub fn ranks_256(words: &[[u8; 16]], output: &mut [u8]) -> usize {
+        let every = |number: i32| _mm256_set1_epi32(number);
+        let (blocks, _) = words.as_chunks::<2>();
+        let (blocks, _) = blocks.as_chunks::<4>();
+        let (blocks, _) = blocks.as_chunks::<2>();
+        for (block, output) in blocks.iter().zip(output.as_chunks_mut::<16>().0) {
+            let [low, high] = block.each_ref().map(|half| {
+                let [a, b, c, d] = half.each_ref().map(|words| {
+                    // SAFETY: the words have the vector's size.
+                    let words = unsafe { _mm256_loadu_si256(words.as_ptr().cast()) };
+                    // The largest draw becomes the one before it.
+                    let draws = _mm256_and_si256(words, every(i32::MAX));
+                    _mm256_min_epu32(draws, every(i32::MAX - 1))
+                });
+                let (e, f) = (_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b));
+                let (g, h) = (_mm256_unpacklo_epi32(c, d), _mm256_unpackhi_epi32(c, d));
+                let (a, b) = (_mm256_unpacklo_epi64(e, g), _mm256_unpackhi_epi64(e, g));
+                let (c, d) = (_mm256_unpacklo_epi64(f, h), _mm256_unpackhi_epi64(f, h));
+                // From the highest bit on. What is less counts as -1.
+                let mut ranks = _mm256_cmpgt_epi32(c, d);
+                for (earlier, later) in [(b, d), (b, c), (a, d), (a, c), (a, b)] {
+                    let less = _mm256_cmpgt_epi32(earlier, later);
+                    ranks = _mm256_add_epi32(_mm256_add_epi32(ranks, ranks), less);
+                }
+                ranks
+            });
+            // The second and all others after it are in the high half.
+            let ranks = _mm256_abs_epi16(_mm256_packs_epi32(low, high));
+            let odd = _mm_slli_epi16::<8>(_mm256_extracti128_si256::<1>(ranks));
+            let ranks = _mm_or_si128(_mm256_castsi256_si128(ranks), odd);
+            // SAFETY: the ranks take 16 bytes.
+            unsafe { _mm_storeu_si128(output.as_mut_ptr().cast(), ranks) }
+        }
+        blocks.len() * 16
+    }
     /// Writes the kinds of whole vectors and returns how many that is.
     #[target_feature(enable = "avx512f")]
     pub fn kinds_512(words: &[[u8; 4]], output: &mut [u8]) -> usize {
@@ -936,13 +1020,24 @@ mod tests {
     #[test]
     fn vectors_rank_draws_alike() {
         let mut state = 3;
-        for _ in 0..50_000 {
+        for round in 0..2000 {
             // Narrow, and at the top of the range.
-            let word = |_| ((mix(&mut state) % 7) as u32).wrapping_sub(3) << (mix(&mut state) & 8);
-            let words: [u32; 4] = std::array::from_fn(word);
-            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
-            let bytes = bytes.first_chunk().unwrap();
-            assert_eq!(ranks(bytes), plain_ranks(bytes), "{words:?}");
+            let mut word =
+                || ((mix(&mut state) % 7) as u32).wrapping_sub(3) << (mix(&mut state) & 8);
+            let bytes: Vec<u8> = (0..4 * (round % 70))
+                .flat_map(|_| word().to_le_bytes())
+                .collect();
+            let (words, _) = bytes.as_chunks::<16>();
+            let plain: Vec<u8> = words.iter().map(plain_rank).collect();
+            let mut actual = vec![0; words.len()];
+            ranks(words, &mut actual);
+            assert_eq!(actual, plain);
+            #[cfg(target_arch = "x86_64")]
+            if is_x86_feature_detected!("avx2") {
+                // SAFETY: the processor has the feature.
+                let done = unsafe { wide::ranks_256(words, &mut actual) };
+                assert_eq!((done, &actual), (words.len() / 16 * 16, &plain));
+            }
         }
     }
     #[test]
