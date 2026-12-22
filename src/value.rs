@@ -796,15 +796,20 @@ enum Room {
     Owner,
 }
 #[inline(always)]
-fn room(object: &HeapObject) -> Room {
+fn room(object: &Object) -> Room {
     match object {
-        HeapObject::Owned(
-            Object::List(Items::Few(_))
-            | Object::Tuple(Elements::Pair(_) | Elements::Few(_))
-            | Object::Range(_)
-            | Object::Drone(_),
-        ) => Room::Plain,
+        Object::List(Items::Few(_)) | Object::Range(_) | Object::Drone(_) => Room::Plain,
+        Object::Tuple(elements) if !elements.apart() => Room::Plain,
         _ => Room::Owner,
+    }
+}
+impl HeapObject {
+    #[inline(always)]
+    fn room(&self) -> Room {
+        match self {
+            Self::Owned(object) => room(object),
+            _ => Room::Owner,
+        }
     }
 }
 
@@ -812,6 +817,8 @@ fn room(object: &HeapObject) -> Room {
 pub struct Heap {
     objects: Vec<Option<HeapObject>>,
     slots: Vec<Room>,
+    /// Whether there are copies of tuples that do not have all elements yet.
+    partial: bool,
     stores: Vec<Option<Namespace>>,
     object_generations: Vec<u32>,
     store_generations: Vec<u32>,
@@ -1095,12 +1102,12 @@ impl Heap {
     }
     fn alloc_slot(&mut self, object: HeapObject) -> Value {
         self.allocations_since_collection += 1;
-        let slot = room(&object);
+        let slot = object.room();
         let id = if let Some(id) = self.free_objects.pop() {
             // Nothing to drop: what is still there has no memory of its own.
             // Asking it would mean to wait for a slot that is seldom at hand.
             let dead = self.objects[id.0 as usize].replace(object);
-            debug_assert!(dead.as_ref().is_none_or(|dead| room(dead) == Room::Plain));
+            debug_assert!(dead.as_ref().is_none_or(|dead| dead.room() == Room::Plain));
             std::mem::forget(dead);
             self.slots[id.0 as usize] = slot;
             id
@@ -1305,7 +1312,7 @@ impl Heap {
     }
     #[inline]
     pub(crate) fn pair(&mut self, elements: [Value; 2]) -> Value {
-        self.alloc(Object::Tuple(Elements::Pair(elements)))
+        self.alloc(Object::Tuple(elements.into()))
     }
     pub fn range(&mut self, start: f64, end: f64, step: f64) -> Result<Value> {
         let range = ScriptRange::new(start, end, step)
@@ -1870,7 +1877,8 @@ impl Heap {
     }
     fn measured_any(&self, key: Value) -> Option<(i32, i32)> {
         if let Some(Object::Tuple(elements)) = self.get(key) {
-            return self.measured_tuple(elements);
+            let digest = self.digest(elements)?;
+            return Some((digest.hash(), digest.size()));
         }
         self.measured_plain(key)
     }
@@ -1891,17 +1899,27 @@ impl Heap {
         })
     }
     /// `measured` for a tuple.
-    fn measured_tuple(&self, elements: &[Value]) -> Option<(i32, i32)> {
+    #[inline]
+    fn digest(&self, elements: &Elements) -> Option<elements::Digest> {
         if self.resource_hashes.is_some() {
             return None;
         }
-        let (mut hash, mut size) = (1430287_i32, 0_i32);
-        for child in elements {
+        elements.digest().or_else(|| self.new_digest(elements))
+    }
+    fn new_digest(&self, elements: &Elements) -> Option<elements::Digest> {
+        let (mut hash, mut size, mut equal) = (1430287_i32, 0_i32, true);
+        for child in elements.iter() {
             let (own, count) = match child.plain_number() {
-                Some(number) => (number_hash(number), 1),
+                Some(number) => {
+                    equal &= !number.is_nan();
+                    (number_hash(number), 1)
+                }
                 None => match self.get(*child) {
-                    Some(Object::Tuple(elements)) if elements.is_empty() => (1430287, 0),
-                    Some(Object::Tuple(elements)) => self.measured_tuple(elements)?,
+                    Some(Object::Tuple(elements)) => {
+                        let digest = self.digest(elements)?;
+                        equal &= digest.equals_itself();
+                        (digest.hash(), digest.size())
+                    }
                     // Tuples hash a ground by its identity.
                     None if matches!(child.kind(), Is::Ground { .. }) => return None,
                     _ => self.measured_plain(*child)?,
@@ -1910,7 +1928,11 @@ impl Heap {
             hash = hash.wrapping_mul(7302013) ^ own;
             size = size.checked_add(count)?;
         }
-        Some((hash, size))
+        let digest = elements::Digest::new(hash, size, equal)?;
+        if !self.partial {
+            elements.set_digest(digest);
+        }
+        Some(digest)
     }
     /// Whether two usual keys are equal to `py_equals`, which decides where
     /// this does not.
@@ -1922,20 +1944,27 @@ impl Heap {
         if let Some(equal) = left.plain_equals(right) {
             return Some(equal);
         }
-        let Object::Tuple(right) = self.get(right)? else {
+        let Object::Tuple(elements) = self.get(right)? else {
             return None;
         };
-        self.tuples_equal(left, right)
+        self.tuples_equal(left, right, elements)
     }
-    /// The same for what may be a tuple, and the elements of one.
-    fn tuples_equal(&self, left: Value, right: &[Value]) -> Option<bool> {
+    /// The same for what may be a tuple, and a tuple and its elements.
+    fn tuples_equal(&self, left: Value, right: Value, elements: &Elements) -> Option<bool> {
+        if left == right
+            && elements
+                .digest()
+                .is_some_and(|digest| digest.equals_itself())
+        {
+            return Some(true);
+        }
         let Object::Tuple(left) = self.get(left)? else {
             return None;
         };
-        if left.len() != right.len() {
+        if left.len() != elements.len() {
             return Some(false);
         }
-        for (left, right) in left.iter().zip(right) {
+        for (left, right) in left.iter().zip(elements.iter()) {
             if let Some(equal) = left.plain_equals(*right) {
                 if !equal {
                     return Some(false);
@@ -1951,11 +1980,7 @@ impl Heap {
             let Object::Tuple(elements) = self.get(*right)? else {
                 return None;
             };
-            // The same tuple may still have a number that equals nothing.
-            if left == right && elements.is_empty() {
-                continue;
-            }
-            if !self.tuples_equal(*left, elements)? {
+            if !self.tuples_equal(*left, *right, elements)? {
                 return Some(false);
             }
         }

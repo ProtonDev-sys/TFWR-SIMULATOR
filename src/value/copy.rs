@@ -355,7 +355,9 @@ impl Heap {
                     // lists are never keys or parts of keys.
                     let copied = if tuple {
                         self.set_elements(target, elements);
+                        let others = std::mem::replace(&mut self.partial, true);
                         let copied = self.deep_copy_with(element, copies, scopes);
+                        self.partial = others;
                         elements = self.take_elements(target);
                         copied
                     } else {
@@ -565,9 +567,7 @@ impl Heap {
         let Some(HeapObject::Owned(object)) = slot else {
             unreachable!()
         };
-        if let Object::List(Items::Few(_)) | Object::Tuple(Elements::Pair(_) | Elements::Few(_)) =
-            object
-        {
+        if room(object) == Room::Plain {
             let object = HeapObject::Owned(object.clone());
             return Some(self.alloc_leaf(id, object));
         }
@@ -686,7 +686,7 @@ impl Heap {
             HeapObject::Owned(Object::Tuple(values)) => *values = elements.into(),
             _ => unreachable!(),
         }
-        self.slots[index] = room(slot);
+        self.slots[index] = slot.room();
     }
     /// Takes back those of a tuple.
     fn take_elements(&mut self, tuple: Value) -> Items {

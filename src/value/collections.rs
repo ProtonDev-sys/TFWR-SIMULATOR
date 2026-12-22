@@ -277,9 +277,7 @@ impl Table {
 /// Two numbers.
 #[inline(always)]
 pub(super) fn pair(elements: &Elements) -> Option<(f64, f64)> {
-    let Elements::Pair([x, y]) = elements else {
-        return None;
-    };
+    let [x, y] = elements.pair()?;
     Some((x.plain_number()?, y.plain_number()?))
 }
 /// What `Heap::hash` says of a tuple of two numbers.
@@ -448,17 +446,17 @@ impl Heap {
                 })?;
                 return Ok(Some((slot, 2, hash)));
             }
-            let Some((hash, size)) = self.measured_tuple(elements) else {
+            let Some(digest) = self.digest(elements) else {
                 return Ok(None);
             };
-            let hash = hash & i32::MAX;
+            let hash = digest.hash() & i32::MAX;
             let slot = self.find(table, hash, |known| {
-                match self.tuples_equal(known, elements) {
+                match self.tuples_equal(known, key, elements) {
                     Some(equal) => Ok(equal),
                     None => self.same_key(known, key),
                 }
             })?;
-            return Ok(Some((slot, size, hash)));
+            return Ok(Some((slot, digest.size(), hash)));
         }
         let Some((hash, size)) = self.measured(key) else {
             return Ok(None);

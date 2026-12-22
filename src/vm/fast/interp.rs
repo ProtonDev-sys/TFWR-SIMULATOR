@@ -14,7 +14,7 @@ use super::schedule::Reply;
 use super::wait::{TURNS, WATCHED, ordered};
 use super::*;
 use crate::script::{floor_division, modulo};
-use crate::value::{Elements, Flags};
+use crate::value::Flags;
 
 /// How the interpreter left its loop.
 pub(super) enum Exit {
@@ -1748,7 +1748,9 @@ impl Engine {
     #[inline(always)]
     fn pair_of(&self, value: Value) -> Fallible<(Value, Value, bool)> {
         match self.vm.heap.get(value) {
-            Some(Object::Tuple(Elements::Pair([first, second]))) => Ok((*first, *second, false)),
+            Some(Object::Tuple(values)) if let Some([first, second]) = values.pair() => {
+                Ok((*first, *second, false))
+            }
             Some(Object::List(values)) if values.len() == 2 => Ok((values[0], values[1], true)),
             _ => {
                 let mut pair = [Value::Null; 2];

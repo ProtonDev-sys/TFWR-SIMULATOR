@@ -429,3 +429,44 @@ fn tuple_with_a_nested_list_still_copies_the_list_and_preserves_aliases() {
     heap.append(child, Value::None).unwrap();
     assert_eq!(heap.count(list).unwrap(), 1);
 }
+
+#[test]
+fn what_is_kept_of_a_tuple_is_what_its_elements_say() {
+    let mut heap = Heap::new();
+    let text = heap.string("text");
+    let mut keys = vec![
+        Value::Number(0.0),
+        Value::Number(-0.0),
+        Value::Number(f64::NAN),
+        Value::Number(7.5),
+        Value::Bool(true),
+        Value::Number(1.0),
+        Value::None,
+        Value::Direction(2),
+        text,
+        heap.tuple(vec![]),
+    ];
+    let mut random = 1_usize;
+    for count in 0..60 {
+        let elements = (0..count % 8)
+            .map(|_| {
+                random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                keys[(random >> 8) % keys.len()]
+            })
+            .collect::<Vec<_>>();
+        keys.push(heap.tuple(elements.clone()));
+        keys.push(heap.tuple(elements));
+    }
+    // The second time, everything is known.
+    for _ in 0..2 {
+        for left in &keys {
+            let measured = (heap.hash(*left).unwrap(), heap.size(*left).unwrap());
+            assert_eq!(heap.measured(*left), Some(measured));
+            for right in &keys {
+                let equal = heap.py_equals(*left, *right, &mut -1).unwrap();
+                let known = heap.usual_equals(*left, *right);
+                assert!(known.is_none_or(|known| known == equal));
+            }
+        }
+    }
+}
