@@ -34,6 +34,8 @@ pub enum EntropyKind {
 }
 /// Native entropy is generated in blocks this large (whole 64-byte blocks).
 const NATIVE_POOL_BYTES: usize = 4096;
+/// Bytes that a seeded surrogate draws ahead for short requests.
+const SEEDED_POOL_BYTES: usize = 1024;
 
 /// Generator for native entropy: one OS read keys a ChaCha8 keystream, so
 /// blocks need no system call and no kernel copy. The cipher picks its AVX2
@@ -63,7 +65,13 @@ enum EntropyState {
         position: usize,
         generator: Option<Box<NativeGenerator>>,
     },
-    Seeded(Box<MonoRandom>),
+    /// Every byte is a draw of its own, so many are made at once for short
+    /// requests, such as 16-byte seeds.
+    Seeded {
+        random: Box<MonoRandom>,
+        pool: Vec<u8>,
+        position: usize,
+    },
     Replay {
         bytes: Vec<u8>,
         position: usize,
@@ -128,7 +136,11 @@ impl Entropy {
     pub fn seeded(seed: i32) -> Self {
         Self::new(
             EntropyKind::SeededSurrogate { seed },
-            EntropyState::Seeded(Box::new(MonoRandom::new(seed))),
+            EntropyState::Seeded {
+                random: Box::new(MonoRandom::new(seed)),
+                pool: vec![],
+                position: 0,
+            },
         )
     }
     pub fn replay(bytes: Vec<u8>) -> Self {
@@ -172,7 +184,24 @@ impl Entropy {
                     *position = tail.len();
                 }
             }
-            EntropyState::Seeded(random) => random.fill_bytes(output),
+            EntropyState::Seeded {
+                random,
+                pool,
+                position,
+            } => {
+                let take = output.len().min(pool.len() - *position);
+                let (head, rest) = output.split_at_mut(take);
+                head.copy_from_slice(&pool[*position..*position + take]);
+                *position += take;
+                if rest.len() >= SEEDED_POOL_BYTES {
+                    random.fill_bytes(rest);
+                } else if !rest.is_empty() {
+                    pool.resize(SEEDED_POOL_BYTES, 0);
+                    random.fill_bytes(pool);
+                    rest.copy_from_slice(&pool[..rest.len()]);
+                    *position = rest.len();
+                }
+            }
             EntropyState::Replay { bytes, position } => {
                 let end = position
                     .checked_add(output.len())
@@ -764,6 +793,20 @@ mod tests {
         entropy.fill(&mut a).unwrap();
         entropy.fill(&mut b).unwrap();
         assert_ne!(a, b);
+    }
+    #[test]
+    fn seeded_entropy_draws_the_same_bytes_whatever_is_requested() {
+        let entropy = Entropy::seeded(77);
+        let mut random = MonoRandom::new(77);
+        for length in [
+            16, 1, 0, 1023, 16, 4096, 7, 1024, 1016, 1025, 16, 3000, 2, 8,
+        ] {
+            let mut actual = vec![0; length];
+            entropy.fill(&mut actual).unwrap();
+            let expected: Vec<u8> = (0..length).map(|_| random.next_i32() as u8).collect();
+            assert_eq!(actual, expected, "{length}");
+        }
+        assert_eq!(entropy.counters().unwrap().1, 14);
     }
     #[test]
     fn failed_replay_refill_does_not_advance_stream_or_entropy() {
