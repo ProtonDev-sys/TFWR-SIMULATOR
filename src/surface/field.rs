@@ -11,10 +11,13 @@
 //! grassland.
 use super::*;
 use crate::streams::{BufferedCrypto, RandomStream};
+use std::sync::OnceLock;
 
 /// `Cell::entity` of a cell of field `n` has slot `FIELDS + n`.
 const FIELDS: usize = (u32::MAX - 256) as usize;
 const MAXIMUM: usize = 64;
+/// Grass among the plants that can be companions.
+const GRASS: usize = 0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum State {
@@ -32,10 +35,12 @@ pub(super) struct Field {
     /// Cells that have left the grass: they have their own entity, or none.
     left: Vec<usize>,
     /// Grass: when it was planted, the draws of each cell from `various`,
-    /// and its companion as offset and plant (see `companion`).
+    /// what the draws for its companions mean, and once one is asked for the
+    /// companions as offset and plant (see `companion`).
     planted: Duration,
     draws: Vec<u8>,
-    companions: Vec<u16>,
+    kinds: Vec<u8>,
+    companions: OnceLock<Vec<u8>>,
     /// Maze: walls per cell in rows of `size`, and the treasure's cell and
     /// next cell.
     walls: Vec<u8>,
@@ -131,7 +136,7 @@ impl World {
             return None;
         }
         let cell = (position.x - field.corner.x) * field.size + position.y - field.corner.y;
-        Some(self.companion(position, field.companions[cell as usize]))
+        Some(self.companion(position, field.companions()[cell as usize]))
     }
     /// Takes the grass at a cell out of its field.
     pub(super) fn leave_field(&mut self, id: EntityId, position: Position) {
@@ -237,17 +242,14 @@ impl World {
         field.planted = self.clock.now;
         field.left.clear();
         field.draws.clear();
-        field.companions.clear();
+        field.kinds.clear();
+        field.companions.take();
         let cells = (field.size * field.size) as usize;
         let draws = grass.draws();
-        if field.companions.capacity() < cells {
-            field.companions.reserve(cells);
-            field.draws.reserve(cells * draws * 4);
-        }
-        let mut choose = |poly: &mut BufferedCrypto, count, companions: &mut Vec<u16>| {
-            // Grass is the first plant.
-            let each = |code| companions.push(code);
-            self.companions.choose(poly, 0, count, each)
+        field.draws.reserve(cells * draws * 4);
+        let kinds = &mut field.kinds;
+        let mut choose = |poly: &mut BufferedCrypto, count| {
+            self.companions.choose_many(poly, GRASS, count, kinds)
         };
         let mut done = 0;
         while done < cells {
@@ -258,14 +260,14 @@ impl World {
                 let bytes = run * draws * 4;
                 field.draws.extend_from_slice(&various.buffered()[..bytes]);
                 various.consume(bytes);
-                choose(poly, run, &mut field.companions)?;
+                choose(poly, run)?;
                 done += run;
             } else {
                 for _ in 1..draws {
                     let word = various.next_word().map_err(stream_error)?;
                     field.draws.extend_from_slice(&word.to_le_bytes());
                 }
-                choose(poly, 1, &mut field.companions)?;
+                choose(poly, 1)?;
                 let word = various.next_word().map_err(stream_error)?;
                 field.draws.extend_from_slice(&word.to_le_bytes());
                 done += 1;
@@ -444,7 +446,7 @@ impl World {
             };
             growth.grow_time = growth.duration(grass.mean, 1.0);
             let time = field.planted + growth.grow_time;
-            let companion = self.companion(position, field.companions[cell]);
+            let companion = self.companion(position, field.companions()[cell]);
             let id = self.allocate_entity(position, self.ids.grass, 0, Kind::Generic, true);
             let entity = self.allocated_mut(id);
             entity.orientation = orientation;
@@ -495,6 +497,11 @@ fn word_at(bytes: &[u8], index: usize) -> u32 {
 }
 
 impl Field {
+    /// The companions of all cells.
+    fn companions(&self) -> &[u8] {
+        let codes = || companion::codes(&self.kinds, GRASS).collect();
+        self.companions.get_or_init(codes)
+    }
     fn walls_at(&self, position: Position) -> [bool; 4] {
         let cell = (position.x - self.corner.x) + (position.y - self.corner.y) * self.size;
         let bits = self.walls[cell as usize];

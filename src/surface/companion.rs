@@ -5,11 +5,15 @@
 //! would mean is worked out together, and as bit maps of the draws that would
 //! be accepted, so a choice takes two searches for a bit instead of a loop
 //! that the processor cannot predict.
+//!
+//! Most plants never tell their companion. Those of a field only find out how
+//! many draws they took, and keep what the draws mean.
 use super::*;
-use crate::streams::{BufferedCrypto, RandomStream};
+use crate::{
+    simd,
+    streams::{BufferedCrypto, RandomStream},
+};
 
-/// Bytes after each bit map, so that eight can always be read.
-const PADDING: usize = 8;
 const PAIRS: u64 = 0x5555_5555_5555_5555;
 
 /// What the draws of the current buffer mean as part of a choice.
@@ -18,13 +22,12 @@ pub(super) struct Companions {
     refill: Option<u64>,
     /// Draws the buffer holds.
     count: usize,
-    /// Each draw as `between(-3, 4) + 3 | below(4) << 3`.
+    /// See `simd::kinds`.
     kinds: Vec<u8>,
     /// Draws that begin an offset that is accepted.
     near: Vec<u8>,
-    /// Draws of another plant than each.
+    /// Draws of another plant than each, for the plants that asked.
     others: [Vec<u8>; 4],
-    meanings: Vec<crate::simd::Meanings>,
 }
 
 /// At least 57 bits of a map from `index` on.
@@ -35,99 +38,158 @@ fn bits(map: &[u8], index: usize) -> Option<u64> {
 }
 
 impl Companions {
-    /// Works out the meaning of the buffer's draws.
+    /// Works out the meaning of the buffer's draws for plant `own`, and
+    /// returns which draw is next.
+    #[inline]
+    fn look(&mut self, poly: &BufferedCrypto, own: usize) -> usize {
+        if self.refill != Some(poly.refill_id()) {
+            self.read(poly);
+        }
+        if self.others[own].is_empty() {
+            simd::others(&self.kinds, own, &mut self.others[own]);
+        }
+        (poly.buffer().len() - poly.buffered().len()) / 4
+    }
     #[inline(never)]
     fn read(&mut self, poly: &BufferedCrypto) {
         self.refill = Some(poly.refill_id());
         let words = poly.buffer().as_chunks::<4>().0;
         self.count = words.len();
-        crate::simd::meanings(words, &mut self.meanings);
-        self.kinds.clear();
-        self.near.clear();
-        for meaning in &self.meanings {
-            self.kinds.extend_from_slice(&meaning.kinds);
-            self.near.extend_from_slice(&meaning.near.to_le_bytes());
-        }
-        self.near.extend_from_slice(&[0; PADDING]);
-        for (own, others) in self.others.iter_mut().enumerate() {
-            others.clear();
-            for meaning in &self.meanings {
-                others.extend_from_slice(&meaning.others[own].to_le_bytes());
-            }
-            others.extend_from_slice(&[0; PADDING]);
-        }
+        simd::kinds(words, &mut self.kinds);
+        simd::near(&self.kinds, &mut self.near);
+        self.others.iter_mut().for_each(Vec::clear);
     }
     /// The next choice of plant `own` from the draw at `at`, and the draw
     /// after it: the offset in bits 0..=2 and 3..=5, then the plant. None when
     /// it reaches past the buffer, or far.
     #[inline(always)]
-    fn next(&self, at: usize, own: usize) -> Option<(u16, usize)> {
+    fn next(&self, at: usize, own: usize) -> Option<(u8, usize)> {
         let near = bits(&self.near, at)? & PAIRS;
-        let others = bits(&self.others[own], at)?;
         if near == 0 {
             return None;
         }
         let pair = near.trailing_zeros() as usize;
-        let others = others >> pair >> 2;
+        let others = bits(&self.others[own], at)? >> pair >> 2;
         if others == 0 {
             return None;
         }
         let plant = pair + 2 + others.trailing_zeros() as usize;
         let drawn = self.kinds.get(at..self.count)?.get(..plant + 1)?;
-        let code = u16::from(drawn[pair] & 7)
-            | u16::from(drawn[pair + 1] & 7) << 3
-            | u16::from(drawn[plant] >> 3) << 6;
+        let code = drawn[pair] & 7 | (drawn[pair + 1] & 7) << 3 | drawn[plant] >> 3 << 6;
         Some((code, at + plant + 1))
     }
-    /// Chooses the companions of `count` plants `own`, as codes.
+    /// The draw after the first of another plant than `own`, from `at` on.
+    #[inline(always)]
+    fn next_plant(&self, at: usize, own: usize) -> Option<usize> {
+        let others = bits(&self.others[own], at)?;
+        let next = at + others.trailing_zeros() as usize + 1;
+        (others != 0 && next <= self.count).then_some(next)
+    }
+    /// Chooses the companion of a plant `own`, as a code.
     #[inline]
-    pub fn choose(
+    pub fn choose(&mut self, poly: &mut BufferedCrypto, own: usize) -> Result<u8> {
+        let at = self.look(poly, own);
+        if let Some((code, next)) = self.next(at, own) {
+            poly.consume(4 * (next - at));
+            return Ok(code);
+        }
+        let mut taken = vec![];
+        Self::draw(poly, own, false, &mut taken)?;
+        Ok(codes(&taken, own).next().expect("a choice"))
+    }
+    /// Chooses the companions of `count` plants `own`, and appends the kinds
+    /// of the draws that took to `taken`.
+    pub fn choose_many(
         &mut self,
         poly: &mut BufferedCrypto,
         own: usize,
         count: usize,
-        mut each: impl FnMut(u16),
+        taken: &mut Vec<u8>,
     ) -> Result<()> {
         let mut left = count;
         while left > 0 {
-            if self.refill != Some(poly.refill_id()) {
-                self.read(poly);
-            }
-            let first = (poly.buffer().len() - poly.buffered().len()) / 4;
-            let mut at = first;
+            let first = self.look(poly, own);
+            let (mut at, mut plant);
+            (at, plant, left) = self.follow(first, own, left);
             while left > 0
-                && let Some((code, next)) = self.next(at, own)
+                && let Some(next) = if plant {
+                    self.next_plant(at, own)
+                } else {
+                    self.next(at, own).map(|(_, next)| next)
+                }
             {
-                each(code);
-                at = next;
+                (at, plant) = (next, false);
                 left -= 1;
             }
+            taken.extend_from_slice(&self.kinds[first..at]);
             poly.consume(4 * (at - first));
             if left > 0 {
                 // This one's draws reach past the buffer.
-                each(Self::draw(poly, own)?);
+                Self::draw(poly, own, plant, taken)?;
                 left -= 1;
             }
         }
         Ok(())
     }
-    /// One choice, one draw at a time.
+    /// Follows many choices from the draw at `at` on. Returns a draw at which
+    /// a choice begins, or is about to draw its plant, and how many are left.
+    fn follow(&mut self, at: usize, own: usize, left: usize) -> (usize, bool, usize) {
+        let (start, end) = (at / 64, self.count / 64);
+        if start >= end {
+            return (at, false, left);
+        }
+        let near = &mut self.near.as_chunks_mut::<8>().0[start..end];
+        let others = &self.others[own].as_chunks::<8>().0[start..end];
+        // No offset before `at` is accepted, so that the choice may as well
+        // begin with the first ones.
+        let whole = near[0];
+        near[0] = (u64::from_le_bytes(whole) & u64::MAX << (at % 64)).to_le_bytes();
+        let (groups, place, left) = simd::follow(near, others, at % 2, left);
+        near[0] = whole;
+        if groups == 0 {
+            return (at, false, left);
+        }
+        let after = 64 * start + 16 * groups + place % 2;
+        // An offset may have its first half in this buffer.
+        let half = if after > self.count { 2 } else { 0 };
+        (after - half, place >= 2, left)
+    }
+    /// One choice, one draw at a time, or the rest of one that has an offset.
     #[cold]
-    fn draw(poly: &mut BufferedCrypto, own: usize) -> Result<u16> {
-        let (x, y) = loop {
-            let x = poly.between(-3, 4).map_err(stream_error)?;
-            let y = poly.between(-3, 4).map_err(stream_error)?;
-            if (x, y) != (0, 0) && x.abs() + y.abs() <= 3 {
-                break (x, y);
-            }
+    fn draw(
+        poly: &mut BufferedCrypto,
+        own: usize,
+        mut near: bool,
+        taken: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut draw = || -> Result<u8> {
+            let kind = simd::kind(poly.next_word().map_err(stream_error)?);
+            taken.push(kind);
+            Ok(kind)
         };
+        while !near {
+            near = is_near(draw()?, draw()?);
+        }
+        while usize::from(draw()? >> 3) == own {}
+        Ok(())
+    }
+}
+/// Whether two halves make an offset of one to three steps.
+fn is_near(x: u8, y: u8) -> bool {
+    (1..=3).contains(&((x & 7).abs_diff(3) + (y & 7).abs_diff(3)))
+}
+/// The codes of the choices of plants `own` that took draws of `kinds`.
+pub(super) fn codes(kinds: &[u8], own: usize) -> impl Iterator<Item = u8> {
+    let mut kinds = kinds.iter().copied();
+    std::iter::from_fn(move || {
         loop {
-            let plant = poly.below(4).map_err(stream_error)?;
-            if plant != own as i32 {
-                return Ok(((x + 3) | (y + 3) << 3 | plant << 6) as u16);
+            let (x, y) = (kinds.next()?, kinds.next()?);
+            if is_near(x, y) {
+                let plant = kinds.find(|kind| usize::from(kind >> 3) != own)?;
+                return Some(x & 7 | (y & 7) << 3 | plant >> 3 << 6);
             }
         }
-    }
+    })
 }
 
 impl World {
@@ -143,13 +205,13 @@ impl World {
     }
     /// The plant and place that a code of `Companions` stands for.
     #[inline]
-    pub(super) fn companion(&self, position: Position, code: u16) -> (u16, Position) {
+    pub(super) fn companion(&self, position: Position, code: u8) -> (u16, Position) {
         let target = Position::new(
             position.x + i32::from(code & 7) - 3,
             position.y + i32::from(code >> 3 & 7) - 3,
         );
         (
-            self.plants()[usize::from(code >> 6 & 3)],
+            self.plants()[usize::from(code >> 6)],
             self.size.wrap(target),
         )
     }
@@ -166,9 +228,8 @@ impl World {
             && let Some(own) = plants.iter().position(|plant| *plant == own)
             && !plants[own + 1..].contains(&plants[own])
         {
-            let mut chosen = 0;
-            self.companions.choose(poly, own, 1, |code| chosen = code)?;
-            return Ok(self.companion(position, chosen));
+            let code = self.companions.choose(poly, own)?;
+            return Ok(self.companion(position, code));
         }
         let poly = &mut self.random.poly;
         let target = loop {
@@ -195,23 +256,47 @@ mod tests {
     use super::*;
     use crate::streams::Entropy;
 
+    /// A choice as the original makes it.
+    fn one(poly: &mut BufferedCrypto, own: usize) -> u8 {
+        let (x, y) = loop {
+            let mut half = || poly.between(-3, 4).unwrap();
+            let (x, y) = (half(), half());
+            if (x, y) != (0, 0) && x.abs() + y.abs() <= 3 {
+                break (x, y);
+            }
+        };
+        loop {
+            let plant = poly.below(4).unwrap();
+            if plant != own as i32 {
+                return ((x + 3) | (y + 3) << 3 | plant << 6) as u8;
+            }
+        }
+    }
     #[test]
     fn companions_match_one_draw_at_a_time() {
-        for buffer in [8, 40, 200, 4096] {
+        for buffer in [8, 40, 200, 256, 1000, 1024, 4096] {
             let stream = || BufferedCrypto::new(3, buffer, 1, Entropy::seeded(9)).unwrap();
             let (mut fast, mut slow) = (stream(), stream());
             let mut companions = Companions::default();
-            for (round, count) in [1, 3, 341, 7, 1024, 2, 900, 1, 1].into_iter().enumerate() {
+            let counts = [1, 3, 341, 7, 1024, 0, 2, 900, 1, 1, 6, 8, 40];
+            for (round, count) in counts.into_iter().cycle().take(400).enumerate() {
                 let own = round % 4;
-                let mut actual = vec![];
-                companions
-                    .choose(&mut fast, own, count, |code| actual.push(code))
-                    .unwrap();
-                let expected: Vec<u16> = (0..count)
-                    .map(|_| Companions::draw(&mut slow, own).unwrap())
-                    .collect();
+                let expected: Vec<u8> = (0..count).map(|_| one(&mut slow, own)).collect();
+                let actual: Vec<u8> = if round % 5 == 0 {
+                    let mut choose = |_| companions.choose(&mut fast, own).unwrap();
+                    (0..count).map(&mut choose).collect()
+                } else {
+                    let mut taken = vec![];
+                    companions
+                        .choose_many(&mut fast, own, count, &mut taken)
+                        .unwrap();
+                    codes(&taken, own).collect()
+                };
                 assert_eq!(actual, expected, "buffer {buffer} count {count}");
-                assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
+                assert_eq!(fast.buffered().len(), slow.buffered().len());
+                if round % 3 == 0 {
+                    assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
+                }
             }
         }
     }
