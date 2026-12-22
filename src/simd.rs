@@ -111,15 +111,20 @@ pub fn mix_words(state: &mut u64, words: &mut [[u8; 8]]) {
 /// How four draws compare: whether, in this order, the second is less than
 /// the first, the third than the first, the fourth than the first, the third
 /// than the second, the fourth than the second and the fourth than the third.
+/// `words` are the bytes that `BufferedCrypto::next_i32` makes them from.
 #[inline(always)]
-pub fn ranks(draws: [i32; 4]) -> usize {
+pub fn ranks(words: &[u8; 16]) -> usize {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::*;
         // SAFETY: every such processor has these instructions, and the array
         // has the vector's size.
         unsafe {
-            let draws = _mm_loadu_si128(draws.as_ptr().cast());
+            let maximum = _mm_set1_epi32(i32::MAX);
+            let words = _mm_loadu_si128(words.as_ptr().cast());
+            let draws = _mm_and_si128(words, maximum);
+            // The largest draw becomes the one before it.
+            let draws = _mm_add_epi32(draws, _mm_cmpeq_epi32(draws, maximum));
             let earlier = _mm_shuffle_epi32::<0b01_00_00_00>(draws);
             let later = _mm_shuffle_epi32::<0b10_11_10_01>(draws);
             let first = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(earlier, later)));
@@ -130,11 +135,16 @@ pub fn ranks(draws: [i32; 4]) -> usize {
         }
     }
     #[cfg(not(target_arch = "x86_64"))]
-    plain_ranks(draws)
+    plain_ranks(words)
 }
 #[cfg(any(test, not(target_arch = "x86_64")))]
-fn plain_ranks([a, b, c, d]: [i32; 4]) -> usize {
-    let less = |later: i32, earlier: i32| usize::from(later < earlier);
+fn plain_ranks(words: &[u8; 16]) -> usize {
+    let draw = |index: usize| {
+        let word: [u8; 4] = words[4 * index..][..4].try_into().unwrap();
+        (u32::from_le_bytes(word) & 0x7fff_ffff).min(0x7fff_fffe)
+    };
+    let [a, b, c, d] = [0, 1, 2, 3].map(draw);
+    let less = |later: u32, earlier: u32| usize::from(later < earlier);
     less(b, a)
         | less(c, a) << 1
         | less(d, a) << 2
@@ -447,8 +457,12 @@ mod tests {
     fn vectors_rank_draws_alike() {
         let mut state = 3;
         for _ in 0..50_000 {
-            let draws = std::array::from_fn(|_| (mix(&mut state) % 5) as i32 * 0x1fff_ffff);
-            assert_eq!(ranks(draws), plain_ranks(draws), "{draws:?}");
+            // Narrow, and at the top of the range.
+            let word = |_| ((mix(&mut state) % 7) as u32).wrapping_sub(3) << (mix(&mut state) & 8);
+            let words: [u32; 4] = std::array::from_fn(word);
+            let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+            let bytes = bytes.first_chunk().unwrap();
+            assert_eq!(ranks(bytes), plain_ranks(bytes), "{words:?}");
         }
     }
     #[test]
