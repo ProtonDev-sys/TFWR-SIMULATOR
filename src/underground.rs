@@ -363,6 +363,8 @@ pub struct Terrain {
     pub start_chunk: i32,
     pub longest_observed_chunks: usize,
     pub dirty: Vec<bool>,
+    /// The columns whose cell has what lies at its depth.
+    pub(crate) settled: Vec<bool>,
     pub loop_start: i32,
     pub maximum_uncovered_depth: i32,
     pub default_ground: Ground,
@@ -376,6 +378,7 @@ impl Terrain {
             start_chunk: 0,
             longest_observed_chunks: 0,
             dirty: vec![false; size.width as usize * size.height as usize],
+            settled: vec![false; size.width as usize * size.height as usize],
             loop_start: 0,
             maximum_uncovered_depth: 0,
             default_ground: Ground::default(),
@@ -416,7 +419,9 @@ impl Terrain {
     }
     pub fn mark_changed(&mut self, p: Position) {
         if self.size.contains(p) {
-            self.dirty[self.size.index(p)] = true;
+            let index = self.size.index(p);
+            self.dirty[index] = true;
+            self.settled[index] = false;
         }
     }
     pub fn set_chunk(&mut self, index: i32, chunk: Chunk, trim: bool) {
@@ -437,6 +442,7 @@ impl Terrain {
             self.longest_observed_chunks = self.longest_observed_chunks.max(self.chunks.len());
         }
         self.dirty.fill(true);
+        self.settled.fill(false);
     }
     pub fn trim_empty_top(&mut self) {
         while self
@@ -464,6 +470,7 @@ impl Terrain {
             start_chunk: self.start_chunk,
             longest_observed_chunks: self.longest_observed_chunks,
             dirty: self.dirty.clone(),
+            settled: self.settled.clone(),
             loop_start: 0,
             maximum_uncovered_depth: self.maximum_uncovered_depth,
             default_ground: self.default_ground,

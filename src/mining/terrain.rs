@@ -54,8 +54,20 @@ impl World {
         Ok(())
     }
     pub fn ensure_surface_ground(&mut self, p: Position) -> Result<()> {
+        let index = self.size.index(p);
+        if self.underground.settled[index] {
+            debug_assert!({
+                let cell = &self.cells[index];
+                let ground = self.underground.at(Point::new(p.x, p.y, cell.depth));
+                self.underground.chunk(cell.depth).is_some()
+                    && (cell.ground, cell.hardness) == (ground.name, ground.hardness)
+            });
+            return Ok(());
+        }
         self.ensure_mining_chunk(self.at(p).depth)?;
-        self.sync_mining_column(p)
+        self.sync_mining_column(p)?;
+        self.underground.settled[index] = true;
+        Ok(())
     }
     pub fn mining_ground(&mut self, p: Point) -> Result<Ground> {
         self.mining_ground_ref(p).cloned()

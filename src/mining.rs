@@ -396,6 +396,7 @@ impl Sweeper {
                 }
             }
         }
+        terrain.settled.fill(false);
         let mut neighbors = vec![0; size.width as usize * size.height as usize];
         for x in 0..size.width {
             for y in 0..size.height {

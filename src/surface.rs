@@ -4094,6 +4094,8 @@ impl World {
         self.non_zero_depth_cells = self.cells.iter().filter(|cell| cell.depth != 0).count();
         let depths = self.cells.iter().map(|cell| (cell.position, cell.depth));
         self.relief = Relief::new(self.size, depths);
+        self.underground.settled.clear();
+        self.underground.settled.resize(self.cells.len(), false);
     }
     /// Every change to a cell's depth goes through here, which keeps the
     /// count of dug cells.
@@ -4106,6 +4108,8 @@ impl World {
         }
         cell.depth = new_depth;
         self.relief.set(p, new_depth);
+        let index = self.size.index(p);
+        self.underground.settled[index] = false;
         if old == 0 {
             self.non_zero_depth_cells += 1;
         } else if new_depth == 0 {
