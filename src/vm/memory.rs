@@ -319,7 +319,7 @@ impl ScopeCopies<'_> {
                     }
                 }
                 Rest::Module(source, target) => {
-                    for position in 0..heap.store(source).len() {
+                    for position in 0..heap.store(source).values().len() {
                         let symbol = heap.store(source).field(position).symbol as usize;
                         if uses.members.get(symbol) == Some(&true) {
                             heap.copy_field(source, target, position, copies, self)?;

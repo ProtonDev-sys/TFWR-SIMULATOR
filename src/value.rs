@@ -505,7 +505,7 @@ impl Heap {
         let mut store = Namespace::default();
         for (name, value, is_static) in state.fields {
             let symbol = self.symbol(&name);
-            store.push(symbol, value, Flags::new(is_static, 0));
+            store.add(symbol, 0, value, Flags::new(is_static, 0));
         }
         store.version = state.version;
         self.stores[id.0 as usize] = Some(store);
@@ -1372,8 +1372,8 @@ impl Heap {
                 store.set(place, value, flags);
             }
             None => {
-                hint.set(store.len() as u32);
-                store.push(symbol, value, flags);
+                let place = store.add(symbol, known as usize, value, flags);
+                hint.set(place as u32);
             }
         }
     }
@@ -1389,7 +1389,9 @@ impl Heap {
         let flags = Flags::new(is_static, 0);
         match store.find(symbol) {
             Some(place) => store.set(place, value, flags),
-            None => store.push(symbol, value, flags),
+            None => {
+                store.add(symbol, 0, value, flags);
+            }
         }
     }
     pub fn namespace_lookup_symbol(

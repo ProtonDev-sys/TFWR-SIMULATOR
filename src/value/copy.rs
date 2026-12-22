@@ -130,7 +130,7 @@ impl Heap {
         copies: &mut CloneMap,
         scopes: &mut impl ScopeCloner,
     ) -> Result<()> {
-        let count = self.store(source).len();
+        let count = self.store(source).values().len();
         let mut values = Vec::with_capacity(count);
         let mut failure = None;
         for position in 0..count {
