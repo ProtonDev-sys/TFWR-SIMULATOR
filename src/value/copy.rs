@@ -130,69 +130,51 @@ impl Heap {
         copies: &mut CloneMap,
         scopes: &mut impl ScopeCloner,
     ) -> Result<()> {
-        let count = self.store(source).fields.len();
-        let mut fields = Vec::with_capacity(count);
+        let count = self.store(source).len();
+        let mut values = Vec::with_capacity(count);
         let mut failure = None;
         for position in 0..count {
             // Copying writes only to new objects and stores, never the source.
-            let binding = &self.store(source).fields[position];
-            let (symbol, value, is_static) = (binding.symbol, binding.value, binding.is_static);
+            let value = self.store(source).values()[position];
             match self.deep_copy_with(value, copies, scopes) {
-                Ok(value) => fields.push(Binding::new(symbol, value, is_static)),
+                Ok(value) => values.push(value),
                 Err(error) => {
                     failure = Some(error);
                     break;
                 }
             }
         }
-        let index = if failure.is_none() {
-            std::rc::Rc::clone(&self.store(source).index)
-        } else {
-            std::rc::Rc::new(
-                fields
-                    .iter()
-                    .enumerate()
-                    .map(|(position, binding)| (binding.symbol, position))
-                    .collect(),
-            )
-        };
-        let store = self.stores[target.0 as usize]
-            .as_mut()
-            .expect("live namespace");
-        debug_assert!(store.fields.is_empty() && store.version == 0);
-        // `version` counts sets, wrapping, from zero.
-        store.version = fields.len() as u32;
-        store.fields = fields;
-        store.index = index;
+        let mut store = self.take_store(target);
+        store.fill(self.store(source), values);
+        self.stores[target.0 as usize] = Some(store);
         failure.map_or(Ok(()), Err)
     }
-    /// Fills the new, empty store `target` like `source`, with nothing in
-    /// place of objects. What it knows of functions holds for the copies that
-    /// are put there later.
+    fn take_store(&mut self, store: StoreId) -> Namespace {
+        let slot = self.stores[store.0 as usize].as_mut();
+        std::mem::take(slot.expect("live namespace"))
+    }
+    /// Fills the store `target`, which is new or was emptied, like `source`,
+    /// with nothing in place of objects. What it knows of functions holds for
+    /// the copies that are put there later.
     pub(crate) fn outline(&mut self, source: StoreId, target: StoreId) -> Result<()> {
-        let source = self.store(source);
-        let mut fields = source.fields.clone();
-        for field in &mut fields {
-            if field.value == Value::Null {
-                return Err(ValueError::new("NullReferenceException"));
-            }
-            if field.value.object().is_some() {
-                field.value = Value::Unassigned;
-            }
+        let mut store = self.take_store(target);
+        let complete = store.outline(self.store(source));
+        self.stores[target.0 as usize] = Some(store);
+        if complete {
+            Ok(())
+        } else {
+            Err(ValueError::new("NullReferenceException"))
         }
-        let index = std::rc::Rc::clone(&source.index);
-        let store = self.stores[target.0 as usize]
-            .as_mut()
-            .expect("live namespace");
-        store.version = fields.len() as u32;
-        store.fields = fields;
-        store.index = index;
-        Ok(())
+    }
+    /// Orders the names of a store (see `Namespace::arrange`).
+    pub(crate) fn arrange(&mut self, store: StoreId, order: &[u32]) {
+        let slot = self.stores[store.0 as usize].as_mut();
+        slot.expect("live namespace").arrange(order);
     }
     /// Forgets the fields of a store, which `outline` fills again.
     pub(crate) fn empty_store(&mut self, store: StoreId) {
         let slot = self.stores[store.0 as usize].as_mut();
-        slot.expect("live namespace").fields.clear();
+        slot.expect("live namespace").values_mut().clear();
     }
     /// Puts the copies of `functions`, which are the positions of functions in
     /// `source`, the functions and copies of them, in the outlined `target`.
@@ -204,20 +186,19 @@ impl Heap {
         functions: &[(u32, Value, Value)],
         copies: &mut CloneMap,
     ) {
-        let slot = self.stores[target.0 as usize].as_mut();
-        let mut fields = std::mem::take(&mut slot.expect("live namespace").fields);
-        let known = &self.store(source).fields;
+        let mut store = self.take_store(target);
+        let values = store.values_mut();
+        let known = self.store(source).values();
         for &(position, function, copy) in functions {
             let position = position as usize;
-            if known[position].value == function
+            if known[position] == function
                 && let (Some(function), Some(id)) = (function.object(), copy.object())
             {
-                fields[position].value = copy;
+                values[position] = copy;
                 copies.objects.insert(function, id);
             }
         }
-        let slot = self.stores[target.0 as usize].as_mut();
-        slot.expect("live namespace").fields = fields;
+        self.stores[target.0 as usize] = Some(store);
     }
     /// Those of `positions` where `source` has a function whose names resolve
     /// in the module's own scope, with it and its copy in `target`, whose
@@ -231,7 +212,7 @@ impl Heap {
     ) -> (Vec<(u32, Value, Value)>, Vec<u32>) {
         let (mut functions, mut others) = (vec![], vec![]);
         for &position in positions {
-            let value = |store: StoreId| self.store(store).fields[position as usize].value;
+            let value = |store: StoreId| self.store(store).values()[position as usize];
             let (function, copy) = (value(source), value(target));
             match self.get(copy) {
                 Some(Object::Function(copied))
@@ -254,14 +235,14 @@ impl Heap {
         copies: &mut CloneMap,
         scopes: &mut impl ScopeCloner,
     ) -> Result<()> {
-        if self.store(target).fields[position].value != Value::Unassigned {
+        if self.store(target).values()[position] != Value::Unassigned {
             return Ok(());
         }
-        let value = self.store(source).fields[position].value;
+        let value = self.store(source).values()[position];
         if value != Value::Unassigned {
             let copy = self.deep_copy_with(value, copies, scopes)?;
             let store = self.stores[target.0 as usize].as_mut();
-            store.expect("live namespace").fields[position].value = copy;
+            store.expect("live namespace").values_mut()[position] = copy;
         }
         Ok(())
     }
@@ -720,6 +701,10 @@ impl Heap {
     /// return unchanged or containers that can be frozen too.
     #[inline]
     fn represent(&mut self, id: ObjId) -> Option<ObjId> {
+        let mark = self.sharing.as_deref()?.marks[id.0 as usize];
+        if mark & FROZEN == 0 && self.is_constant(id) {
+            return Some(id);
+        }
         let sharing = self.sharing.as_deref_mut()?;
         let mark = &mut sharing.marks[id.0 as usize];
         if *mark & RESULT != 0 || sharing.real {
@@ -906,8 +891,9 @@ impl Heap {
         };
         let sharing = self.sharing.as_mut().expect("sharing");
         let mut hold = |value: Value| {
+            // Nobody writes to a constant.
             if let Some(child) = value.object()
-                && sharing.marks[child.0 as usize] & FROZEN != 0
+                && sharing.marks[child.0 as usize] & (FROZEN | CONSTANT) == FROZEN
             {
                 sharing.hold(child, id);
             }

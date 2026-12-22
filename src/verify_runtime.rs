@@ -27,7 +27,7 @@ pub fn snapshot(execution: &Execution) -> Result<Json, String> {
         };
         let globals = execution.vm.scopes[state.active.globals as usize].fields;
         let mut variables = BTreeMap::new();
-        for binding in &execution.vm.heap.store(globals).fields {
+        for binding in execution.vm.heap.store(globals).fields() {
             variables.insert(
                 execution.vm.heap.symbol_name(binding.symbol).to_owned(),
                 json!([

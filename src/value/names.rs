@@ -74,7 +74,7 @@ mod tests {
             );
             heap.store_set(store, name.clone(), Value::Bool(true), true);
         }
-        for (binding, expected) in heap.store(store).fields.iter().zip(&names) {
+        for (binding, expected) in heap.store(store).fields().zip(&names) {
             assert_eq!(heap.symbol_name(binding.symbol), expected);
             assert_eq!(
                 heap.store_get(store, expected.as_str()),

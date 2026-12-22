@@ -13,7 +13,7 @@ use super::schedule::Reply;
 use super::wait::{TURNS, WATCHED, ordered};
 use super::*;
 use crate::script::{floor_division, modulo};
-use crate::value::Elements;
+use crate::value::{Elements, Flags};
 
 /// How the interpreter left its loop.
 pub(super) enum Exit {
@@ -109,8 +109,8 @@ impl Engine {
     /// What a builtin's name means where it may not be the builtin.
     #[cold]
     fn named(&mut self, globals: StoreId, name: &GlobalName, code: usize) -> Fallible<Named> {
-        let binding = global(&self.vm.heap, globals, name)?;
-        let (value, is_static) = (binding.value, binding.is_static);
+        let (value, flags) = global(&self.vm.heap, globals, name)?;
+        let is_static = flags.get().is_static();
         if value != self.vm.builtins[code] {
             return Ok(Named::Other(value, Value::Bool(is_static)));
         }
@@ -191,8 +191,9 @@ impl Engine {
     }
     #[inline(never)]
     fn define(&mut self, module: u32, scope: u32, name: &GlobalName, function: u32) -> Value {
+        let name = self.vm.heap.shared_name(name.symbol);
         self.vm.heap.function(Function {
-            name: Rc::clone(&name.text),
+            name,
             implementation: Implementation::Script {
                 module,
                 node: self.modules[module as usize].first + function,
@@ -215,20 +216,19 @@ impl Engine {
     ) -> Fallible<(Value, bool, Option<Value>, i64)> {
         let binding = match self.vm.heap.get(object) {
             Some(Object::Module(module)) => {
-                match self.vm.heap.field(module.fields, name.symbol, &name.hint) {
-                    Some(binding) if binding.value != Value::Unassigned => {
-                        (binding.value, binding.is_static)
-                    }
-                    _ => return abort("error_invalid_const"),
-                }
+                let (value, flags) = global(&self.vm.heap, module.fields, name)?;
+                (value, flags.get().is_static())
             }
-            Some(Object::Bag { .. }) => self.vm.heap.namespace_lookup(object, &name.text)?,
+            Some(Object::Bag { .. }) => {
+                let heap = &self.vm.heap;
+                heap.namespace_lookup(object, heap.symbol_name(name.symbol))?
+            }
             _ => {
                 if shadowed {
                     return abort("method named like a local");
                 }
-                let binding = global(&self.vm.heap, globals, name)?;
-                let (value, is_static) = (binding.value, binding.is_static);
+                let (value, flags) = global(&self.vm.heap, globals, name)?;
+                let is_static = flags.get().is_static();
                 if !matches!(self.vm.heap.get(value), Some(Object::Function(_))) {
                     return abort("error_unknown_method");
                 }
@@ -478,11 +478,8 @@ impl Engine {
                             if registers.len() < start + size {
                                 registers.resize((start + size) * 2, Value::Null);
                             }
-                            let (scope, fields) = if count == callee.parameters as usize
-                                && callee.cleared.is_empty()
-                                && !callee.captures
-                                && callee.hops == 0
-                            {
+                            let ready = count == callee.parameters as usize && callee.plain;
+                            let (scope, fields) = if ready {
                                 (lexical, $fields)
                             } else {
                                 self.enter(
@@ -811,30 +808,31 @@ impl Engine {
                             }
                         }
                         Op::LoadGlobal { to, name } => {
-                            let binding =
+                            let (value, _) =
                                 global(&self.vm.heap, globals, &unit.names[name as usize])?;
-                            set!(to, binding.value);
+                            set!(to, value);
                         }
                         Op::LoadGlobalFlag { to, name } => {
-                            let binding =
+                            let (value, flags) =
                                 global(&self.vm.heap, globals, &unit.names[name as usize])?;
-                            set!(to, binding.value);
-                            set!(to + 1, Value::Bool(binding.is_static));
+                            let is_static = flags.get().is_static();
+                            set!(to, value);
+                            set!(to + 1, Value::Bool(is_static));
                         }
                         Op::StoreGlobal { name, from } => {
                             let name = &unit.names[name as usize];
                             let value = get!(from);
-                            self.vm
-                                .heap
-                                .set_field(globals, name.symbol, &name.hint, value, false);
+                            let heap = &mut self.vm.heap;
+                            let flags = Flags::default();
+                            heap.set_field(globals, name.symbol, &name.hint, value, flags);
                         }
                         Op::MoveGlobal { to, from } => {
-                            let value =
-                                global(&self.vm.heap, globals, &unit.names[from as usize])?.value;
+                            let (value, flags) =
+                                global(&self.vm.heap, globals, &unit.names[from as usize])?;
+                            let flags = Flags::new(false, flags.get().callee());
                             let name = &unit.names[to as usize];
-                            self.vm
-                                .heap
-                                .set_field(globals, name.symbol, &name.hint, value, false);
+                            let heap = &mut self.vm.heap;
+                            heap.set_field(globals, name.symbol, &name.hint, value, flags);
                         }
                         Op::LoadScope { to, hops, slot } | Op::LoadScopeFlag { to, hops, slot } => {
                             let scope = self.vm.hop(drone.frame.scope, hops);
@@ -944,7 +942,7 @@ impl Engine {
                                 result = self.vm.pair(
                                     window[base as usize + index],
                                     window[base as usize + index + 1],
-                                    unit.operators[operators as usize + index],
+                                    unit.rare.operators[operators as usize + index],
                                     &mut steps,
                                     &self.host,
                                     true,
@@ -1014,7 +1012,7 @@ impl Engine {
                             node,
                         } => {
                             let kind = if tuple { Collect::Tuple } else { Collect::List };
-                            let values = &unit.templates[template as usize];
+                            let values = &unit.rare.templates[template as usize];
                             let (value, steps) = self.build_from(kind, module, node, values)?;
                             set!(to, value);
                             charge!(steps);
@@ -1148,11 +1146,9 @@ impl Engine {
                                 register => window[register as usize] == Value::Bool(true),
                             };
                             let name = &unit.names[member as usize];
-                            self.vm.heap.namespace_set(
-                                get!(object),
-                                name.text.to_string(),
-                                get!(from),
-                            )?;
+                            let heap = &mut self.vm.heap;
+                            let name = heap.symbol_name(name.symbol).to_string();
+                            heap.namespace_set(get!(object), name, get!(from))?;
                             charge!(i64::from(!is_static));
                         }
                         Op::UpdateAttribute {
@@ -1172,14 +1168,14 @@ impl Engine {
                             if !matches!(self.vm.heap.get(object), Some(Object::Module(_))) {
                                 return abort("error_attribute_on_non_module");
                             }
-                            let before = self.vm.heap.namespace_lookup(object, &name.text)?.0;
+                            let name = self.vm.heap.shared_name(name.symbol);
+                            let before = self.vm.heap.namespace_lookup(object, &name)?.0;
                             if before == Value::Unassigned {
                                 return abort("error_invalid_const");
                             }
                             let (value, steps) = self.updated(op, before, get!(from))?;
-                            self.vm
-                                .heap
-                                .namespace_set(object, name.text.to_string(), value)?;
+                            let heap = &mut self.vm.heap;
+                            heap.namespace_set(object, name.to_string(), value)?;
                             charge!(i64::from(steps + i32::from(!is_static)));
                         }
                         Op::Method {
@@ -1237,11 +1233,11 @@ impl Engine {
                             count,
                             to,
                         } => {
-                            let binding =
+                            let (value, flags) =
                                 global(&self.vm.heap, globals, &unit.names[name as usize])?;
-                            let (value, free) = (binding.value, binding.is_static);
+                            let free = flags.get().is_static();
                             let scope = drone.frame.scope;
-                            let known = binding.callee.get();
+                            let known = flags.get().callee();
                             if known != 0 && unit.hops == 0 {
                                 let (index, first) = (usize::from(known) - 1, first as usize);
                                 let count = count as usize;
@@ -1257,9 +1253,8 @@ impl Engine {
                                     ..
                                 })) = self.vm.heap.get(value)
                                 && *lexical == scope
-                                && let Ok(number) = u16::try_from(node + 1)
                             {
-                                binding.callee.set(number);
+                                flags.set(Flags::new(free, Flags::callee_of(*node)));
                             }
                             enter!(value, Value::Bool(free), false, first, count, to);
                         }
@@ -1305,12 +1300,12 @@ impl Engine {
                         }
                         Op::BuiltinFlag { code, to, name } => {
                             let is_static = self.ready[code as usize] || {
-                                let binding =
+                                let (value, flags) =
                                     global(&self.vm.heap, globals, &unit.names[name as usize])?;
-                                if binding.value != self.vm.builtins[code as usize] {
+                                if value != self.vm.builtins[code as usize] {
                                     return abort("rebound builtin's flag");
                                 }
-                                binding.is_static
+                                flags.get().is_static()
                             };
                             set!(to, Value::Bool(is_static));
                         }
@@ -1455,9 +1450,15 @@ impl Engine {
                         } => {
                             let name = &unit.names[name as usize];
                             let value = self.define(module, drone.frame.scope, name, function);
-                            self.vm
-                                .heap
-                                .set_field(globals, name.symbol, &name.hint, value, stable);
+                            let callee = if unit.hops == 0 {
+                                let first = self.modules[module as usize].first;
+                                Flags::callee_of(first + function)
+                            } else {
+                                0
+                            };
+                            let flags = Flags::new(stable, callee);
+                            let heap = &mut self.vm.heap;
+                            heap.set_field(globals, name.symbol, &name.hint, value, flags);
                             charge!(1);
                         }
                         Op::DefineScope {

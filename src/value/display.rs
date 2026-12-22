@@ -106,7 +106,7 @@ impl Heap {
                     }
                     Object::Module(module) => {
                         let mut children = vec![];
-                        for binding in &self.store(module.fields).fields {
+                        for binding in self.store(module.fields).fields() {
                             children.push(format!(
                                 "{}:{}:{}",
                                 self.symbol_name(binding.symbol)

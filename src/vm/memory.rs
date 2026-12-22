@@ -130,6 +130,8 @@ pub(super) struct Uses {
     pub functions: Vec<Rc<[Use]>>,
     /// By symbol: whether code reads an attribute of that name.
     pub members: Vec<bool>,
+    /// The names functions read, those of one function together.
+    pub order: Vec<u32>,
 }
 /// Stores with parts still to copy.
 enum Rest {
@@ -317,8 +319,8 @@ impl ScopeCopies<'_> {
                     }
                 }
                 Rest::Module(source, target) => {
-                    for position in 0..heap.store(source).fields.len() {
-                        let symbol = heap.store(source).fields[position].symbol as usize;
+                    for position in 0..heap.store(source).len() {
+                        let symbol = heap.store(source).field(position).symbol as usize;
                         if uses.members.get(symbol) == Some(&true) {
                             heap.copy_field(source, target, position, copies, self)?;
                         }
@@ -459,7 +461,8 @@ impl Vm {
         if fields == NO_STORE {
             return Ok((self.copy_used(values, Some(uses))?, None));
         }
-        let names = self.heap.store(fields).fields.len();
+        self.heap.arrange(fields, &uses.order);
+        let names = self.heap.store(fields).len();
         let estate = estates
             .iter()
             .position(|estate| {

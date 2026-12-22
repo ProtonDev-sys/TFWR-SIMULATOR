@@ -181,8 +181,7 @@ pub fn verify(reader: impl BufRead) -> Result<Verification, String> {
                     expected_globals = machine
                         .heap
                         .store(globals)
-                        .fields
-                        .iter()
+                        .fields()
                         .filter(|binding| {
                             variables.contains(machine.heap.symbol_name(binding.symbol))
                         })

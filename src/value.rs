@@ -11,12 +11,15 @@ mod copy;
 mod display;
 mod gc;
 mod names;
+mod namespace;
 #[cfg(test)]
 mod tests;
 pub mod verify;
 pub use copy::{CloneMap, ScopeCloner};
 pub use display::ValueFormatter;
 pub use gc::{Collection, ScopeRoots};
+pub(crate) use namespace::Flags;
+pub use namespace::{Binding, Namespace};
 
 /// Ordinal search over UTF-16 code units, including unpaired surrogates.
 pub fn contains_utf16(text: &[u16], pattern: &[u16]) -> bool {
@@ -277,39 +280,6 @@ pub struct DroneHandle {
     pub return_value: Option<Value>,
 }
 
-#[derive(Clone, Debug)]
-/// A namespace field. Its name is the interned symbol: `Heap::symbol_name`.
-pub struct Binding {
-    pub symbol: u32,
-    pub value: Value,
-    pub is_static: bool,
-    /// One more than the number of the script function that `value` is, if
-    /// its names resolve right here. Zero when that is not known.
-    pub(crate) callee: std::cell::Cell<u16>,
-}
-impl Binding {
-    pub(crate) fn new(symbol: u32, value: Value, is_static: bool) -> Self {
-        Self {
-            symbol,
-            value,
-            is_static,
-            callee: Default::default(),
-        }
-    }
-    #[inline(always)]
-    fn set(&mut self, value: Value, is_static: bool) {
-        self.value = value;
-        self.is_static = is_static;
-        self.callee.set(0);
-    }
-}
-#[derive(Clone, Debug, Default)]
-pub struct Namespace {
-    pub fields: Vec<Binding>,
-    index: std::rc::Rc<HashMap<u32, usize, std::hash::BuildHasherDefault<names::SymbolHasher>>>,
-    pub version: u32,
-}
-
 /// A table slot index stored as index + 1, so a link fits in 4 bytes:
 /// `Option<Slot>` where `Option<usize>` takes 16.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -515,8 +485,7 @@ impl Heap {
             format_version: 1,
             version: store.version,
             fields: store
-                .fields
-                .iter()
+                .fields()
                 .map(|b| (self.symbol_name(b.symbol).to_owned(), b.value, b.is_static))
                 .collect(),
         })
@@ -533,15 +502,12 @@ impl Heap {
         {
             return Err(ValueError::new("invalid_namespace_snapshot"));
         }
-        let mut store = Namespace {
-            version: state.version,
-            ..Default::default()
-        };
+        let mut store = Namespace::default();
         for (name, value, is_static) in state.fields {
             let symbol = self.symbol(&name);
-            std::rc::Rc::make_mut(&mut store.index).insert(symbol, store.fields.len());
-            store.fields.push(Binding::new(symbol, value, is_static));
+            store.push(symbol, value, Flags::new(is_static, 0));
         }
+        store.version = state.version;
         self.stores[id.0 as usize] = Some(store);
         Ok(())
     }
@@ -716,7 +682,7 @@ mod native_hash_tests {
         let state = heap.namespace_snapshot_v1(store).unwrap();
         assert_eq!(state.version, 39);
         assert_eq!(heap.store_get(store, "self"), Some((module, true)));
-        assert_eq!(heap.symbol_name(heap.store(store).fields[1].symbol), "last");
+        assert_eq!(heap.symbol_name(heap.store(store).field(1).symbol), "last");
         let mut bad = state.clone();
         bad.fields.push(bad.fields[0].clone());
         assert!(heap.import_namespace_v1(store, bad).is_err());
@@ -1007,7 +973,7 @@ impl Sharing {
 #[derive(Default, Debug)]
 pub struct Symbols {
     numbers: HashMap<String, u32, std::hash::BuildHasherDefault<names::NameHasher>>,
-    names: Vec<Box<str>>,
+    names: Vec<std::rc::Rc<str>>,
 }
 
 pub enum Utf16<'a> {
@@ -1319,6 +1285,9 @@ impl Heap {
     pub fn symbol_name(&self, symbol: u32) -> &str {
         &self.symbols.names[symbol as usize]
     }
+    pub(crate) fn shared_name(&self, symbol: u32) -> std::rc::Rc<str> {
+        self.symbols.names[symbol as usize].clone()
+    }
     /// Hands the interner on, e.g. to the next run on this thread.
     pub fn take_symbols(&mut self) -> Symbols {
         std::mem::take(&mut self.symbols)
@@ -1337,9 +1306,9 @@ impl Heap {
     #[inline]
     pub fn store_get_symbol(&self, id: StoreId, symbol: u32) -> Option<(Value, bool)> {
         let store = self.store(id);
-        store.index.get(&symbol).map(|index| {
-            let b = &store.fields[*index];
-            (b.value, b.is_static)
+        store.find(symbol).map(|place| {
+            let field = store.field(place);
+            (field.value, field.is_static)
         })
     }
     pub fn store_set(&mut self, id: StoreId, name: String, value: Value, is_static: bool) {
@@ -1355,46 +1324,35 @@ impl Heap {
     /// learned from one namespace usually holds for its copies as well.
     #[inline]
     pub fn store_position(&self, id: StoreId, symbol: u32, hint: usize) -> Option<usize> {
-        let store = self.store(id);
-        if store
-            .fields
-            .get(hint)
-            .is_some_and(|binding| binding.symbol == symbol)
-        {
-            return Some(hint);
-        }
-        store.index.get(&symbol).copied()
+        self.store(id).place(symbol, hint)
     }
     #[inline]
-    pub fn store_binding(&self, id: StoreId, position: usize) -> &Binding {
-        &self.store(id).fields[position]
+    pub fn store_binding(&self, id: StoreId, position: usize) -> Binding {
+        self.store(id).field(position)
     }
     #[inline]
     pub fn store_update(&mut self, id: StoreId, position: usize, value: Value, is_static: bool) {
         let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
-        store.version = store.version.wrapping_add(1);
-        store.fields[position].set(value, is_static);
+        store.set(position, value, Flags::new(is_static, 0));
     }
-    /// The binding of `symbol`, found through a position hint that later
-    /// lookups at the same place reuse.
+    /// The namespace that has `symbol` and its place in it, found through a
+    /// position hint that later lookups at the same place reuse.
     #[inline(always)]
     pub(crate) fn field(
         &self,
         id: StoreId,
         symbol: u32,
         hint: &std::cell::Cell<u32>,
-    ) -> Option<&Binding> {
+    ) -> Option<(&Namespace, usize)> {
         let store = self.stores[id.0 as usize].as_ref()?;
-        if let Some(binding) = store.fields.get(hint.get() as usize)
-            && binding.symbol == symbol
-        {
-            return Some(binding);
+        let known = hint.get();
+        let place = store.place(symbol, known as usize)?;
+        if place as u32 != known {
+            hint.set(place as u32);
         }
-        let position = *store.index.get(&symbol)?;
-        hint.set(position as u32);
-        store.fields.get(position)
+        Some((store, place))
     }
-    /// Sets the binding of `symbol`, looked up like `field`.
+    /// Sets the field of `symbol`, looked up like `field`.
     #[inline(always)]
     pub(crate) fn set_field(
         &mut self,
@@ -1402,19 +1360,21 @@ impl Heap {
         symbol: u32,
         hint: &std::cell::Cell<u32>,
         value: Value,
-        is_static: bool,
+        flags: Flags,
     ) {
-        if let Some(store) = self.stores[id.0 as usize].as_mut()
-            && let Some(binding) = store.fields.get_mut(hint.get() as usize)
-            && binding.symbol == symbol
-        {
-            binding.set(value, is_static);
-            store.version = store.version.wrapping_add(1);
-            return;
-        }
-        self.store_set_symbol(id, symbol, value, is_static);
-        if let Some(position) = self.store_position(id, symbol, hint.get() as usize) {
-            hint.set(position as u32);
+        let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
+        let known = hint.get();
+        match store.place(symbol, known as usize) {
+            Some(place) => {
+                if place as u32 != known {
+                    hint.set(place as u32);
+                }
+                store.set(place, value, flags);
+            }
+            None => {
+                hint.set(store.len() as u32);
+                store.push(symbol, value, flags);
+            }
         }
     }
     /// A new store with the same fields as `template`.
@@ -1426,13 +1386,10 @@ impl Heap {
     }
     pub fn store_set_symbol(&mut self, id: StoreId, symbol: u32, value: Value, is_static: bool) {
         let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
-        store.version = store.version.wrapping_add(1);
-        if let Some(index) = store.index.get(&symbol).copied() {
-            store.fields[index].set(value, is_static);
-        } else {
-            let index = store.fields.len();
-            std::rc::Rc::make_mut(&mut store.index).insert(symbol, index);
-            store.fields.push(Binding::new(symbol, value, is_static));
+        let flags = Flags::new(is_static, 0);
+        match store.find(symbol) {
+            Some(place) => store.set(place, value, flags),
+            None => store.push(symbol, value, flags),
         }
     }
     pub fn namespace_lookup_symbol(
@@ -2047,7 +2004,7 @@ impl Heap {
                 }
             }
             Some(Object::Module(module)) => {
-                return Ok(self.store(module.fields).fields.len() as i32);
+                return Ok(self.store(module.fields).len() as i32);
             }
             Some(Object::Sequence(_)) => return Err(ValueError::new("NotImplementedException")),
             _ => return Ok(1),

@@ -1265,7 +1265,7 @@ impl Vm {
         }
         if unpack_all {
             let version = self.heap.store(metadata.fields).version;
-            let fields = self.heap.store(metadata.fields).fields.clone();
+            let fields: Vec<_> = self.heap.store(metadata.fields).fields().collect();
             for binding in fields {
                 if self.heap.store(metadata.fields).version != version {
                     break;

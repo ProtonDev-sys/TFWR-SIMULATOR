@@ -391,7 +391,6 @@ pub(super) struct GlobalName {
     pub symbol: u32,
     /// Position the symbol last had in a namespace.
     pub hint: Cell<u32>,
-    pub text: Rc<str>,
 }
 
 /// Where an import binds a name.
@@ -410,41 +409,51 @@ pub(super) struct ImportSite {
     pub targets: Vec<Target>,
 }
 
-/// One function body or module root.
+/// One function body or module root. What a call reads is in front, in the
+/// cache line of the reference counts.
+#[repr(C)]
 pub(super) struct Unit {
-    pub ops: Box<[Op]>,
-    /// Zero-operation charges after each instruction.
-    pub zeros: Box<[u8]>,
-    pub constants: Box<[Value]>,
-    pub names: Box<[GlobalName]>,
-    pub operators: Box<[Operator]>,
-    pub templates: Box<[Box<[Value]>]>,
-    pub imports: Box<[ImportSite]>,
-    /// Registers that must start unassigned.
-    pub cleared: Box<[u16]>,
-    /// Values of missing trailing arguments. `None` needs the reference.
-    pub defaults: Box<[Option<Value>]>,
     pub parameters: u16,
     /// Registers of the whole frame.
     pub size: u16,
-    /// Locals live in a scope that nested functions can keep.
-    pub captures: bool,
-    /// Slots of that scope, and the slot of each parameter.
-    pub slots: u16,
-    pub parameter_slots: Box<[u16]>,
     /// Parents between the scope a frame resolves outer names in and its
     /// module's scope.
     pub hops: u16,
     /// Yields of `global` statements that start the body.
     pub yields: u16,
-    /// Features the body uses. A checked unit tests them as it runs; any
-    /// other unit needs all of them unlocked.
-    pub features: u16,
+    /// Tells the units of a module apart.
+    pub number: u32,
+    /// Calls with all arguments have nothing to prepare but the frame.
+    pub plain: bool,
+    /// Locals live in a scope that nested functions can keep.
+    pub captures: bool,
     pub checked: bool,
     /// A module body rather than a function.
     pub root: bool,
-    /// Tells the units of a module apart.
-    pub number: u32,
+    pub ops: Box<[Op]>,
+    pub constants: Box<[Value]>,
+    pub names: Box<[GlobalName]>,
+    /// Zero-operation charges after each instruction.
+    pub zeros: Box<[u8]>,
+    /// Registers that must start unassigned.
+    pub cleared: Box<[u16]>,
+    pub rare: Box<Rare>,
+}
+/// What few instructions and calls need.
+#[derive(Default)]
+pub(super) struct Rare {
+    pub operators: Box<[Operator]>,
+    pub templates: Box<[Box<[Value]>]>,
+    pub imports: Box<[ImportSite]>,
+    /// Values of missing trailing arguments. `None` needs the reference.
+    pub defaults: Box<[Option<Value>]>,
+    /// Slots of the scope of a unit that captures, and the slot of each
+    /// parameter.
+    pub slots: u16,
+    pub parameter_slots: Box<[u16]>,
+    /// Features the body uses. A checked unit tests them as it runs; any
+    /// other unit needs all of them unlocked.
+    pub features: u16,
 }
 
 #[derive(Default)]
@@ -473,6 +482,8 @@ pub(in crate::vm) struct ProgramCode {
 pub(super) struct ModuleUses {
     pub functions: Vec<Rc<[Use]>>,
     pub members: Vec<u32>,
+    /// The names of all functions, one function after the other.
+    pub order: Vec<u32>,
 }
 
 impl ProgramCode {
@@ -512,6 +523,7 @@ impl ProgramCode {
         self.uses.get_or_init(|| {
             let mut functions = vec![BTreeSet::new(); self.functions.len()];
             let mut members = BTreeSet::new();
+            let mut order = vec![];
             let mut pending = vec![(program.root, None)];
             while let Some((id, function)) = pending.pop() {
                 let node = &program.nodes[id];
@@ -528,7 +540,9 @@ impl ProgramCode {
                     let symbol = heap.symbol(name);
                     let mut next = function;
                     while let Some(number) = next {
-                        functions[number as usize].insert(symbol);
+                        if functions[number as usize].insert(symbol) {
+                            order.push(symbol);
+                        }
                         next = self.functions[number as usize].parent;
                     }
                 };
@@ -564,6 +578,7 @@ impl ProgramCode {
                     })
                     .collect(),
                 members: members.into_iter().collect(),
+                order,
             }
         })
     }
@@ -586,7 +601,7 @@ impl ProgramCode {
         let lean = versions
             .lean
             .get_or_init(|| Rc::new(Lower::run(self, program, number, false, heap, host)));
-        if lean.features & !unlocked == 0 {
+        if lean.rare.features & !unlocked == 0 {
             return Some(Rc::clone(lean));
         }
         let checked = versions
@@ -739,27 +754,22 @@ impl<'a, H: Host> Lower<'a, H> {
             depth: 0,
         };
         let mut unit = lower.body().unwrap_or_else(|Unsupported| Unit {
-            // Entering the body aborts, whatever it is.
-            ops: Box::new([Op::Abort, Op::Terminate]),
-            zeros: Box::new([0, 0]),
-            constants: Box::default(),
-            names: Box::default(),
-            operators: Box::default(),
-            templates: Box::default(),
-            imports: Box::default(),
-            cleared: Box::default(),
-            defaults: Box::default(),
             parameters: 0,
             size: 4,
-            captures: false,
-            slots: 0,
-            parameter_slots: Box::default(),
             hops: 0,
             yields: 0,
-            features: 0,
+            number: 0,
+            plain: true,
+            captures: false,
             checked: false,
             root: function.is_none(),
-            number: 0,
+            // Entering the body aborts, whatever it is.
+            ops: Box::new([Op::Abort, Op::Terminate]),
+            constants: Box::default(),
+            names: Box::default(),
+            zeros: Box::new([0, 0]),
+            cleared: Box::default(),
+            rare: Box::default(),
         });
         unit.checked = checked;
         unit.number = function.map_or(0, |number| number + 1);
@@ -851,26 +861,29 @@ impl<'a, H: Host> Lower<'a, H> {
         self.emit(Op::Terminate);
         self.resolve();
         Ok(Unit {
-            ops: std::mem::take(&mut self.ops).into(),
-            zeros: std::mem::take(&mut self.zeros).into(),
-            constants: std::mem::take(&mut self.constants).into(),
-            names: std::mem::take(&mut self.names).into(),
-            operators: std::mem::take(&mut self.operators).into(),
-            templates: std::mem::take(&mut self.templates).into(),
-            imports: std::mem::take(&mut self.imports).into(),
-            cleared: self.cleared.iter().copied().collect(),
-            defaults: defaults.into(),
             parameters,
             size: self.size + 4,
-            captures: self.captures,
-            slots,
-            parameter_slots: parameter_slots.into(),
             hops,
             yields,
-            features: self.features,
+            number: 0,
+            plain: self.cleared.is_empty() && !self.captures && hops == 0,
+            captures: self.captures,
             checked: false,
             root: self.function.is_none(),
-            number: 0,
+            ops: std::mem::take(&mut self.ops).into(),
+            constants: std::mem::take(&mut self.constants).into(),
+            names: std::mem::take(&mut self.names).into(),
+            zeros: std::mem::take(&mut self.zeros).into(),
+            cleared: self.cleared.iter().copied().collect(),
+            rare: Box::new(Rare {
+                operators: std::mem::take(&mut self.operators).into(),
+                templates: std::mem::take(&mut self.templates).into(),
+                imports: std::mem::take(&mut self.imports).into(),
+                defaults: defaults.into(),
+                slots,
+                parameter_slots: parameter_slots.into(),
+                features: self.features,
+            }),
         })
     }
     /// A default whose evaluation costs nothing and reads no variable.
@@ -1041,7 +1054,6 @@ impl<'a, H: Host> Lower<'a, H> {
             self.names.push(GlobalName {
                 symbol,
                 hint: Cell::new(0),
-                text: text.into(),
             });
         }
         Ok(number)

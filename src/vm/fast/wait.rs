@@ -807,14 +807,14 @@ impl Engine {
                 }
                 Op::LoadGlobal { to, name } => {
                     let name = &unit.names[name as usize];
-                    let binding = global(&self.vm.heap, level.globals, name)?;
-                    set!(to, binding.value, None);
+                    let (value, _) = global(&self.vm.heap, level.globals, name)?;
+                    set!(to, value, None);
                 }
                 Op::LoadGlobalFlag { to, name } => {
                     let name = &unit.names[name as usize];
-                    let binding = global(&self.vm.heap, level.globals, name)?;
-                    let is_static = binding.is_static;
-                    set!(to, binding.value, None);
+                    let (value, flags) = global(&self.vm.heap, level.globals, name)?;
+                    let is_static = flags.get().is_static();
+                    set!(to, value, None);
                     set!(to + 1, Value::Bool(is_static), None);
                 }
                 Op::LoadScope { to, hops, slot } | Op::LoadScopeFlag { to, hops, slot } => {
@@ -975,8 +975,8 @@ impl Engine {
                     to,
                 } => {
                     let name = &unit.names[name as usize];
-                    let binding = global(&self.vm.heap, level.globals, name)?;
-                    let (function, free) = (binding.value, binding.is_static);
+                    let (function, flags) = global(&self.vm.heap, level.globals, name)?;
+                    let free = flags.get().is_static();
                     let callee = self.go_down(&mut level, stage, function, base, count, to)?;
                     let Some(owed) = callee else {
                         return Ok(false);

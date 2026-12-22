@@ -170,9 +170,10 @@ impl Heap {
                         self.stores[index]
                             .as_ref()
                             .unwrap()
-                            .fields
+                            .values()
                             .iter()
-                            .filter_map(|binding| object_root(binding.value)),
+                            .copied()
+                            .filter_map(object_root),
                     );
                 }
                 Root::Scope(scope) => {

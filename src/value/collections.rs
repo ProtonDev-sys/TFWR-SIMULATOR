@@ -566,10 +566,7 @@ impl Heap {
                     });
                 }
                 iterator.index = iterator.index.wrapping_add(1);
-                Ok(store
-                    .fields
-                    .get(iterator.index as usize)
-                    .map(|binding| binding.value))
+                Ok(store.values().get(iterator.index as usize).copied())
             }
         }
     }

@@ -22,6 +22,7 @@ use crate::runtime::{Execution, Progress};
 use crate::surface::{Advance, World};
 use code::{GlobalName, ProgramCode, Target, Unit};
 use rounds::{DRONES, Key, Keys, NONE, Round, Rounds, START, UNKNOWN};
+use std::cell::Cell;
 use wait::{Trail, Wait, Waiting};
 
 pub(super) mod code;
@@ -554,6 +555,7 @@ impl Engine {
         while let Some(module) = self.modules.get(self.used) {
             let uses = module.code.uses(&module.program, &mut self.vm.heap);
             self.uses.functions.extend(uses.functions.iter().cloned());
+            self.uses.order.extend(&uses.order);
             for &symbol in &uses.members {
                 let symbol = symbol as usize;
                 if self.uses.members.len() <= symbol {
@@ -680,7 +682,7 @@ impl Engine {
     ) -> Fallible<(u32, StoreId)> {
         let parameters = unit.parameters as usize;
         if count != parameters {
-            let defaults = &unit.defaults;
+            let defaults = &unit.rare.defaults;
             if count > parameters || parameters - count > defaults.len() {
                 return abort("error_wrong_number_args");
             }
@@ -702,9 +704,9 @@ impl Engine {
                     value: Value::Unassigned,
                     is_static: false,
                 };
-                unit.slots as usize
+                unit.rare.slots as usize
             ];
-            for (&slot, &value) in unit.parameter_slots.iter().zip(registers.iter()) {
+            for (&slot, &value) in unit.rare.parameter_slots.iter().zip(registers.iter()) {
                 locals[slot as usize].value = value;
             }
             self.vm.scopes[scope as usize].locals = locals;
@@ -728,7 +730,7 @@ impl Engine {
         index: usize,
     ) -> Fallible<Option<Frame>> {
         let unit = Rc::clone(&drone.frame.unit);
-        let site = &unit.imports[site];
+        let site = &unit.rare.imports[site];
         let program = Arc::clone(&self.modules[drone.frame.module as usize].program);
         let Form::Import {
             modules,
@@ -795,7 +797,7 @@ impl Engine {
         let source = source.fields;
         let globals = drone.frame.globals;
         let version = self.vm.heap.store(source).version;
-        let fields = self.vm.heap.store(source).fields.clone();
+        let fields: Vec<_> = self.vm.heap.store(source).fields().collect();
         for binding in fields {
             if self.vm.heap.store(source).version != version {
                 break;
@@ -919,13 +921,20 @@ impl Engine {
     }
 }
 
-/// The binding of a module-level name.
+/// The value of a module-level name, and what else is known of it.
 #[inline(always)]
-fn global<'a>(heap: &'a Heap, globals: StoreId, name: &GlobalName) -> Fallible<&'a value::Binding> {
-    match heap.field(globals, name.symbol, &name.hint) {
-        Some(binding) if binding.value != Value::Unassigned => Ok(binding),
-        _ => undefined(&name.text),
+fn global<'a>(
+    heap: &'a Heap,
+    globals: StoreId,
+    name: &GlobalName,
+) -> Fallible<(Value, &'a Cell<value::Flags>)> {
+    if let Some((namespace, place)) = heap.field(globals, name.symbol, &name.hint) {
+        let value = namespace.values()[place];
+        if value != Value::Unassigned {
+            return Ok((value, namespace.flags(place)));
+        }
     }
+    undefined(heap.symbol_name(name.symbol))
 }
 #[cold]
 fn undefined<T>(name: &str) -> Fallible<T> {
