@@ -1097,7 +1097,7 @@ for i in range(40):
 }
 
 /// Scripts that once went wrong in the fast engine alone, and why.
-const MISTAKES: [(&str, &str); 7] = [
+const MISTAKES: [(&str, &str); 8] = [
     // The farm keeps its size, but the drones go home.
     (
         "maze",
@@ -1205,6 +1205,40 @@ for i in range(10000):
 quick_print(get_time())
 ",
     ),
+    // The iteration before the wait asks again when the wait begins.
+    (
+        "hay",
+        "
+def t():
+	return get_time()
+def helper(d):
+	for i in range(d):
+		pass
+	till()
+	for i in range(200):
+		pass
+def f(k, d):
+	end = get_time() + 0.1
+	while get_time() < end:
+		pass
+	ground = get_ground_type()
+	h = spawn_drone(helper, d)
+	i = 0
+	start = get_tick_count()
+	while get_ground_type() == ground:
+		if i < k:
+			i += 1
+			x = t()
+		else:
+			pass
+	ticks = get_tick_count() - start
+	wait_for(h)
+	return ticks
+for k in range(3, 12):
+	for d in range(50):
+		quick_print(k, d, f(k, d))
+",
+    ),
 ];
 #[test]
 #[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
@@ -1221,6 +1255,24 @@ fn mistakes_are_not_made_again() {
             assert!(run.is_ok_and(|run| run.is_some()), "script {index}");
         }
     }
+}
+
+/// The reference counts brackets when it looks for expressions that are too
+/// deep.
+#[test]
+#[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
+fn many_brackets_agree() {
+    let test = || {
+        let catalogue = catalogue();
+        for count in [100, 1000, 1100] {
+            let script = format!("x = {}1{}\n", "(".repeat(count), ")".repeat(count));
+            let request = request(&[("main", &script)], "hay", 90_000_000_000);
+            let prepared = prepare(&catalogue, &request);
+            assert!(compare(&prepared, 1).is_ok(), "{count}");
+        }
+    };
+    let large = std::thread::Builder::new().stack_size(256 << 20);
+    large.spawn(test).unwrap().join().unwrap();
 }
 
 #[test]

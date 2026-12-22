@@ -143,6 +143,8 @@ struct Parser<'a> {
     resources: Vec<(u8, Word)>,
     /// Nodes that are not in the tree of children.
     apart: usize,
+    /// How many brackets are around what is being parsed.
+    brackets: usize,
     environment: Option<&'a Environment>,
     lowered: Vec<u16>,
 }
@@ -657,7 +659,10 @@ impl<'a> Parser<'a> {
         match self.kind() {
             Some(Kind::OpenParen) => {
                 self.tokens.advance();
+                self.brackets += 1;
+                self.program.deep |= self.brackets > 200;
                 let value = self.tuple(true, Kind::CloseParen, None, false)?;
+                self.brackets -= 1;
                 self.linebreaks();
                 self.consume(Kind::CloseParen)?;
                 Ok(self.node(
@@ -789,6 +794,7 @@ fn parse_with(
         members: vec![],
         resources: vec![],
         apart: 0,
+        brackets: 0,
         environment,
         lowered: vec![],
     };

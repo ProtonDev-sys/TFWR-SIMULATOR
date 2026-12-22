@@ -401,7 +401,9 @@ impl Engine {
         at: usize,
         made: i64,
     ) -> bool {
-        if self.again != 0 {
+        // The first request of an iteration must be the drone's first at its
+        // counter: the last iteration may have ended with another one there.
+        if self.again != 0 || i64::from(drone.event >> REPEAT_BITS) >= made - self.start {
             return false;
         }
         let mut wait = std::mem::take(&mut drone.wait);

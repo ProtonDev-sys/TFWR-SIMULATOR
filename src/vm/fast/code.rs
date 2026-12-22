@@ -870,6 +870,9 @@ impl<'a, H: Host> Lower<'a, H> {
     }
     fn body(&mut self) -> Lowered<Unit> {
         let program = self.program;
+        if program.deep {
+            return Err(Unsupported);
+        }
         let mut parameters = 0;
         let mut defaults = vec![];
         let mut parameter_slots = vec![];

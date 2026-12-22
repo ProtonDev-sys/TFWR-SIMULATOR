@@ -357,6 +357,9 @@ pub struct Program {
     pub tree_size: usize,
     /// Whether some node has a flaw that `parse::validate` reports.
     pub flawed: bool,
+    /// Whether so many brackets are in each other that only the reference
+    /// interpreter knows whether they are too deep.
+    pub deep: bool,
 }
 impl Program {
     #[inline]
