@@ -95,6 +95,47 @@ pub fn mix_words(state: &mut u64, words: &mut [[u8; 8]]) {
     }
 }
 
+/// Rounds towards zero. Anything that does not fit is the least number.
+#[inline(always)]
+pub fn truncate_i64(value: f64) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: every such processor has these instructions.
+        unsafe { _mm_cvttsd_si64(_mm_set_sd(value)) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    plain_truncate_i64(value)
+}
+/// Rounds towards zero. Anything that does not fit is the least number.
+#[inline(always)]
+pub fn truncate_i32(value: f64) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: every such processor has these instructions.
+        unsafe { _mm_cvttsd_si32(_mm_set_sd(value)) }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    plain_truncate_i32(value)
+}
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn plain_truncate_i64(value: f64) -> i64 {
+    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
+        i64::MIN
+    } else {
+        value as i64
+    }
+}
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn plain_truncate_i32(value: f64) -> i32 {
+    if !(-2_147_483_648.0..2_147_483_648.0).contains(&value) {
+        i32::MIN
+    } else {
+        value as i32
+    }
+}
+
 /// How four draws compare: whether, in this order, the second is less than
 /// the first, the third than the first, the fourth than the first, the third
 /// than the second, the fourth than the second and the fourth than the third.
@@ -981,6 +1022,30 @@ mod tests {
         }
         last.copy_from_slice(&line[count..]);
         line[55..].iter().map(|&value| value as u8).collect()
+    }
+    #[test]
+    fn numbers_are_truncated_like_the_plain_conversion() {
+        let powers = (0..64).flat_map(|power| {
+            let number = 2_f64.powi(power);
+            [-1.0, -0.5, 0.0, 0.5, 1.0].map(|more| number + more)
+        });
+        let special = [
+            0.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::MAX,
+            1e300,
+            5e-324,
+            0.999_999,
+        ];
+        for value in powers.chain(special) {
+            for value in [value, value.next_up(), value.next_down()] {
+                for value in [value, -value] {
+                    assert_eq!(truncate_i64(value), plain_truncate_i64(value), "{value}");
+                    assert_eq!(truncate_i32(value), plain_truncate_i32(value), "{value}");
+                }
+            }
+        }
     }
     #[test]
     fn vectors_draw_what_single_steps_draw() {

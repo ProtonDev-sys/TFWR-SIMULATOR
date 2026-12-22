@@ -4,20 +4,15 @@ use std::ops::{Add, Div, Mul, Sub};
 
 /// Mono/x64's unchecked floating-to-int64 conversion returns MIN on overflow or NaN.
 /// Rust's ordinary `as i64` saturates, so it cannot implement this boundary alone.
+/// The processor's own conversion does.
+#[inline]
 pub fn mono_i64(value: f64) -> i64 {
-    if !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&value) {
-        i64::MIN
-    } else {
-        value as i64
-    }
+    crate::simd::truncate_i64(value)
 }
 
+#[inline]
 pub fn mono_i32(value: f64) -> i32 {
-    if !(-2_147_483_648.0..2_147_483_648.0).contains(&value) {
-        i32::MIN
-    } else {
-        value as i32
-    }
+    crate::simd::truncate_i32(value)
 }
 
 /// Special-value behavior of the shipped Mono remainder helper. In particular,
