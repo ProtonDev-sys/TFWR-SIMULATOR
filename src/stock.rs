@@ -1,5 +1,7 @@
 //! ItemBlock arithmetic. The distinction between all-item and single-item
 //! comparisons, unchecked IEEE values and all-or-nothing payments is deliberate.
+use crate::numeric::trunc;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stock {
     pub items: Vec<f64>,
@@ -100,7 +102,7 @@ impl Stock {
     }
     pub fn truncate(&mut self) {
         for value in &mut self.items {
-            *value = value.trunc();
+            *value = trunc(*value);
         }
     }
     pub fn ids(&self) -> impl Iterator<Item = usize> + '_ {

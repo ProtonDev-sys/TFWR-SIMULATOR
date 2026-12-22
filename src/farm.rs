@@ -1,7 +1,7 @@
 //! Unlock/resource rules shared by the full world and focused compatibility probes.
 use crate::{
     assets::{Catalogue, UnlockDef},
-    numeric::mono_i32,
+    numeric::{floor, mono_i32, round_even},
     stock::Stock,
 };
 use std::{borrow::Cow, fmt};
@@ -38,9 +38,9 @@ pub trait Math: Send + Sync {
         Ok(self.pow(value as f64, exponent as f64)? as f32)
     }
     fn round_significant(&self, value: f64, digits: i32) -> Result<f64> {
-        let exponent = mono_i32(self.log10(value.abs())?.floor());
+        let exponent = mono_i32(floor(self.log10(value.abs())?));
         let unit = self.pow(10.0, exponent.wrapping_sub(digits).wrapping_add(1) as f64)?;
-        Ok((value / unit).round_ties_even() * unit)
+        Ok(round_even(value / unit) * unit)
     }
 }
 

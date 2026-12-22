@@ -33,8 +33,56 @@ pub fn mono_remainder(left: f64, right: f64) -> f64 {
         f64::from_bits(left.to_bits() | 0x0008_0000_0000_0000)
     } else if right == 0.0 {
         f64::from_bits(0x7ff8_0000_0000_0000)
+    } else if left.abs() < right.abs() {
+        left
     } else {
-        left % right
+        // Mostly whole numbers, for which this is much faster than `fmod`.
+        let (a, b) = (left as i32, right as i32);
+        if f64::from(a) == left && f64::from(b) == right {
+            f64::from(a.wrapping_rem(b)).copysign(left)
+        } else {
+            left % right
+        }
+    }
+}
+
+// `f64::floor` and the like are library calls on processors that the build
+// cannot count on having an instruction for them. Those also look after the
+// state of the floating-point unit, which takes long.
+
+/// Every number from here on is whole.
+const WHOLE: f64 = (1_u64 << 52) as f64;
+
+/// `value.round_ties_even()`.
+#[inline]
+pub fn round_even(value: f64) -> f64 {
+    let size = value.abs();
+    if size < WHOLE {
+        // The sum has no bits left for a fraction.
+        (size + WHOLE - WHOLE).copysign(value)
+    } else {
+        value
+    }
+}
+/// `value.floor()`.
+#[inline]
+pub fn floor(value: f64) -> f64 {
+    let whole = round_even(value);
+    if whole > value { whole - 1.0 } else { whole }
+}
+/// `value.trunc()`.
+#[inline]
+pub fn trunc(value: f64) -> f64 {
+    floor(value.abs()).copysign(value)
+}
+/// `value.ceil()`.
+#[inline]
+pub fn ceil(value: f64) -> f64 {
+    let whole = round_even(value);
+    if whole < value {
+        (whole + 1.0).copysign(value)
+    } else {
+        whole
     }
 }
 
@@ -98,7 +146,7 @@ pub fn growth_factor(sample: f64, deviation: f32) -> f32 {
 }
 
 pub fn operation_duration(speed: f64) -> Duration {
-    Duration(mono_i64((2_500_000.0 / speed).ceil()))
+    Duration(mono_i64(ceil(2_500_000.0 / speed)))
 }
 
 #[cfg(test)]
@@ -112,6 +160,57 @@ mod tests {
         }
         assert_eq!(mono_i64(-1.99), -1);
         assert_eq!(mono_i64(1.99), 1);
+    }
+
+    #[test]
+    fn rounding_and_remainders_match_the_library() {
+        let same = |a: f64, b: f64| assert_eq!(a.to_bits(), b.to_bits(), "{a} {b}");
+        let check = |value: f64| {
+            same(round_even(value), value.round_ties_even());
+            same(floor(value), value.floor());
+            same(ceil(value), value.ceil());
+            same(trunc(value), value.trunc());
+        };
+        let mut state = 1_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
+            state ^ (state >> 29)
+        };
+        for exponent in [0, 1, 30, 31, 32, 51, 52, 53, 54, 62, 1023] {
+            for value in [2_f64.powi(exponent), -2_f64.powi(exponent)] {
+                for offset in [-1.0, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0, 1.5] {
+                    check(value + offset);
+                    check((value + offset).next_up());
+                    check((value + offset).next_down());
+                }
+            }
+        }
+        for value in [0.0, -0.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            check(value);
+        }
+        for _ in 0..200_000 {
+            let bits = next();
+            if !f64::from_bits(bits).is_nan() {
+                check(f64::from_bits(bits));
+            }
+            check((bits as i64 >> 40) as f64 / 8.0);
+            let small = |bits: u64| (bits as i64 >> 52) as f64;
+            let pairs = [
+                (small(bits), small(next())),
+                (small(bits) / 4.0, small(next()) / 4.0),
+                (f64::from(bits as i32), f64::from(next() as i32 >> 20)),
+                (f64::from_bits(bits), small(next())),
+                (f64::from(i32::MIN), -1.0),
+                (-0.0, small(next())),
+            ];
+            for (left, right) in pairs {
+                if right != 0.0 && left.is_finite() {
+                    same(mono_remainder(left, right), left % right);
+                }
+            }
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@
 //! Windows Mono runtime. All fused operations are explicit; host pow/log are unused.
 //! Copyright (c) 2002-2019 Advanced Micro Devices, Inc.; MIT, see LICENSE-THIRD-PARTY.
 use crate::exact_math_tables::*;
+use crate::numeric::round_even;
 const SIGN: u64 = 0x8000000000000000;
 const MANT: u64 = 0x000fffffffffffff;
 const INF: u64 = 0x7ff0000000000000;
@@ -266,7 +267,7 @@ fn exp_pow(v: f64, vt: f64, sign: u64) -> f64 {
     if scale < -68800.0 {
         return f(sign);
     }
-    let n = scale.round_ties_even() as i32;
+    let n = round_even(scale) as i32;
     let j = (n & 63) as usize;
     let m = (n - j as i32) >> 6;
     let nf = n as f64;

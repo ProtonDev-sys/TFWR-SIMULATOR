@@ -1,7 +1,7 @@
 //! Script values have cheap handles and arena-owned mutable objects. Structural
 //! equality deliberately retains the game's asymmetric sequence rules.
 use crate::{
-    numeric::mono_i32,
+    numeric::{floor, mono_i32},
     script::{RangeIter, ScriptRange, number_compare, number_hash},
 };
 use std::collections::HashMap;

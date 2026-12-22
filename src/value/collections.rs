@@ -779,12 +779,10 @@ impl Heap {
         match self.get(container) {
             Some(Object::List(elements)) => {
                 let mut position = if let Some(value) = index {
-                    mono_i32(
-                        value
-                            .number()
-                            .ok_or_else(|| ValueError::new("error_wrong_args"))?
-                            .floor(),
-                    )
+                    let number = value.number();
+                    mono_i32(floor(
+                        number.ok_or_else(|| ValueError::new("error_wrong_args"))?,
+                    ))
                 } else {
                     -1
                 };
@@ -828,7 +826,7 @@ impl Heap {
             return Err(ValueError::new("error_wrong_args"));
         };
         let count = elements.len() as i32;
-        let mut position = mono_i32(index.floor());
+        let mut position = mono_i32(floor(index));
         if position < 0 {
             position = position.wrapping_add(count);
         }

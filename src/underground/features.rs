@@ -4,6 +4,7 @@ use crate::{
     assets::{FeatureDef, Record},
     farm::{Math, Unlocks},
     mining::{Controllers, Pyramid, pyramid_height},
+    numeric::round_even,
 };
 use std::collections::BTreeSet;
 
@@ -982,7 +983,7 @@ impl Context<'_> {
         let mut b = ((z as f64 + n as f32 as f64 * 15.0) * frequency) as f32;
         let a = (a as f32 as f64 + 1.0) as f32;
         b = (a as f64 + (b as f64 - a as f64) * t as f64) as f32;
-        let rounded = (b as f64 / 1.2_f32 as f64).round_ties_even() as i32;
+        let rounded = round_even(b as f64 / 1.2_f32 as f64) as i32;
         (rounded as f64 * 1.2_f32 as f64) as i32
     }
     /// The coarse and fine noise of a column's layers from depth `first`.

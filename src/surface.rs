@@ -7,7 +7,7 @@ use crate::{
     farm::{Error, Math, Result, Unlocks},
     mining::Relief,
     name::Name,
-    numeric::{Duration, operation_duration},
+    numeric::{Duration, ceil, floor, operation_duration, trunc},
     stock::Stock,
     streams::{self, WorldRandoms},
     world::{Clock, Direction, Next, Position, Size},
@@ -978,7 +978,7 @@ impl World {
                         self.controller_events.achievement("PET_THE_PIGGY");
                     }
                 }
-                operations = (1.0 / self.op_duration.seconds()).floor();
+                operations = floor(1.0 / self.op_duration.seconds());
                 charges_power = false;
                 Value::None
             }
@@ -1808,7 +1808,7 @@ impl World {
             let multiplier = 1_i32
                 .wrapping_shl(self.num_unlocked("dinosaurs").wrapping_sub(1).max(0) as u32)
                 as f64;
-            let amount = self.math.pow(count as f64, 2.0)?.floor() * multiplier;
+            let amount = floor(self.math.pow(count as f64, 2.0)?) * multiplier;
             let bone = self
                 .ids
                 .bone_item
@@ -2060,7 +2060,7 @@ impl World {
                     position: apple.next,
                     next,
                 });
-                snake.operations -= ((snake.operations as f64) * 0.03).floor() as i32;
+                snake.operations -= floor((snake.operations as f64) * 0.03) as i32;
             } else {
                 snake.target = None;
             }
@@ -2583,12 +2583,12 @@ impl World {
                 .ids
                 .weird_item
                 .ok_or_else(|| Error("unknown_item:weird_substance".into()))?;
-            let weird_amount = amount.trunc();
+            let weird_amount = trunc(amount);
             if weird_amount != 0.0 {
                 out[len] = (weird, weird_amount);
                 len += 1;
             }
-            amount = amount.ceil();
+            amount = ceil(amount);
         }
         if let Some(drop) = definition.drop_item {
             if amount != 0.0 {
@@ -3674,7 +3674,7 @@ impl World {
                     self.controller_events.achievement("GIANT_PUMPKIN");
                 }
                 let factor = size.min(6) as f64 * self.snapshot_yield_factor(&entity)?;
-                let unusual = (weird as f64 * 0.5 * factor).floor();
+                let unusual = floor(weird as f64 * 0.5 * factor);
                 let mut pairs = [(0, 0.0); 2];
                 let mut len = 0;
                 if let Some(drop) = drop_item {
@@ -3707,7 +3707,7 @@ impl World {
                     }
                 }
                 let factor = self.snapshot_yield_factor(&entity)? * count as f64;
-                let unusual = (0.5 * weird as f64 * factor).floor();
+                let unusual = floor(0.5 * weird as f64 * factor);
                 let drop = self
                     .ids
                     .cactus_item

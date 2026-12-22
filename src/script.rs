@@ -1,6 +1,6 @@
 //! Game script number and range semantics, including differences from CPython.
 
-use crate::numeric::{mono_i32, mono_remainder};
+use crate::numeric::{ceil, floor, mono_i32, mono_remainder};
 
 pub fn modulo(left: f64, right: f64) -> f64 {
     let remainder = mono_remainder(left, right);
@@ -12,7 +12,7 @@ pub fn modulo(left: f64, right: f64) -> f64 {
 }
 
 pub fn floor_division(left: f64, right: f64) -> f64 {
-    (left / right).floor()
+    floor(left / right)
 }
 
 pub fn number_hash(number: f64) -> i32 {
@@ -64,7 +64,7 @@ impl ScriptRange {
 
     pub fn count(self) -> i32 {
         let width = (self.end - self.start) / self.step;
-        mono_i32(if width < 0.0 { 0.0 } else { width }.ceil())
+        mono_i32(ceil(if width < 0.0 { 0.0 } else { width }))
     }
 
     pub fn index(self, index: i32) -> Result<f64, RangeError> {

@@ -2,7 +2,7 @@
 use super::interp::Exit;
 use super::rounds::{GRANTED, REPEAT_BITS, SPAN, drone_of, key, round_at, round_of};
 use super::*;
-use crate::numeric::mono_i32;
+use crate::numeric::{floor, mono_i32};
 use crate::surface::Outcome;
 use crate::value::DroneHandle;
 use crate::world::Direction;
@@ -97,7 +97,7 @@ impl Engine {
     fn execute(&mut self, budget: Duration) -> Fallible<()> {
         let span = (SPAN as f64).min(budget.ratio(self.world.op_duration));
         self.start = self.global_ops;
-        self.target = (self.global_ops as f64 + span).floor() as i64;
+        self.target = floor(self.global_ops as f64 + span) as i64;
         self.set_anchor(self.start);
         self.power_resets = self.world.power_resets;
         self.furthest = UNKNOWN;
