@@ -238,6 +238,23 @@ fn plain_meanings(blocks: &[[[u8; 4]; 16]], rest: &[[u8; 4]], output: &mut Vec<M
     }
 }
 
+/// Which of up to 64 draws are less than `limit` without their top bit.
+#[inline]
+pub fn below(words: &[[u8; 4]], limit: i32) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx512f") {
+        // SAFETY: the processor has the feature.
+        return unsafe { wide::below_512(words, limit) };
+    }
+    plain_below(words, limit)
+}
+fn plain_below(words: &[[u8; 4]], limit: i32) -> u64 {
+    words.iter().rev().fold(0, |bits, word| {
+        let value = u32::from_le_bytes(*word) & 0x7fff_ffff;
+        bits << 1 | u64::from((value as i32) < limit)
+    })
+}
+
 /// What `noise` needs to know of three-dimensional OpenSimplex noise.
 pub struct Lattice {
     /// For each kind of place, what each of its corners is along x, y and z,
@@ -406,6 +423,19 @@ mod wide {
         }
         *state = state.wrapping_add(STEP.wrapping_mul(8 * blocks.len() as u64));
     }
+    #[target_feature(enable = "avx512f")]
+    pub fn below_512(words: &[[u8; 4]], limit: i32) -> u64 {
+        let (limit, value) = (_mm512_set1_epi32(limit), _mm512_set1_epi32(i32::MAX));
+        let mut bits = 0;
+        for (index, block) in words.chunks(16).take(4).enumerate() {
+            let own = (1_u32 << block.len()).wrapping_sub(1) as u16;
+            // SAFETY: only as many words as there are.
+            let words = unsafe { _mm512_maskz_loadu_epi32(own, block.as_ptr().cast()) };
+            let less = _mm512_mask_cmplt_epi32_mask(own, _mm512_and_si512(words, value), limit);
+            bits |= u64::from(less) << (16 * index);
+        }
+        bits
+    }
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vbmi")]
     pub fn noise_512(
         lattice: &super::Lattice,
@@ -465,8 +495,8 @@ mod wide {
         let mut corners = [[0_u64; 8]; 3];
         for (lane, hash) in hashes.into_iter().enumerate() {
             let kind = usize::from(*lookup.get(hash as usize)?).min(24);
-            for axis in 0..3 {
-                corners[axis][lane] = lattice.corners[kind][axis];
+            for (corners, own) in corners.iter_mut().zip(lattice.corners[kind]) {
+                corners[lane] = own;
             }
         }
         // Byte `8 * corner + point` of each.
@@ -679,6 +709,18 @@ mod tests {
                     assert_eq!(other, plant != own);
                 }
             }
+        }
+    }
+    #[test]
+    fn vectors_find_the_same_low_draws() {
+        let mut state = 11;
+        for count in (0..=64).chain([64; 200]) {
+            let limit = 1 << (mix(&mut state) % 31);
+            let word = |_| (mix(&mut state) as u32 >> (mix(&mut state) % 31)).to_le_bytes();
+            let mut words: Vec<_> = (0..count).map(word).collect();
+            words.extend_from_slice(&[(limit as u32).to_le_bytes(), [255; 4]]);
+            let words = &words[words.len() - count..];
+            assert_eq!(below(words, limit), plain_below(words, limit));
         }
     }
     #[test]

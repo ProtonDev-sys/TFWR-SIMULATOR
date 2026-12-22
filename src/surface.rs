@@ -77,6 +77,18 @@ pub enum Kind {
         can_move_to: bool,
     },
 }
+impl Kind {
+    /// Whether moves to or from such an entity need a closer look.
+    fn obstructs(&self) -> bool {
+        matches!(
+            self,
+            Self::Hedge { .. }
+                | Self::Treasure { .. }
+                | Self::Dinosaur { .. }
+                | Self::Bamboo { .. }
+        )
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Entity {
     pub id: EntityId,
@@ -274,6 +286,9 @@ pub struct World {
     non_zero_depth_cells: usize,
     pub(crate) relief: Relief,
     wet_cells: usize,
+    /// Whether there may be entities that a drone's way depends on (see
+    /// `Kind::obstructs`). Once set it stays.
+    pub(crate) obstructed: bool,
     snake_occupied_count: usize,
     /// One bit per cell, set where an apple or a piece of a dinosaur stands.
     snake_cells: Vec<u64>,
@@ -1062,10 +1077,14 @@ impl World {
         let drone = self.drones[drone_id].as_mut().unwrap();
         drone.position = target;
         let height = drone.flight_height;
-        self.mining_bamboo_enter(target, height)?;
+        if self.obstructed {
+            self.mining_bamboo_enter(target, height)?;
+        }
         let depth = self.at(target).depth;
         self.drones[drone_id].as_mut().unwrap().depth = depth;
-        self.mining_bamboo_leave(drone_id, position)?;
+        if self.obstructed {
+            self.mining_bamboo_leave(drone_id, position)?;
+        }
         Ok((true, operations))
     }
     pub(crate) fn swap_with(
@@ -1304,6 +1323,10 @@ impl World {
         if drone.hat == Name::DINOSAUR_HAT && self.at(target).depth != self.at(drone.position).depth
         {
             return Ok(false);
+        }
+        if !self.obstructed {
+            debug_assert!(self.entities().all(|entity| !entity.kind.obstructs()));
+            return Ok(true);
         }
         for (position, direction) in [(target, direction.reverse()), (drone.position, direction)] {
             let id = self.at(position).entity;
@@ -2052,6 +2075,7 @@ impl World {
                 in_snake: true,
                 can_move_to: false,
             };
+            self.obstructed = true;
             snake.tail.push_front(body);
             #[cfg(feature = "ordinary-farm")]
             if snake.tail.len() as i32 == self.size.width * self.size.height - 2 {
@@ -2134,6 +2158,7 @@ impl World {
             removed: false,
             pending_timers: 0,
         });
+        self.obstructed |= kind.obstructs();
         self.at_mut(position).entity = Some(id);
         id
     }
@@ -3398,6 +3423,7 @@ impl World {
                             size,
                         }
                     };
+                    self.obstructed = true;
                     self.entities[old_slot].value = Some(Entity {
                         id,
                         def_id: if is_treasure { treasure_id } else { hedge_id },
@@ -3434,6 +3460,7 @@ impl World {
                         }
                     };
                     self.allocated_mut(entity).kind = kind;
+                    self.obstructed = true;
                 }
             }
         }
@@ -3974,6 +4001,7 @@ impl World {
             non_zero_depth_cells: 0,
             relief: Relief::default(),
             wet_cells: 0,
+            obstructed: false,
             snake_occupied_count: 0,
             snake_cells: vec![],
             sunflower_petals: [0; 32],
@@ -4377,25 +4405,7 @@ impl World {
                         .skip_draws(count)
                         .map_err(stream_error)?;
                 } else {
-                    const WATER_DECAY_LIMIT: i32 = 214_748_365;
-                    debug_assert_eq!(WATER_DECAY_LIMIT, streams::RandomStream::limit_below(0.1));
-                    // One draw per cell in order; a cell that draws below 0.1
-                    // loses water before the next cell draws.
-                    let mut index = 0;
-                    while let Some(skipped) = self
-                        .random
-                        .various
-                        .first_below_limit(count - index, WATER_DECAY_LIMIT)
-                        .map_err(stream_error)?
-                    {
-                        index += skipped;
-                        let water = self.cells[index].water;
-                        if water != 0.0 {
-                            let p = self.cells[index].position;
-                            self.set_water(p, water * 0.99)?;
-                        }
-                        index += 1;
-                    }
+                    self.decay_water()?;
                 }
                 self.clock
                     .schedule(Event::WaterDecay, Duration::from_seconds(0.1));
@@ -4511,6 +4521,62 @@ impl World {
             }
         }
         self.underground.maximum_uncovered_depth = depth;
+        Ok(())
+    }
+    /// One draw per cell in order; a cell that draws below 0.1 loses water
+    /// before the next cell draws.
+    fn decay_water(&mut self) -> Result<()> {
+        const LIMIT: i32 = 214_748_365;
+        debug_assert_eq!(LIMIT, streams::RandomStream::limit_below(0.1));
+        let count = self.cells.len();
+        let mut index = 0;
+        while index < count {
+            let various = &mut self.random.various;
+            let Some((mut low, mut drawn)) = various
+                .next_below(count - index, LIMIT)
+                .map_err(stream_error)?
+            else {
+                let Some(skipped) = various
+                    .first_below_limit(count - index, LIMIT)
+                    .map_err(stream_error)?
+                else {
+                    break;
+                };
+                index += skipped;
+                self.dry(index)?;
+                index += 1;
+                continue;
+            };
+            let mut made = 0;
+            while low != 0 {
+                let next = low.trailing_zeros() as usize;
+                low &= low - 1;
+                if self.cells[index + next].water == 0.0 {
+                    continue;
+                }
+                self.random.various.consume(next + 1 - made);
+                made = next + 1;
+                let place = self.random.various.place();
+                self.dry(index + next)?;
+                if self.random.various.place() != place {
+                    // What grew at once drew the next ones.
+                    drawn = made;
+                    break;
+                }
+            }
+            self.random.various.consume(drawn - made);
+            index += drawn;
+        }
+        Ok(())
+    }
+    /// A cell loses a hundredth of its water.
+    fn dry(&mut self, index: usize) -> Result<()> {
+        let Cell {
+            position, water, ..
+        } = self.cells[index];
+        if water != 0.0 {
+            self.set_water(position, water * 0.99)?;
+        }
         Ok(())
     }
     #[allow(clippy::manual_clamp)] // Keep the native comparison and IEEE value boundaries explicit.

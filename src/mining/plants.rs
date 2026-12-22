@@ -61,6 +61,7 @@ impl World {
             height += if i == 0 { step } else { step.max(3) };
             *flower = height;
         }
+        self.obstructed = true;
         if let Some(entity) = self.entity_mut(id) {
             entity.kind = Kind::Bamboo {
                 flowers,

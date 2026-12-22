@@ -165,6 +165,10 @@ impl Engine {
             }
             return Ok(Some((drone, GRANTED)));
         }
+        Ok(Some((self.take_due(), UNKNOWN)))
+    }
+    #[inline(always)]
+    fn take_due(&mut self) -> Box<Drone> {
         let id = self.due.trailing_zeros() as usize;
         let bit = 1 << id;
         self.due ^= bit;
@@ -174,7 +178,20 @@ impl Engine {
             self.fresh ^= bit;
             drone.event = START;
         }
-        Ok(Some((drone, UNKNOWN)))
+        drone
+    }
+    /// The next due drone that has something to run in this step. Others are
+    /// put away again.
+    #[inline]
+    pub(super) fn upcoming(&mut self) -> Option<Box<Drone>> {
+        while self.due != 0 {
+            let mut drone = self.take_due();
+            if drone.settle(self.target) {
+                return Some(drone);
+            }
+            self.park(drone);
+        }
+        None
     }
     /// Puts away a drone whose step ended without a request.
     #[inline(always)]

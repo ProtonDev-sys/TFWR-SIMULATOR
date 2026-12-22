@@ -364,6 +364,17 @@ impl BufferedCrypto {
         }
         limit
     }
+    /// Which of the next draws are less than `limit`, a bit for each, and how
+    /// many draws that is: some, but no more than `count`. Draws none.
+    #[inline]
+    fn next_below(&mut self, count: usize, limit: i32) -> Result<(u64, usize)> {
+        if self.position >= self.buffer.len() {
+            self.refill()?;
+        }
+        let words = self.buffered().as_chunks::<4>().0;
+        let count = count.min(words.len()).min(64);
+        Ok((crate::simd::below(&words[..count], limit), count))
+    }
     /// `RandomStream::first_below_limit` for this stream.
     #[inline]
     fn first_below_limit(&mut self, mut count: usize, limit: i32) -> Result<Option<usize>> {
@@ -503,6 +514,31 @@ impl RandomStream {
     #[inline]
     pub fn limit_below(threshold: f64) -> i32 {
         BufferedCrypto::limit_below(threshold)
+    }
+    /// Which of the next draws are less than `limit`, a bit for each, and how
+    /// many draws that is: some, but no more than `count`. Draws none. A
+    /// seeded stream says nothing.
+    #[inline]
+    pub(crate) fn next_below(&mut self, count: usize, limit: i32) -> Result<Option<(u64, usize)>> {
+        match self {
+            Self::Seeded(_) => Ok(None),
+            Self::Crypto(random) => random.next_below(count, limit).map(Some),
+        }
+    }
+    /// Draws what `next_below` told of.
+    #[inline]
+    pub(crate) fn consume(&mut self, draws: usize) {
+        if let Self::Crypto(random) = self {
+            random.consume(4 * draws);
+        }
+    }
+    /// Changes with every draw from a stream that is not seeded.
+    #[inline]
+    pub(crate) fn place(&self) -> (u64, usize) {
+        match self {
+            Self::Seeded(_) => (0, 0),
+            Self::Crypto(random) => (random.refill_id(), random.buffered().len()),
+        }
     }
     /// Draws up to `count` values and stops after the first `< limit`.
     #[inline]

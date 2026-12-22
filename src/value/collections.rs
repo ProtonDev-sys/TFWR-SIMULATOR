@@ -211,8 +211,8 @@ impl Table {
 
 /// Two numbers.
 #[inline(always)]
-fn pair(elements: &[Value]) -> Option<(f64, f64)> {
-    let [x, y] = elements else {
+fn pair(elements: &Elements) -> Option<(f64, f64)> {
+    let Elements::Pair([x, y]) = elements else {
         return None;
     };
     Some((x.plain_number()?, y.plain_number()?))
@@ -402,7 +402,8 @@ impl Heap {
                 let (slot, size, _) = self.look_up(table, key).ok()??;
                 Some((table.entries[slot?].as_ref()?.value, size.max(1)))
             }
-            Object::List(values) | Object::Tuple(values) => {
+            object @ (Object::List(_) | Object::Tuple(_)) => {
+                let values = object.elements()?;
                 let mut start = key.number()?;
                 let count = values.len() as i32;
                 if start < 0.0 {
@@ -488,8 +489,8 @@ impl Heap {
             Some(Object::Dict(_) | Object::Set(_)) => {
                 Ok(self.table_slot(container, needle)?.is_some())
             }
-            Some(Object::List(elements) | Object::Tuple(elements) | Object::Sequence(elements)) => {
-                for element in elements {
+            Some(object @ (Object::List(_) | Object::Tuple(_) | Object::Sequence(_))) => {
+                for element in object.elements().unwrap_or_default() {
                     if self.py_equals(needle, *element, steps)? {
                         return Ok(true);
                     }

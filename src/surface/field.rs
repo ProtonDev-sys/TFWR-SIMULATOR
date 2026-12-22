@@ -142,6 +142,7 @@ impl World {
         field.left.push(index);
     }
     fn claim_field(&mut self) -> Option<usize> {
+        self.obstructed = true;
         if let Some(index) = self
             .fields
             .all

@@ -219,7 +219,7 @@ impl<'a, H: Host> Decoder<'a, '_, H> {
             {
                 return Err(ValueError::new("invalid_global_key_cycle"));
             }
-            for value in values {
+            for value in values.iter() {
                 self.key(*value, path, depth + 1)?;
             }
             path.remove(&id);
@@ -235,7 +235,8 @@ impl<'a, H: Host> Decoder<'a, '_, H> {
                     .map(|item| self.build(item, depth + 1))
                     .collect::<Result<Vec<_>>>()?;
                 match self.heap.get_mut(value).unwrap() {
-                    Object::List(elements) | Object::Tuple(elements) => *elements = values,
+                    Object::List(elements) => *elements = values,
+                    Object::Tuple(elements) => *elements = values.into(),
                     _ => unreachable!(),
                 }
             }

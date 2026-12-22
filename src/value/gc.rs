@@ -119,9 +119,10 @@ impl Heap {
                     });
                     for object in [object].into_iter().chain(own) {
                         match object {
-                            Object::List(values)
-                            | Object::Tuple(values)
-                            | Object::Sequence(values) => {
+                            Object::List(values) | Object::Sequence(values) => {
+                                work.extend(values.iter().copied().filter_map(object_root))
+                            }
+                            Object::Tuple(values) => {
                                 work.extend(values.iter().copied().filter_map(object_root))
                             }
                             Object::Dict(table) | Object::Set(table) => {

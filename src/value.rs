@@ -530,11 +530,47 @@ impl Heap {
     }
 }
 
+/// The elements of a tuple. Most tuples are pairs, and always `Pair`, which
+/// needs no memory of its own.
+#[derive(Clone, Debug)]
+pub enum Elements {
+    Pair([Value; 2]),
+    Other(Vec<Value>),
+}
+impl From<Vec<Value>> for Elements {
+    #[inline]
+    fn from(elements: Vec<Value>) -> Self {
+        match elements[..] {
+            [first, second] => Self::Pair([first, second]),
+            _ => Self::Other(elements),
+        }
+    }
+}
+impl std::ops::Deref for Elements {
+    type Target = [Value];
+    #[inline(always)]
+    fn deref(&self) -> &[Value] {
+        match self {
+            Self::Pair(elements) => elements,
+            Self::Other(elements) => elements,
+        }
+    }
+}
+impl std::ops::DerefMut for Elements {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Value] {
+        match self {
+            Self::Pair(elements) => elements,
+            Self::Other(elements) => elements,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Object {
     Text(Vec<u16>),
     List(Vec<Value>),
-    Tuple(Vec<Value>),
+    Tuple(Elements),
     Sequence(Vec<Value>),
     Range(ScriptRange),
     Dict(Table),
@@ -547,6 +583,17 @@ pub enum Object {
     Function(Function),
     Module(Module),
     Drone(DroneHandle),
+}
+impl Object {
+    /// The elements of a list, a tuple or an internal sequence.
+    #[inline]
+    pub fn elements(&self) -> Option<&[Value]> {
+        match self {
+            Self::List(elements) | Self::Sequence(elements) => Some(elements),
+            Self::Tuple(elements) => Some(elements),
+            _ => None,
+        }
+    }
 }
 
 /// Resource identity is session-local; ground variants retain wrapper identity.
@@ -789,9 +836,9 @@ pub struct Sharing {
     /// Per object: its allocation site, shifted left past the flags.
     marks: Vec<u32>,
     split: bool,
-    /// Per object: a frozen container that holds it, or `NOBODY`. The others
-    /// are in `more`.
-    holders: Vec<ObjId>,
+    /// Per object: two frozen containers that hold it, or `NOBODY`. The
+    /// others are in `more`.
+    holders: Vec<[ObjId; 2]>,
     more: crate::fxhash::FxHashMap<ObjId, Vec<ObjId>>,
     /// Frozen objects whose copies would be laid out differently, and frozen
     /// objects like those copies.
@@ -823,7 +870,7 @@ const TWIN: u32 = 4;
 /// This frozen object, or one it reaches, has versions of its own for some
 /// spaces.
 const TOUCHED: u32 = 8;
-/// Held by more than one frozen container.
+/// Held by more than two frozen containers.
 const HELD: u32 = 16;
 /// Part of a drone's result. Others share it with the whole result only, so
 /// none ever gets it twice.
@@ -858,12 +905,12 @@ impl Sharing {
         if index >= self.marks.len() {
             let len = (index + 1).max(self.marks.len() * 2);
             self.marks.resize(len, PRIVATE);
-            self.holders.resize(len, NOBODY);
+            self.holders.resize(len, [NOBODY; 2]);
         }
         if self.marks[index] & HELD != 0 {
             self.more.remove(&ObjId(index as u32));
         }
-        self.holders[index] = NOBODY;
+        self.holders[index] = [NOBODY; 2];
         // Only containers built from literals are shared. Others, such as a
         // builtin's result, are often written right after they are made.
         self.marks[index] = if self.site == 0 { PRIVATE } else { self.site };
@@ -871,13 +918,16 @@ impl Sharing {
     /// Notes that frozen `container` holds frozen `object`.
     fn hold(&mut self, object: ObjId, container: ObjId) {
         let index = object.0 as usize;
-        if self.holders[index] == NOBODY {
-            self.holders[index] = container;
-        } else if self.holders[index] != container {
-            self.marks[index] |= HELD;
-            let more = self.more.entry(object).or_default();
-            if more.last() != Some(&container) {
-                more.push(container);
+        let holders = &mut self.holders[index];
+        if !holders.contains(&container) {
+            if let Some(free) = holders.iter_mut().find(|holder| **holder == NOBODY) {
+                *free = container;
+            } else {
+                self.marks[index] |= HELD;
+                let more = self.more.entry(object).or_default();
+                if more.last() != Some(&container) {
+                    more.push(container);
+                }
             }
         }
         if self.marks[index] & TOUCHED != 0 {
@@ -893,10 +943,8 @@ impl Sharing {
                 continue;
             }
             *mark |= TOUCHED;
-            let holder = self.holders[object.0 as usize];
-            if holder != NOBODY {
-                pending.push(holder);
-            }
+            let holders = self.holders[object.0 as usize];
+            pending.extend(holders.iter().filter(|holder| **holder != NOBODY));
             if *mark & HELD != 0
                 && let Some(more) = self.more.get(&object)
             {
@@ -1043,7 +1091,7 @@ impl Heap {
     pub fn enable_sharing(&mut self, mut sharing: Sharing) {
         // Objects that already exist are never shared.
         sharing.marks = vec![PRIVATE; self.objects.len()];
-        sharing.holders = vec![NOBODY; self.objects.len()];
+        sharing.holders = vec![[NOBODY; 2]; self.objects.len()];
         self.sharing = Some(Box::new(sharing));
     }
     pub fn sharing(&self) -> Option<&Sharing> {
@@ -1204,7 +1252,11 @@ impl Heap {
         self.alloc(Object::List(elements))
     }
     pub fn tuple(&mut self, elements: Vec<Value>) -> Value {
-        self.alloc(Object::Tuple(elements))
+        self.alloc(Object::Tuple(elements.into()))
+    }
+    #[inline]
+    pub(crate) fn pair(&mut self, elements: [Value; 2]) -> Value {
+        self.alloc(Object::Tuple(Elements::Pair(elements)))
     }
     pub fn range(&mut self, start: f64, end: f64, step: f64) -> Result<Value> {
         let range = ScriptRange::new(start, end, step)
@@ -1475,7 +1527,8 @@ impl Heap {
             Is::Char(_) => 1,
             _ => match self.get(value) {
                 Some(Object::Text(x)) => x.len() as i32,
-                Some(Object::List(x) | Object::Tuple(x) | Object::Sequence(x)) => x.len() as i32,
+                Some(Object::List(x) | Object::Sequence(x)) => x.len() as i32,
+                Some(Object::Tuple(x)) => x.len() as i32,
                 Some(Object::Range(x)) => x.count(),
                 _ => return Err(ValueError::new("error_index_on_non_indexable")),
             },
@@ -1489,7 +1542,8 @@ impl Heap {
             Is::Char(_) => value,
             _ => match self.get(value) {
                 Some(Object::Text(x)) => Value::Char(x[index as usize]),
-                Some(Object::List(x) | Object::Tuple(x) | Object::Sequence(x)) => x[index as usize],
+                Some(Object::List(x) | Object::Sequence(x)) => x[index as usize],
+                Some(Object::Tuple(x)) => x[index as usize],
                 Some(Object::Range(x)) => Value::Number(
                     x.index(index)
                         .map_err(|_| ValueError::new("IndexOutOfRangeException"))?,
@@ -1536,12 +1590,7 @@ impl Heap {
         Ok(())
     }
     fn elements(&self, value: Value) -> Option<&[Value]> {
-        match self.get(value) {
-            Some(Object::List(values) | Object::Tuple(values) | Object::Sequence(values)) => {
-                Some(values)
-            }
-            _ => None,
-        }
+        self.get(value)?.elements()
     }
     fn sequence_equals(&self, left: Value, right: Value, steps: &mut i32) -> Result<bool> {
         if let (Some(left), Some(right)) = (self.elements(left), self.elements(right)) {
@@ -1807,6 +1856,7 @@ impl Heap {
             let (own, count) = match child.plain_number() {
                 Some(number) => (number_hash(number), 1),
                 None => match self.get(*child) {
+                    Some(Object::Tuple(elements)) if elements.is_empty() => (1430287, 0),
                     Some(Object::Tuple(elements)) => self.measured_tuple(elements)?,
                     // Tuples hash a ground by its identity.
                     None if matches!(child.kind(), Is::Ground { .. }) => return None,
@@ -1842,7 +1892,26 @@ impl Heap {
             return Some(false);
         }
         for (left, right) in left.iter().zip(right) {
-            if !self.usual_equals(*left, *right)? {
+            if let Some(equal) = left.plain_equals(*right) {
+                if !equal {
+                    return Some(false);
+                }
+                continue;
+            }
+            if let (Some(left), Some(right)) = (left.plain_number(), right.plain_number()) {
+                if left != right {
+                    return Some(false);
+                }
+                continue;
+            }
+            let Object::Tuple(elements) = self.get(*right)? else {
+                return None;
+            };
+            // The same tuple may still have a number that equals nothing.
+            if left == right && elements.is_empty() {
+                continue;
+            }
+            if !self.tuples_equal(*left, elements)? {
                 return Some(false);
             }
         }
@@ -1877,7 +1946,7 @@ impl Heap {
             Is::Object(id) => match self.get(value).unwrap() {
                 Object::Tuple(elements) => {
                     let mut hash = 1430287_i32;
-                    for child in elements {
+                    for child in elements.iter() {
                         if let Some(number) = child.plain_number() {
                             hash = hash.wrapping_mul(7302013) ^ number_hash(number);
                             continue;
@@ -1937,7 +2006,8 @@ impl Heap {
         let mut total = 0_i32;
         match self.get(value) {
             Some(Object::Text(units)) => return Ok(1.max(units.len() as i32 / 8)),
-            Some(Object::List(values) | Object::Tuple(values)) => {
+            Some(object @ (Object::List(_) | Object::Tuple(_))) => {
+                let values = object.elements().unwrap_or_default();
                 for value in values {
                     if value.object().is_none() && *value != Value::Null {
                         total = total.wrapping_add(1);

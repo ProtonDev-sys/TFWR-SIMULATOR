@@ -357,7 +357,7 @@ impl Heap {
         match kind {
             Kind::Elements { tuple, count } => {
                 let empty = if tuple {
-                    Object::Tuple(vec![])
+                    Object::Tuple(vec![].into())
                 } else {
                     Object::List(vec![])
                 };
@@ -368,10 +368,7 @@ impl Heap {
                 }
                 let mut elements = Vec::with_capacity(count);
                 for position in 0..count {
-                    let element = match self.get(Value::Object(id)) {
-                        Some(Object::List(values) | Object::Tuple(values)) => values[position],
-                        _ => unreachable!(),
-                    };
+                    let element = self.elements(Value::Object(id)).expect("elements")[position];
                     if self.copies_as_itself(element) {
                         elements.push(element);
                         continue;
@@ -534,7 +531,8 @@ impl Heap {
             HeapObject::Split(_) => return None,
         };
         let alike = match object {
-            Object::List(values) | Object::Tuple(values) => {
+            object @ (Object::List(_) | Object::Tuple(_)) => {
+                let values = object.elements().unwrap_or_default();
                 !values.is_empty()
                     && values
                         .iter()
@@ -588,19 +586,25 @@ impl Heap {
             ),
         }
     }
-    /// The elements of a copy being made, whose handle nobody else has.
-    fn elements_mut(&mut self, sequence: Value) -> &mut Vec<Value> {
+    /// Gives elements to a copy being made, whose handle nobody else has.
+    fn set_elements(&mut self, sequence: Value, elements: Vec<Value>) {
         let index = sequence.object().unwrap().0 as usize;
         match &mut self.objects[index] {
-            Some(HeapObject::Owned(Object::List(values) | Object::Tuple(values))) => values,
+            Some(HeapObject::Owned(Object::List(values))) => *values = elements,
+            Some(HeapObject::Owned(Object::Tuple(values))) => *values = elements.into(),
             _ => unreachable!(),
         }
     }
-    fn set_elements(&mut self, sequence: Value, elements: Vec<Value>) {
-        *self.elements_mut(sequence) = elements;
-    }
-    fn take_elements(&mut self, sequence: Value) -> Vec<Value> {
-        std::mem::take(self.elements_mut(sequence))
+    /// Takes back those of a tuple.
+    fn take_elements(&mut self, tuple: Value) -> Vec<Value> {
+        let index = tuple.object().unwrap().0 as usize;
+        match &mut self.objects[index] {
+            Some(HeapObject::Owned(Object::Tuple(Elements::Other(values)))) => {
+                std::mem::take(values)
+            }
+            Some(HeapObject::Owned(Object::Tuple(values))) => values.to_vec(),
+            _ => unreachable!(),
+        }
     }
     /// A new object that counts as allocated where `source` was.
     fn alloc_like(&mut self, source: ObjId, object: HeapObject) -> Value {
@@ -882,7 +886,8 @@ impl Heap {
                 .is_none_or(|child| !touched(child) || self.untouched(child))
         };
         match object {
-            Object::List(values) | Object::Tuple(values) => values.iter().copied().all(check),
+            Object::List(values) => values.iter().copied().all(check),
+            Object::Tuple(values) => values.iter().copied().all(check),
             Object::Dict(table) | Object::Set(table) => table
                 .entries
                 .iter()
@@ -907,9 +912,8 @@ impl Heap {
             }
         };
         match object {
-            Object::List(values) | Object::Tuple(values) => {
-                values.iter().copied().for_each(&mut hold);
-            }
+            Object::List(values) => values.iter().copied().for_each(&mut hold),
+            Object::Tuple(values) => values.iter().copied().for_each(&mut hold),
             Object::Dict(table) | Object::Set(table) => {
                 for entry in table.entries.iter().flatten() {
                     hold(entry.key);
@@ -928,7 +932,8 @@ impl Heap {
             .contains(&(sharing.marks[index] >> SITE_SHIFT));
         // Empty containers are there to be filled.
         let empty = match self.get(Value::Object(id)) {
-            Some(Object::List(values) | Object::Tuple(values)) => values.is_empty(),
+            Some(Object::List(values)) => values.is_empty(),
+            Some(Object::Tuple(values)) => values.is_empty(),
             Some(Object::Dict(table) | Object::Set(table)) => table.count == 0,
             _ => true,
         };
@@ -1022,8 +1027,8 @@ impl Heap {
             Some(())
         };
         match self.get(Value::Object(id))? {
-            Object::List(values) | Object::Tuple(values) => {
-                for (place, value) in values.iter().enumerate() {
+            object @ (Object::List(_) | Object::Tuple(_)) => {
+                for (place, value) in object.elements()?.iter().enumerate() {
                     note(place, *value)?;
                 }
                 Some(true)
@@ -1048,7 +1053,12 @@ impl Heap {
     fn with_nested(&self, id: ObjId, same: bool, nested: &[(u32, ObjId)]) -> Option<Object> {
         let mut object = self.get(Value::Object(id))?.clone();
         match &mut object {
-            Object::List(values) | Object::Tuple(values) => {
+            Object::List(values) => {
+                for &(place, shared) in nested {
+                    values[place as usize] = Value::Object(shared);
+                }
+            }
+            Object::Tuple(values) => {
                 for &(place, shared) in nested {
                     values[place as usize] = Value::Object(shared);
                 }

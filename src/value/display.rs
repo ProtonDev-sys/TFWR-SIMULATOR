@@ -75,8 +75,9 @@ impl Heap {
                 let index = seen.len();
                 seen.insert(id, index);
                 match self.get(value).unwrap() {
-                    Object::List(values) | Object::Tuple(values) | Object::Sequence(values) => {
-                        let kind = match self.get(value).unwrap() {
+                    object @ (Object::List(_) | Object::Tuple(_) | Object::Sequence(_)) => {
+                        let values = object.elements().unwrap_or_default();
+                        let kind = match object {
                             Object::List(_) => "L",
                             Object::Tuple(_) => "T",
                             _ => "I",
@@ -175,8 +176,9 @@ impl Heap {
             Is::Resource { category, index } => return formatter.resource(category, index),
             Is::Ground { index, .. } => return formatter.resource(2, index),
             Is::Object(id) => match self.get(value).unwrap() {
-                Object::List(values) | Object::Tuple(values) => {
-                    let list = matches!(self.get(value), Some(Object::List(_)));
+                object @ (Object::List(_) | Object::Tuple(_)) => {
+                    let values = object.elements().unwrap_or_default();
+                    let list = matches!(object, Object::List(_));
                     if list {
                         seen.insert(id);
                     }

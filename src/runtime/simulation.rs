@@ -169,8 +169,10 @@ fn encode(
     }
     let mut nested = |v| encode(world, heap, v, seen, depth + 1);
     match object {
-        Object::List(values) | Object::Tuple(values) => {
-            let items = values
+        Object::List(_) | Object::Tuple(_) => {
+            let items = object
+                .elements()
+                .unwrap_or_default()
                 .iter()
                 .copied()
                 .map(nested)
