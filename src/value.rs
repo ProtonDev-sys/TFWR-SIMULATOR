@@ -133,9 +133,10 @@ impl Value {
 }
 
 impl Value {
-    /// Reduces a number from outside to one `Number` accepts.
+    /// Reduces a number from outside to one `Number` accepts. Only NaNs that
+    /// no arithmetic makes from others change.
     pub fn canonical(number: f64) -> f64 {
-        if number.is_nan() {
+        if number.to_bits() >= KINDS {
             f64::NAN.copysign(number)
         } else {
             number
