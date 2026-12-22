@@ -1027,78 +1027,84 @@ impl Context<'_> {
         let frequency = self.single(r, "hardnessIncreaseFrequency")?;
         let dirt = self.material(Name::DIRT)?;
         let rock = self.material(Name::ROCK)?;
-        // Noise is pure. Reuse the depth-only blend across columns and the
-        // transition offset across all cells in one column's inter-band gap.
-        let mut blends = BTreeMap::new();
+        // Noise is pure, so what depends only on the depth is kept for all
+        // columns, and the offsets below bands for one.
+        #[derive(Clone, Copy)]
+        enum Layer {
+            Filled(Ground),
+            /// Below this band and above the next.
+            Below(usize),
+        }
+        let first = self.chunk.starting_depth;
+        let first_relative = self.pretend_depth.unwrap_or(first - self.loop_start_depth);
+        let mut layers = [None; 16];
+        let mut blends = [None; 16];
+        let mut last_blends = vec![None; parsed.len()];
+        let mut offsets = vec![None; parsed.len()];
         for x in 0..self.size.width {
             for y in 0..self.size.height {
-                let mut offsets = vec![None; parsed.len()];
+                offsets.fill(None);
                 let mut noises = None;
-                for z in self.chunk.starting_depth..self.chunk.starting_depth + 16 {
-                    let p = Point::new(x, y, z);
-                    if self.chunk.at(p, self.size).name != Name::NONE {
+                let column = self.chunk.index(Point::new(x, y, first), self.size);
+                for layer in 0..16 {
+                    let block = column + layer;
+                    if self.chunk.tiles[block].name != Name::NONE {
                         continue;
                     }
-                    if z >= 200000000 {
-                        self.put(p, self.material(Name::BEDROCK)?)?;
-                        continue;
-                    }
-                    let relative = self
-                        .pretend_depth
-                        .map_or(z - self.loop_start_depth, |depth| {
-                            z - self.chunk.starting_depth + depth
-                        });
-                    let index = parsed
-                        .iter()
-                        .position(|b| relative < b.end)
-                        .unwrap_or(parsed.len());
-                    let band = parsed.get(index);
-                    if let Some(band) = band
-                        && relative >= band.start
-                    {
-                        self.put(p, band.ground)?;
-                        continue;
-                    }
-                    let previous = parsed
-                        .get(index.wrapping_sub(1))
-                        .ok_or_else(|| Error("ArgumentOutOfRangeException".into()))?;
-                    let offset = if let Some(offset) = offsets[index - 1] {
-                        offset
-                    } else {
-                        let offset = match previous.transition {
-                            0 | 1 => {
-                                let t = match blends.get(&previous.end) {
-                                    Some(t) => *t,
-                                    None => {
-                                        let t = self.layer_blend(seed, previous.end)?;
-                                        blends.insert(previous.end, t);
-                                        t
-                                    }
-                                };
-                                -self.eval_layer(frequency, seed, x, y, previous.end, t)?
-                                    + previous.ground.hardness
-                                    + previous.transition
-                            }
-                            2 => 0,
-                            _ => return Err(Error("ArgumentOutOfRangeException".into())),
-                        };
-                        offsets[index - 1] = Some(offset);
-                        offset
-                    };
-                    let t = match blends.get(&relative) {
-                        Some(t) => *t,
+                    let relative = first_relative + layer as i32;
+                    let known = match layers[layer] {
+                        Some(known) => known,
                         None => {
-                            let t = self.layer_blend(seed, relative)?;
-                            blends.insert(relative, t);
-                            t
+                            let index = parsed.iter().position(|band| relative < band.end);
+                            let index = index.unwrap_or(parsed.len());
+                            let known = match parsed.get(index) {
+                                _ if first + layer as i32 >= 200000000 => {
+                                    Layer::Filled(self.material(Name::BEDROCK)?)
+                                }
+                                Some(band) if relative >= band.start => Layer::Filled(band.ground),
+                                _ if index > 0 => Layer::Below(index - 1),
+                                _ => return Err(Error("ArgumentOutOfRangeException".into())),
+                            };
+                            *layers[layer].insert(known)
                         }
                     };
-                    let layer = z - self.chunk.starting_depth;
+                    let above = match known {
+                        Layer::Filled(ground) => {
+                            self.chunk.tiles[block] = ground;
+                            continue;
+                        }
+                        Layer::Below(above) => above,
+                    };
+                    let offset = match offsets[above] {
+                        Some(offset) => offset,
+                        None => {
+                            let previous: &Band = &parsed[above];
+                            let offset = match previous.transition {
+                                0 | 1 => {
+                                    let t = match last_blends[above] {
+                                        Some(t) => t,
+                                        None => *last_blends[above]
+                                            .insert(self.layer_blend(seed, previous.end)?),
+                                    };
+                                    -self.eval_layer(frequency, seed, x, y, previous.end, t)?
+                                        + previous.ground.hardness
+                                        + previous.transition
+                                }
+                                2 => 0,
+                                _ => return Err(Error("ArgumentOutOfRangeException".into())),
+                            };
+                            *offsets[above].insert(offset)
+                        }
+                    };
+                    let t = match blends[layer] {
+                        Some(t) => t,
+                        None => *blends[layer].insert(self.layer_blend(seed, relative)?),
+                    };
                     let noises = match &noises {
                         Some(noises) => noises,
-                        None => noises.insert(self.layer_noises(seed, x, y, relative - layer)?),
+                        None => noises.insert(self.layer_noises(seed, x, y, first_relative)?),
                     };
-                    let noise = noises.map(|noise| noise[layer as usize]);
+                    let noise = noises.map(|noise| noise[layer]);
                     let value = Self::layer_value(frequency, relative, noise, t) + offset;
                     let hardness = value.clamp(1, max_hardness);
                     let mut tile = if relative >= 16 && (hardness == 2 || hardness == 3) {
@@ -1108,7 +1114,7 @@ impl Context<'_> {
                     };
                     tile.hardness = hardness;
                     tile.stability = value.clamp(1, max_stability);
-                    self.put(p, tile)?;
+                    self.chunk.tiles[block] = tile;
                 }
             }
         }
