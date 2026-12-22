@@ -212,9 +212,8 @@ impl World {
         let controller = self
             .catalogue
             .ground(ground.name)
-            .map(|d| d.controller.clone())
-            .unwrap_or_default();
-        match controller.as_str() {
+            .map_or("", |d| d.controller.as_str());
+        match controller {
             "Mushroom" => Ok(Some(match ground.variant {
                 Variant::Mushroom { kind, .. } => Value::Number(kind as f64),
                 _ => Value::None,

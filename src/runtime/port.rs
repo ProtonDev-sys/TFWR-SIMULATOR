@@ -665,17 +665,17 @@ impl World {
                     .ok_or_else(|| format!("unknown_ground:{name}"))?;
                 heap.ground(ground.id as u32, variant, &ground.name)
             }
-            surface::Value::Position(position) => heap.tuple(vec![
+            surface::Value::Position(position) => heap.pair([
                 Value::Number(position.x as f64),
                 Value::Number(position.y as f64),
             ]),
             surface::Value::Companion(index, position) => {
                 let entity = Value::Resource(1, index as u32);
-                let position = heap.tuple(vec![
+                let position = heap.pair([
                     Value::Number(position.x as f64),
                     Value::Number(position.y as f64),
                 ]);
-                heap.tuple(vec![entity, position])
+                heap.pair([entity, position])
             }
             surface::Value::Cost(stock) => {
                 let dict = heap.dict();
