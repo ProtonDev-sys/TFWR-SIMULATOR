@@ -2064,6 +2064,29 @@ impl World {
     }
 }
 
+/// The first such cell of a square's first column whose coordinates add up to
+/// an even number, and how many that column has.
+fn even_column(corner: Position, size: i32) -> (i32, i32) {
+    let first = (corner.x + corner.y) & 1;
+    (first, (size - first + 1) / 2)
+}
+/// How many cells of a square have coordinates that add up to an even number.
+fn even_cells(corner: Position, size: i32) -> usize {
+    let (_, column) = even_column(corner, size);
+    (size / 2 * size + if size % 2 == 0 { 0 } else { column }) as usize
+}
+/// One of these cells, column by column. Two columns have `size` of them.
+fn even_cell(corner: Position, size: i32, index: usize) -> Position {
+    let (first, column) = even_column(corner, size);
+    let (pair, index) = (index as i32 / size, index as i32 % size);
+    let (x, y) = if index < column {
+        (0, first + 2 * index)
+    } else {
+        (1, 1 - first + 2 * (index - column))
+    };
+    Position::new(corner.x + 2 * pair + x, corner.y + y)
+}
+
 fn direction_from_delta(delta: Position) -> Direction {
     if delta.x > 0 {
         Direction::East
@@ -2769,29 +2792,29 @@ impl World {
             corner,
             size,
         };
-        for x in corner.x..corner.x + size {
-            for y in corner.y..corner.y + size {
-                if (x + y) % 2 == 1 {
-                    continue;
-                }
-                let p = Position::new(x, y);
-                for direction in Direction::ALL {
-                    let target = p.offset(direction);
-                    let roll = self.random.maze.next_double().map_err(stream_error)?;
-                    if roll <= 0.002
-                        && target.x >= corner.x
-                        && target.y >= corner.y
-                        && target.x < corner.x + size
-                        && target.y < corner.y + size
-                        && let (Some(left), Some(right)) =
-                            (self.at(p).entity, self.at(target).entity)
-                        && self.same_maze(left, corner, size)
-                        && self.same_maze(right, corner, size)
-                    {
-                        self.open_wall(left, direction);
-                        self.open_wall(right, direction.reverse());
-                    }
-                }
+        // Four draws for every other cell. Few of them open a wall.
+        let mut opened = vec![];
+        let limit = streams::RandomStream::limit_below(0.002_f64.next_up());
+        self.random
+            .maze
+            .each_below_limit(4 * even_cells(corner, size), limit, |draw| {
+                opened.push(draw)
+            })
+            .map_err(stream_error)?;
+        for draw in opened {
+            let p = even_cell(corner, size, draw / 4);
+            let direction = Direction::ALL[draw % 4];
+            let target = p.offset(direction);
+            if target.x >= corner.x
+                && target.y >= corner.y
+                && target.x < corner.x + size
+                && target.y < corner.y + size
+                && let (Some(left), Some(right)) = (self.at(p).entity, self.at(target).entity)
+                && self.same_maze(left, corner, size)
+                && self.same_maze(right, corner, size)
+            {
+                self.open_wall(left, direction);
+                self.open_wall(right, direction.reverse());
             }
         }
         Ok(())
@@ -4410,6 +4433,28 @@ impl World {
         self.remove_spawned_drones()?;
         self.clock.paused = false;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod even_cells_tests {
+    use super::{Position, even_cell, even_cells};
+
+    #[test]
+    fn even_cells_come_column_by_column() {
+        for (left, bottom) in [(0, 0), (0, 1), (3, 2), (5, 7)] {
+            let corner = Position::new(left, bottom);
+            for size in 1..=33 {
+                let cells: Vec<_> = (left..left + size)
+                    .flat_map(|x| (bottom..bottom + size).map(move |y| Position::new(x, y)))
+                    .filter(|p| (p.x + p.y) % 2 == 0)
+                    .collect();
+                assert_eq!(even_cells(corner, size), cells.len());
+                for (index, cell) in cells.into_iter().enumerate() {
+                    assert_eq!(even_cell(corner, size, index), cell);
+                }
+            }
+        }
     }
 }
 

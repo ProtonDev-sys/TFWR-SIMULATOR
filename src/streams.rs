@@ -584,6 +584,31 @@ impl RandomStream {
             Self::Crypto(random) => random.first_below_limit(count, limit),
         }
     }
+    /// Draws `count` values and tells which of them are `< limit`.
+    pub(crate) fn each_below_limit(
+        &mut self,
+        count: usize,
+        limit: i32,
+        mut each: impl FnMut(usize),
+    ) -> Result<()> {
+        let mut drawn = 0;
+        while drawn < count {
+            if let Some((mut low, some)) = self.next_below(count - drawn, limit)? {
+                while low != 0 {
+                    each(drawn + low.trailing_zeros() as usize);
+                    low &= low - 1;
+                }
+                self.consume(some);
+                drawn += some;
+            } else if let Some(skipped) = self.first_below_limit(count - drawn, limit)? {
+                each(drawn + skipped);
+                drawn += skipped + 1;
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
     /// Draws up to `count` doubles and stops after the first below
     /// `threshold`, returning its index: the same draws as calling
     /// `next_double` until then.
@@ -835,6 +860,28 @@ mod tests {
             for (count, threshold) in [(1000, 0.1), (3, 0.01), (50, 0.5), (0, 0.9), (400, 0.0)] {
                 let found = fast.first_below(count, threshold).unwrap();
                 let expected = (0..count).find(|_| slow.next_double().unwrap() < threshold);
+                assert_eq!(found, expected);
+                assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
+            }
+        }
+    }
+    #[test]
+    fn each_low_draw_is_found() {
+        let streams = || {
+            [
+                RandomStream::Seeded(MonoRandom::new(7)),
+                RandomStream::Crypto(BufferedCrypto::new(11, 200, 1, Entropy::seeded(5)).unwrap()),
+            ]
+        };
+        for (mut fast, mut slow) in streams().into_iter().zip(streams()) {
+            for (count, most) in [(1000, 0.1), (3, 0.01), (64, 0.5), (0, 0.9), (4000, 0.002)] {
+                let limit = RandomStream::limit_below(f64::next_up(most));
+                let mut found = vec![];
+                fast.each_below_limit(count, limit, |draw| found.push(draw))
+                    .unwrap();
+                let expected: Vec<_> = (0..count)
+                    .filter(|_| slow.next_double().unwrap() <= most)
+                    .collect();
                 assert_eq!(found, expected);
                 assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
             }
