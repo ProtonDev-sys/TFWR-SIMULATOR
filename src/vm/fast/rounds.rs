@@ -91,6 +91,12 @@ struct Sum {
     /// Operations of the steps after it, which the next round adds.
     steps: i64,
 }
+/// Marks of rounds that are still to be kept.
+#[derive(Default)]
+pub(super) struct Row {
+    word: usize,
+    marks: u64,
+}
 /// The rounds of the current window and their operations.
 pub(super) struct Rounds {
     /// One bit per operation counter, for each repeat.
@@ -134,11 +140,27 @@ impl Rounds {
         }
         self.sum(round).requests += operations;
     }
-    /// Counts a request of `round` and the steps its drone does next.
+    /// Counts a request of `round` and the steps its drone does next, for
+    /// many rounds in order. The last is followed by `end`.
     #[inline(always)]
-    pub fn turn(&mut self, round: Round, operations: i64, steps: i64) {
-        self.request(round, operations);
-        self.sum(round).steps += steps;
+    pub fn turn(&mut self, row: &mut Row, round: Round, operations: i64, steps: i64) {
+        if round % REPEATS != 0 {
+            self.request(round, 0);
+        } else {
+            let offset = round as usize >> REPEAT_BITS;
+            if offset / 64 != row.word {
+                self.end(std::mem::take(row));
+                row.word = offset / 64;
+            }
+            row.marks |= 1 << (offset % 64);
+        }
+        let sum = self.sum(round);
+        sum.requests += operations;
+        sum.steps += steps;
+    }
+    #[inline(always)]
+    pub fn end(&mut self, row: Row) {
+        self.marks[0][row.word % 4] |= row.marks;
     }
     /// The first round after `event`.
     pub fn after(&self, event: Round) -> Option<Round> {

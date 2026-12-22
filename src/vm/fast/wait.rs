@@ -16,7 +16,7 @@
 //! with the answers it had been given, and goes on as usual.
 use super::super::compile::Operator;
 use super::code::{CONSTANT, DYNAMIC, Op, SHADOWED, UNKNOWN as NO_FLAG};
-use super::rounds::{GRANTED, REPEAT_BITS, drone_of, key, round_of};
+use super::rounds::{GRANTED, REPEAT_BITS, Row, drone_of, key, round_of};
 use super::*;
 use crate::script::number_compare;
 
@@ -145,10 +145,20 @@ struct Call {
     answer: Value,
 }
 
+/// What the scheduler counts of a `Call`.
+#[derive(Clone, Copy)]
+struct Turn {
+    cost: i32,
+    steps: i32,
+    repeat: Round,
+}
+
 /// A loop that waits, and how far its drone has been counted.
 #[derive(Default)]
 pub(super) struct Wait {
     calls: Vec<Call>,
+    /// The same, once the drone waits.
+    turns: Vec<Turn>,
     tests: Vec<Test>,
     /// Registers that hold a changing answer when an iteration ends.
     left: Vec<(u32, Held)>,
@@ -309,6 +319,7 @@ impl Wait {
         self.answers.clear();
         Self {
             calls: self.calls,
+            turns: self.turns,
             tests: self.tests,
             left: self.left,
             answers: self.answers,
@@ -420,6 +431,12 @@ impl Engine {
                 }
             }
         }
+        wait.turns.clear();
+        wait.turns.extend(wait.calls.iter().map(|call| Turn {
+            cost: call.cost as i32,
+            steps: call.steps as i32,
+            repeat: call.repeat,
+        }));
         wait.answers.clear();
         wait.answers.resize(wait.calls.len(), Value::Null);
         self.waiting.drones |= bit;
@@ -624,21 +641,24 @@ impl Engine {
         let mut event = drone.event;
         let mut made = head + wait.calls[next].offset;
         self.rounds.step(event, made - drone.mark);
+        let mut row = Row::default();
         loop {
-            let call = &wait.calls[next];
-            let round = ((made - self.start) as Round) << REPEAT_BITS | call.repeat;
+            let turn = wait.turns[next];
+            let round = ((made - self.start) as Round) << REPEAT_BITS | turn.repeat;
             if round >= bound {
                 break;
             }
-            self.rounds.turn(round, call.cost, call.steps);
+            let (cost, steps) = (i64::from(turn.cost), i64::from(turn.steps));
+            self.rounds.turn(&mut row, round, cost, steps);
             event = round;
-            made += call.cost + call.steps;
+            made += cost + steps;
             next += 1;
-            if next == wait.calls.len() {
+            if next == wait.turns.len() {
                 next = 0;
                 head += wait.period;
             }
         }
+        self.rounds.end(row);
         // But this window has no more than one past its target.
         let stop = made.min(self.target + 1);
         self.rounds.step(event, stop - made);
