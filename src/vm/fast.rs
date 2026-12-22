@@ -16,6 +16,7 @@ use crate::ast::builtin;
 use crate::fxhash::FxHashMap;
 use crate::host::Services;
 use crate::numeric::Duration;
+use crate::run::Patience;
 use crate::runtime::port::{EffectPolicy, SchedulerWorld};
 use crate::runtime::{Execution, Progress};
 use crate::surface::{Advance, World};
@@ -35,6 +36,8 @@ mod wait;
 pub(crate) enum Abort {
     /// The run needs an engine that takes no more freedom than this.
     Overtaken(Freedom),
+    /// The caller lost its patience.
+    Abandoned,
     Reason(#[allow(dead_code)] String),
 }
 /// How far drones may run ahead of requests of others that come first, by
@@ -277,6 +280,9 @@ pub(crate) struct Engine {
     pub world: World,
     pub vm: Vm,
     pub host: Services,
+    pub patience: Option<Arc<Patience>>,
+    /// How often a loop that takes no time may have come by.
+    stalls: u32,
     global_ops: i64,
     next_time: Duration,
     stopped: bool,
@@ -439,6 +445,8 @@ impl Engine {
             spares: vec![],
             ahead: false,
             furthest: UNKNOWN,
+            patience: None,
+            stalls: 0,
             reads: vec![],
             prints: vec![],
             printed: 0,

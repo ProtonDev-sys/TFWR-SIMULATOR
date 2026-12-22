@@ -50,7 +50,10 @@ impl Engine {
                     if self.running == 0 {
                         return abort("deadlocked");
                     }
-                    self.execute(budget)?;
+                    match self.execute(budget) {
+                        Err(Abort::Abandoned) => return Ok((Progress::Goal, events)),
+                        result => result?,
+                    }
                     if self.stopped {
                         return Ok((Progress::Finished, events));
                     }
@@ -59,7 +62,23 @@ impl Engine {
                     }
                 }
             }
+            if events.is_multiple_of(256) && self.impatient() {
+                return Ok((Progress::Goal, events));
+            }
         }
+    }
+    fn impatient(&self) -> bool {
+        self.patience
+            .as_ref()
+            .is_some_and(|patience| patience.ends(self.world.clock.now, self.host.output.len()))
+    }
+    /// Called wherever a loop that takes no time comes by again and again.
+    fn stall(&mut self) -> Fallible<()> {
+        self.stalls = self.stalls.wrapping_add(1);
+        if self.stalls.is_multiple_of(4096) && self.impatient() {
+            return Err(Abort::Abandoned);
+        }
+        Ok(())
     }
 
     /// The clock at an operation counter of this window.
@@ -222,6 +241,7 @@ impl Engine {
     /// next request is known by now.
     #[cold]
     fn repeat(&mut self) -> Fallible<()> {
+        self.stall()?;
         let mut first = match self.keys.least() {
             NONE => Round::MAX,
             next => round_of(next),
@@ -521,6 +541,7 @@ impl Engine {
     /// part in them. The numbers then start again.
     #[cold]
     pub(super) fn renumber(&mut self, drone: &mut Drone, ops: i64) -> Fallible<Round> {
+        self.stall()?;
         if self.waiting.drones != 0 {
             return Err(Abort::Overtaken(Freedom {
                 wait: false,

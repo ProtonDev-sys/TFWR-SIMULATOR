@@ -444,6 +444,7 @@ pub struct Prepared {
     entry: String,
     seed: i32,
     maximum: Duration,
+    patience: Option<Arc<Patience>>,
     hashes: BTreeMap<String, String>,
     compiler: Json,
     request_sha256: String,
@@ -454,6 +455,26 @@ pub struct Prepared {
     fast_aborts: AtomicU32,
     /// What the fast engine may do out of order, as runs so far allow.
     freedom: Mutex<fast::Freedom>,
+}
+
+/// When to abandon a seed that would run on, even in a loop that takes no
+/// time. Unlike the request's limit it does not end a seed at an exact time,
+/// and costs nothing.
+pub struct Patience {
+    /// Set to abandon every seed.
+    pub stop: Arc<AtomicBool>,
+    /// The simulated time a seed may take, in nanoseconds.
+    pub time_ns: i64,
+    /// How many lines a seed may print.
+    pub lines: usize,
+    /// How many of them its report has.
+    pub reported: usize,
+}
+impl Patience {
+    /// Whether a seed ends here. Asked about now and then.
+    pub(crate) fn ends(&self, now: Duration, lines: usize) -> bool {
+        now.0 > self.time_ns || lines > self.lines || self.stop.load(Ordering::Relaxed)
+    }
 }
 
 /// Which interpreter runs a seed. Results never depend on it.
@@ -705,6 +726,7 @@ impl Prepared {
             entry: entry.to_owned(),
             seed,
             maximum: Duration(maximum),
+            patience: None,
             hashes,
             compiler: compiler.clone(),
             request_sha256,
@@ -712,6 +734,11 @@ impl Prepared {
             fast_aborts: AtomicU32::new(0),
             freedom: Mutex::new(fast::Freedom::FULL),
         })))
+    }
+
+    /// Abandons seeds that run on. They end with status `simulation_limit`.
+    pub fn set_patience(&mut self, patience: Patience) {
+        self.patience = Some(Arc::new(patience));
     }
 
     pub fn leaderboard(&self) -> Option<&str> {
@@ -922,6 +949,7 @@ impl Prepared {
         let engine = fast::Engine::new(world, vm, services, &self.entry, &self.program, freedom);
         let initialized = Instant::now();
         let run = engine.and_then(|mut engine| {
+            engine.patience.clone_from(&self.patience);
             let end = engine.run(self.maximum)?;
             Ok((engine, end))
         });
@@ -992,6 +1020,7 @@ impl Prepared {
         vm.use_prepared_workspace(Arc::clone(&self.workspace));
         vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
         let mut execution = Execution::new(world, vm, &self.entry)?;
+        execution.patience.clone_from(&self.patience);
         let mut host = self.services();
         if let Some(globals) = &self.globals {
             execution
@@ -1060,6 +1089,8 @@ impl Prepared {
 
     fn report(&self, seed: i32, entropy: EntropyMode, finish: Finish<'_>) -> Json {
         let world = finish.world;
+        let lines = self.patience.as_ref().map_or(usize::MAX, |p| p.reported);
+        let output = &finish.output[..finish.output.len().min(lines)];
         let items: BTreeMap<_, _> = self
             .catalogue
             .items
@@ -1096,8 +1127,8 @@ impl Prepared {
                 Goal::Resources(_) => "resources",
             },
             "items": items,
-            "output": finish.output.iter().map(|units| String::from_utf16_lossy(units)).collect::<Vec<_>>(),
-            "output_utf16_units": finish.output,
+            "output": output.iter().map(|units| String::from_utf16_lossy(units)).collect::<Vec<_>>(),
+            "output_utf16_units": output,
             "events": finish.events,
             "timing": finish.timing,
             "final_drones": world.drones.iter().flatten().count(),

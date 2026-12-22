@@ -8,12 +8,12 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tfwr_sim::{
     assets::Catalogue,
-    run::{self, Engine, Preparation, Prepared},
+    run::{self, Engine, Patience, Preparation, Prepared},
     vm::CodeCache,
 };
 
@@ -1015,6 +1015,39 @@ fn compare(prepared: &Prepared, seed: i32) -> Result<Option<bool>, String> {
         return Err(difference);
     }
     Ok(Some(true))
+}
+
+/// Loops that end only when the caller stops waiting, with and without
+/// simulated time passing.
+#[test]
+#[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
+fn endless_scripts_are_abandoned() {
+    let catalogue = catalogue();
+    for (body, stopped) in [
+        ("pass", false),
+        ("quick_print(1)", false),
+        ("x = 1", true),
+        ("x = get_time()", true),
+    ] {
+        for engine in [Engine::Automatic, Engine::Reference] {
+            let script = format!("while True:\n\t{body}\n");
+            let mut request = request(&[("main", &script)], "hay_single", 0);
+            request.as_object_mut().unwrap().remove("max_simulated_ns");
+            let mut prepared = prepare(&catalogue, &request);
+            prepared.set_patience(Patience {
+                stop: Arc::new(AtomicBool::new(stopped)),
+                time_ns: 60_000_000_000,
+                lines: 10_000,
+                reported: 5,
+            });
+            let (row, _) = prepared
+                .inspect_seed(engine, 1, &mut CodeCache::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(row["status"], "simulation_limit", "{body}");
+            assert!(row["output"].as_array().unwrap().len() <= 5);
+        }
+    }
 }
 
 #[test]

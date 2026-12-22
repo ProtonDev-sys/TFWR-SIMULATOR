@@ -213,6 +213,9 @@ impl Host for Services {
     fn pow(&self, left: f64, right: f64) -> Result<f64> {
         Ok(crate::exact_math::pow(left, right))
     }
+    fn lines(&self) -> usize {
+        self.output.len()
+    }
     fn output(&mut self, text: &[u16]) -> Result<()> {
         self.output.push(text.to_vec());
         Ok(())

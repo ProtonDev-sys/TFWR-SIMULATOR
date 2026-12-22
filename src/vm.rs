@@ -78,6 +78,10 @@ pub trait Host: Collation + ValueFormatter {
     fn constant_bag(&self, name: &str, heap: &mut Heap) -> Result<Value>;
     fn pow(&self, left: f64, right: f64) -> Result<f64>;
     fn output(&mut self, text: &[u16]) -> Result<()>;
+    /// How many lines were printed.
+    fn lines(&self) -> usize {
+        0
+    }
     /// External states must override this; never silently draw the unused Rust RNG.
     fn script_random(&mut self, thread: &mut Thread) -> Result<f64> {
         if thread.external_random {

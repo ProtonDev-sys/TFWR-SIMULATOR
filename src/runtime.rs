@@ -4,10 +4,12 @@
 use crate::{
     ast::builtin,
     numeric::Duration,
+    run::Patience,
     surface::{Advance, World},
     value::{DroneHandle, Object, Value, ValueError},
     vm::{Host, LEADERBOARD_CODE_TOO_LARGE, Location, Request, Thread, Vm},
 };
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct Failure {
@@ -53,6 +55,8 @@ pub struct Execution<W = World> {
     pub allow_dig: bool,
     pub allow_jump: bool,
     pub has_jumped: bool,
+    pub patience: Option<Arc<Patience>>,
+    abandoned: bool,
     collection_threshold: usize,
     proven_generation: u64,
     phase: phases::PhaseState,
@@ -94,6 +98,8 @@ impl<W: SchedulerWorld> Execution<W> {
             allow_dig,
             allow_jump,
             has_jumped: false,
+            patience: None,
+            abandoned: false,
             collection_threshold: 8192,
             proven_generation: 0,
             phase: Default::default(),
@@ -129,6 +135,8 @@ impl<W: SchedulerWorld> Execution<W> {
             allow_dig,
             allow_jump,
             has_jumped: false,
+            patience: None,
+            abandoned: false,
             collection_threshold: 8192,
             proven_generation: 0,
             phase: Default::default(),
@@ -254,6 +262,9 @@ impl<W: SchedulerWorld> Execution<W> {
                 }
                 self.execute(budget, host)?;
                 self.steps = self.steps.wrapping_add(1);
+                if self.abandoned || self.steps.is_multiple_of(256) && self.impatient(host) {
+                    return Ok(Progress::Goal);
+                }
                 // Collection timing is unobservable; scale it with the live heap.
                 // Allowing twice the live heap between collections halves the
                 // tracing per allocation for about 1.6x the peak memory; with
@@ -320,13 +331,25 @@ impl<W: SchedulerWorld> Execution<W> {
             self.schedule.matches(&self.states),
             "schedule rows differ from the threads"
         );
+        let mut rounds = 0_u32;
         loop {
             let round = self.vm_round(target, host);
             if !self.commit_round(round, host)? {
                 break;
             }
+            // A loop that takes no time stays in here.
+            rounds = rounds.wrapping_add(1);
+            if rounds.is_multiple_of(4096) && self.impatient(host) {
+                self.abandoned = true;
+                break;
+            }
         }
         Ok(())
+    }
+    fn impatient(&self, host: &impl Host) -> bool {
+        self.patience
+            .as_ref()
+            .is_some_and(|patience| patience.ends(self.world.now(), host.lines()))
     }
     /// The schedule rows must match `states` on entry; both round functions
     /// keep them current.
