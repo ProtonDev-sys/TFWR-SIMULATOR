@@ -677,7 +677,11 @@ impl Engine {
                 }
                 let before = (self.world.op_duration, self.world.size);
                 let reply = self.perform(id, code, &arguments, round)?;
-                if code == builtin::JUMP || before != (self.world.op_duration, self.world.size) {
+                // A new size sends the drones home, also when the farm cannot
+                // have it and so keeps the size that it has.
+                if matches!(code, builtin::JUMP | builtin::SET_WORLD_SIZE)
+                    || before != (self.world.op_duration, self.world.size)
+                {
                     self.changed(id, round, Lead::None)?;
                 }
                 if code == builtin::UNLOCK {

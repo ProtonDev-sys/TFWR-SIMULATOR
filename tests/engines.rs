@@ -250,7 +250,11 @@ impl Script {
                 0 => "clear()".into(),
                 // During another drone's dig this can stop the clock for good.
                 1 if !self.mining => format!("set_execution_speed({})", self.below(20)),
-                2 => format!("set_world_size({})", self.below(12) + 2),
+                2 => {
+                    // One that no farm can have sends the drones home too.
+                    let size = [self.below(12) + 2, 40][usize::from(self.below(4) == 0)];
+                    format!("set_world_size({size})")
+                }
                 3 => format!(
                     "unlock(Unlocks.{})",
                     self.pick(&["Speed", "Expand", "Plant"])
@@ -1090,6 +1094,30 @@ for i in range(40):
     for seed in 1..10 {
         assert_eq!(compare(&prepared, seed), Ok(Some(true)));
     }
+}
+
+/// The farm keeps its size, but the drones go home.
+#[test]
+#[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
+fn a_size_that_no_farm_can_have_moves_the_drones() {
+    let script = "
+def job():
+	x = 0
+	for i in range(20):
+		if get_pos_x() > 0:
+			x += 1
+	quick_print(x)
+move(East)
+spawn_drone(job)
+for i in range(3):
+	pass
+set_world_size(40)
+";
+    let prepared = prepare(
+        &catalogue(),
+        &request(&[("main", script)], "maze", 90_000_000_000),
+    );
+    assert_eq!(compare(&prepared, 1), Ok(Some(true)));
 }
 
 #[test]
