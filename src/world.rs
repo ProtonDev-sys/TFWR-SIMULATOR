@@ -439,20 +439,17 @@ impl Direction {
     }
 }
 
-/// `value.wrapping_add(length) % length`, without the division for values
-/// at most one length outside `0..length`.
+/// `value.wrapping_add(length) % length`, without the division, or a branch
+/// that depends on which it is, for values at most one length outside
+/// `0..length`.
 #[inline]
 fn wrap_axis(value: i32, length: i32) -> i32 {
-    if length > 0 && length < i32::MAX / 3 {
-        if (0..length).contains(&value) {
-            return value;
-        }
-        if (-length..0).contains(&value) {
-            return value + length;
-        }
-        if (length..2 * length).contains(&value) {
-            return value - length;
-        }
+    if length > 0
+        && length < i32::MAX / 3
+        && (value.wrapping_add(length) as u32) < 3 * length as u32
+    {
+        let value = value + (length & value >> 31);
+        return value - (length & !((value - length) >> 31));
     }
     value.wrapping_add(length) % length
 }
