@@ -301,6 +301,20 @@ impl Stage {
 }
 
 impl Wait {
+    /// An empty one that keeps the memory.
+    pub(super) fn cleared(mut self) -> Self {
+        self.calls.clear();
+        self.tests.clear();
+        self.left.clear();
+        self.answers.clear();
+        Self {
+            calls: self.calls,
+            tests: self.tests,
+            left: self.left,
+            answers: self.answers,
+            ..Self::default()
+        }
+    }
     /// The iteration depends on the exact answer. False when that answer
     /// keeps changing.
     fn pin(&mut self, held: Option<Held>) -> bool {

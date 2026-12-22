@@ -698,6 +698,7 @@ impl Engine {
         } else {
             SchedulerWorld::remove_drone(&mut self.world, id)?;
         }
+        self.spares.push(drone);
         Ok(())
     }
     /// Lets a drone run that joined in the middle of a window.
@@ -729,9 +730,7 @@ impl Engine {
         if slot == parent {
             return abort("occupied drone slot");
         }
-        let Some(random) = SchedulerWorld::script_random(&mut self.world, slot)? else {
-            return abort("external random");
-        };
+        let random = Random::Seed(self.world.script_seed()?);
         let cost = self.world.action_ops as i64;
         let start = self.global_ops + cost;
         let Some(Object::Function(target)) = self.vm.heap.get(copied[0]) else {
@@ -742,7 +741,13 @@ impl Engine {
         };
         let index = index as usize;
         let unit = self.function_unit(index)?;
-        let mut registers = vec![Value::Null; unit.size as usize + 64];
+        let mut spare = self.spares.pop();
+        let mut registers = match &mut spare {
+            Some(spare) => std::mem::take(&mut spare.registers),
+            None => vec![],
+        };
+        registers.clear();
+        registers.resize(unit.size as usize + 64, Value::Null);
         let count = copied.len() - 1;
         if count > unit.parameters as usize {
             return abort("error_wrong_number_args");
@@ -767,6 +772,14 @@ impl Engine {
         child.estate = estate;
         child.pending.yields = yields;
         child.event = round;
+        let mut child = match spare {
+            Some(mut spare) => {
+                child.recycle(&mut spare);
+                *spare = child;
+                spare
+            }
+            None => Box::new(child),
+        };
         let value = self.vm.heap.alloc(Object::Drone(DroneHandle {
             id: slot as i32,
             generation,

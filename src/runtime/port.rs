@@ -230,6 +230,12 @@ impl SimulationDriver for World {
         World::advance(self, goal, next, executing).map_err(|e| e.to_string())
     }
 }
+impl World {
+    /// The seed of a new drone's `random()`.
+    pub(crate) fn script_seed(&mut self) -> Result<i32, String> {
+        self.random.random.next_i32().map_err(|e| e.to_string())
+    }
+}
 impl SchedulerWorld for World {
     fn current_game_rules(&self) -> bool {
         self.catalogue.current_game_rules
@@ -357,9 +363,7 @@ impl SchedulerWorld for World {
         World::finish_execution(self).map_err(|e| e.to_string())
     }
     fn script_random(&mut self, _: usize) -> Result<Option<MonoRandom>, String> {
-        Ok(Some(MonoRandom::new(
-            self.random.random.next_i32().map_err(|e| e.to_string())?,
-        )))
+        Ok(Some(MonoRandom::new(self.script_seed()?)))
     }
     // Keep the default adapter inside the shared scheduler's dispatcher, as
     // before extraction. Native ports remain synchronous callback boundaries.

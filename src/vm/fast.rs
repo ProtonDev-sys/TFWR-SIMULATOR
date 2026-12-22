@@ -162,6 +162,23 @@ struct Request {
     to: u16,
 }
 
+/// The numbers behind a drone's `random()`, worked out when it first asks.
+enum Random {
+    Seed(i32),
+    Known(Box<MonoRandom>),
+}
+impl Random {
+    fn next_double(&mut self) -> f64 {
+        if let Self::Seed(seed) = self {
+            *self = Self::Known(Box::new(MonoRandom::new(*seed)));
+        }
+        match self {
+            Self::Known(random) => random.next_double(),
+            Self::Seed(_) => unreachable!(),
+        }
+    }
+}
+
 struct Drone {
     ops: i64,
     /// Operations already counted as steps or requests.
@@ -185,7 +202,7 @@ struct Drone {
     iterators: Vec<ValueIterator>,
     depth: u32,
     start_ops: i64,
-    random: MonoRandom,
+    random: Random,
     /// The drone whose end this one waits for.
     waiting: Option<usize>,
     /// Arguments of `request`.
@@ -203,6 +220,16 @@ struct Drone {
     estate: Option<Estate>,
 }
 impl Drone {
+    /// Takes the memory of one that ended.
+    fn recycle(&mut self, spare: &mut Self) {
+        self.frames = std::mem::take(&mut spare.frames);
+        self.frames.clear();
+        self.iterators = std::mem::take(&mut spare.iterators);
+        self.iterators.clear();
+        self.arguments = std::mem::take(&mut spare.arguments);
+        self.arguments.clear();
+        self.wait = std::mem::take(&mut spare.wait).cleared();
+    }
     /// Performs owed charges and yields. False when they end the step.
     fn settle(&mut self, target: i64) -> bool {
         if self.ops > target {
@@ -286,6 +313,9 @@ pub(crate) struct Engine {
     printed: usize,
     /// What drones that ended left.
     estates: Vec<Estate>,
+    /// Drones that ended, for the room they took.
+    #[expect(clippy::vec_box, reason = "the boxes are used again")]
+    spares: Vec<Box<Drone>>,
     modules: Vec<Module>,
     loaded: FxHashMap<String, u32>,
     functions: Vec<Function_>,
@@ -316,13 +346,9 @@ impl Engine {
         program: &Arc<Program>,
         freedom: Freedom,
     ) -> Fallible<Self> {
-        match SchedulerWorld::script_random(&mut world, 0)? {
-            Some(random) => {
-                let engine = Self::with_random(world, vm, host, entry, program, random)?;
-                Ok(Self { freedom, ..engine })
-            }
-            None => abort("external random"),
-        }
+        let random = Random::Seed(world.script_seed()?);
+        let engine = Self::with_random(world, vm, host, entry, program, random)?;
+        Ok(Self { freedom, ..engine })
     }
     /// Takes over an execution that has not advanced.
     pub fn take_over(
@@ -337,7 +363,8 @@ impl Engine {
         let program = vm.parsed(entry)?;
         // Functions refer to this engine's modules, not to the reference's.
         vm.codes.clear();
-        let engine = Self::with_random(world, vm, host, entry, &program, thread.random)?;
+        let random = Random::Known(Box::new(thread.random));
+        let engine = Self::with_random(world, vm, host, entry, &program, random)?;
         Ok(Self { freedom, ..engine })
     }
     pub fn global_ops(&self) -> f64 {
@@ -361,7 +388,7 @@ impl Engine {
         host: Services,
         entry: &str,
         program: &Arc<Program>,
-        random: MonoRandom,
+        random: Random,
     ) -> Fallible<Self> {
         world.enable_fields();
         if !world.current_game_rules() || world.external_random() {
@@ -409,6 +436,7 @@ impl Engine {
             freedom: Freedom::FULL,
             waiting: Waiting::default(),
             estates: vec![],
+            spares: vec![],
             ahead: false,
             furthest: UNKNOWN,
             reads: vec![],
@@ -432,10 +460,10 @@ impl Engine {
         let module = engine.insert_module(entry, Arc::clone(program))?;
         let frame = engine.module_frame(module, "__main__")?;
         let drone = Self::drone(0, 0, random, frame);
-        engine.add_drone(0, drone)?;
+        engine.add_drone(0, Box::new(drone))?;
         Ok(engine)
     }
-    fn drone(id: usize, ops: i64, random: MonoRandom, frame: Frame) -> Drone {
+    fn drone(id: usize, ops: i64, random: Random, frame: Frame) -> Drone {
         Drone {
             ops,
             mark: ops,
@@ -466,7 +494,7 @@ impl Engine {
             estate: None,
         }
     }
-    fn add_drone(&mut self, id: usize, drone: Drone) -> Fallible<()> {
+    fn add_drone(&mut self, id: usize, drone: Box<Drone>) -> Fallible<()> {
         if id >= DRONES {
             return abort("too many drones");
         }
@@ -478,7 +506,7 @@ impl Engine {
         }
         self.running |= 1 << id;
         self.ops[id] = drone.ops;
-        self.drones[id] = Some(Box::new(drone));
+        self.drones[id] = Some(drone);
         Ok(())
     }
 
