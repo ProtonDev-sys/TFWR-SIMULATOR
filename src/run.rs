@@ -452,8 +452,8 @@ pub struct Prepared {
     sharing: Mutex<(FxHashSet<u32>, u32)>,
     /// Runs the fast engine gave up on. Any finished run clears it.
     fast_aborts: AtomicU32,
-    /// How far the fast engine's drones may run ahead, as runs so far allow.
-    lead: Mutex<fast::Lead>,
+    /// What the fast engine may do out of order, as runs so far allow.
+    freedom: Mutex<fast::Freedom>,
 }
 
 /// Which interpreter runs a seed. Results never depend on it.
@@ -473,8 +473,8 @@ enum Attempt {
     Shared(u32),
     /// The fast engine gave up.
     Aborted,
-    /// The fast engine must not let drones run ahead further than this.
-    Overtaken(fast::Lead),
+    /// The fast engine must not take more freedom than this.
+    Overtaken(fast::Freedom),
 }
 
 /// What a finished attempt reports.
@@ -710,7 +710,7 @@ impl Prepared {
             request_sha256,
             sharing: Mutex::default(),
             fast_aborts: AtomicU32::new(0),
-            lead: Mutex::new(fast::Lead::Full),
+            freedom: Mutex::new(fast::Freedom::FULL),
         })))
     }
 
@@ -842,9 +842,9 @@ impl Prepared {
                     }
                     return Ok(Some(row));
                 }
-                Attempt::Overtaken(lead) => {
-                    let mut allowed = self.lead.lock().unwrap();
-                    *allowed = lead.min(*allowed);
+                Attempt::Overtaken(freedom) => {
+                    let mut allowed = self.freedom.lock().unwrap();
+                    *allowed = allowed.and(freedom);
                 }
                 Attempt::Aborted => {
                     self.fast_aborts.fetch_add(1, Ordering::Relaxed);
@@ -917,9 +917,9 @@ impl Prepared {
         inspect: Option<&mut Json>,
     ) -> Result<Attempt, String> {
         let (world, vm) = self.begin(seed, source, sharing, cache)?;
-        let lead = *self.lead.lock().unwrap();
-        let engine =
-            fast::Engine::new(world, vm, self.services(), &self.entry, &self.program, lead);
+        let freedom = *self.freedom.lock().unwrap();
+        let services = self.services();
+        let engine = fast::Engine::new(world, vm, services, &self.entry, &self.program, freedom);
         let initialized = Instant::now();
         let run = engine.and_then(|mut engine| {
             let end = engine.run(self.maximum)?;
@@ -927,7 +927,7 @@ impl Prepared {
         });
         let (mut engine, (progress, events)) = match run {
             Ok(run) => run,
-            Err(fast::Abort::Overtaken(allowed)) if allowed < lead => {
+            Err(fast::Abort::Overtaken(allowed)) if allowed != freedom => {
                 if engine_option("trace") {
                     eprintln!("seed {seed}: a drone ran too far ahead: {allowed:?}");
                 }

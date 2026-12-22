@@ -134,6 +134,12 @@ impl Rounds {
         }
         self.sum(round).requests += operations;
     }
+    /// Counts a request of `round` and the steps its drone does next.
+    #[inline(always)]
+    pub fn turn(&mut self, round: Round, operations: i64, steps: i64) {
+        self.request(round, operations);
+        self.sum(round).steps += steps;
+    }
     /// The first round after `event`.
     pub fn after(&self, event: Round) -> Option<Round> {
         let first = event + 1;

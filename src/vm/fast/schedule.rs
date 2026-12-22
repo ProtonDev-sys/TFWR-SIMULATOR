@@ -82,7 +82,7 @@ impl Engine {
         self.set_anchor(self.start);
         self.power_resets = self.world.power_resets;
         self.furthest = UNKNOWN;
-        self.ahead = match self.lead {
+        self.ahead = match self.freedom.lead {
             Lead::None => false,
             Lead::Powered => self.world.power() > 0.0,
             Lead::Full => true,
@@ -94,8 +94,9 @@ impl Engine {
         for (id, ops) in self.ops.iter().enumerate() {
             self.due |= u32::from(*ops <= self.target) << id;
         }
-        self.entered = self.due;
+        self.due &= !self.waiting.drones;
         self.fresh = self.due;
+        self.begin_waiting()?;
         let mut held = None;
         while !self.stopped {
             let Some((mut drone, limit)) = (match held.take() {
@@ -128,6 +129,7 @@ impl Engine {
                 }
             }
         }
+        self.finish_waiting();
         self.rounds.finish(&mut self.world.used_power);
         self.order_output();
         if self.stopped {
@@ -157,7 +159,10 @@ impl Engine {
             }
             let id = drone_of(next);
             self.keys.0[id] = NONE;
-            let drone = self.drones[id].take().expect("requesting drone");
+            let mut drone = self.drones[id].take().expect("requesting drone");
+            if self.waiting.drones >> id & 1 != 0 {
+                self.resume(&mut drone, next);
+            }
             return Ok(Some((drone, GRANTED)));
         }
         let id = self.due.trailing_zeros() as usize;
@@ -180,6 +185,7 @@ impl Engine {
         self.ops[id] = drone.ops;
         if drone.ops <= self.target {
             self.again |= 1 << id;
+            self.stop_waiting();
         }
         self.drones[id] = Some(drone);
     }
@@ -289,6 +295,7 @@ impl Engine {
         if self.world.clock.paused {
             return abort("paused");
         }
+        self.stirred(key(round, id))?;
         if self.world.power_resets != self.power_resets {
             self.power_reset(id, round)?;
         }
@@ -301,7 +308,12 @@ impl Engine {
     /// The answers of common requests that change nothing, if their arguments
     /// are what they should be.
     #[inline]
-    fn look(&mut self, id: usize, code: u16, arguments: &[Value]) -> Fallible<Option<Value>> {
+    pub(super) fn look(
+        &mut self,
+        id: usize,
+        code: u16,
+        arguments: &[Value],
+    ) -> Fallible<Option<Value>> {
         let world = &mut self.world;
         if code == builtin::NUM_ITEMS {
             return Ok(match arguments {
@@ -311,6 +323,22 @@ impl Engine {
                     .get(index as usize)
                     .map(|&amount| Value::Number(amount)),
                 _ => None,
+            });
+        }
+        if matches!(
+            code,
+            builtin::NUM_DRONES | builtin::MAX_DRONES | builtin::HAS_FINISHED
+        ) {
+            return Ok(match arguments {
+                [] if code == builtin::NUM_DRONES => {
+                    let count = world.drones.iter().flatten().count();
+                    Some(Value::Number(count as f64))
+                }
+                [] if code == builtin::MAX_DRONES => Some(Value::Number(world.max_drones() as f64)),
+                [handle] if let Some(Object::Drone(handle)) = self.vm.heap.get(*handle) => {
+                    Some(Value::Bool(handle.return_value.is_some()))
+                }
+                _ => return abort("error_wrong_args"),
             });
         }
         let Some(Some(drone)) = world.drones.get(id) else {
@@ -433,6 +461,7 @@ impl Engine {
     #[cold]
     fn power_reset(&mut self, id: usize, round: Round) -> Fallible<()> {
         self.power_resets = self.world.power_resets;
+        self.resume_all(key(round, id));
         // The rounds before this one had been added by then.
         self.rounds.flush(round, &mut self.world.used_power);
         self.world.used_power = 0.0;
@@ -442,8 +471,10 @@ impl Engine {
     /// `lead` would have kept other drones from running ahead of that.
     fn changed(&mut self, id: usize, round: Round, lead: Lead) -> Fallible<()> {
         if self.furthest > key(round, id) {
-            return Err(Abort::Overtaken(lead.min(self.lead)));
+            let freedom = Freedom { lead, wait: true };
+            return Err(Abort::Overtaken(freedom.and(self.freedom)));
         }
+        self.resume_all(key(round, id));
         self.set_anchor(self.start + i64::from(round >> REPEAT_BITS));
         Ok(())
     }
@@ -473,6 +504,12 @@ impl Engine {
     /// part in them. The numbers then start again.
     #[cold]
     pub(super) fn renumber(&mut self, drone: &mut Drone, ops: i64) -> Fallible<Round> {
+        if self.waiting.drones != 0 {
+            return Err(Abort::Overtaken(Freedom {
+                wait: false,
+                ..self.freedom
+            }));
+        }
         let offset = ops - self.start;
         let next = if self.due != 0 || self.again & !(1 << drone.id) != 0 {
             UNKNOWN
@@ -506,10 +543,15 @@ impl Engine {
             builtin::TERMINATED => {
                 self.rounds.request(round, 0);
                 self.terminate(drone)?;
+                self.stirred(key(round, id))?;
                 return Ok(None);
             }
-            builtin::SPAWN_DRONE => self.spawn(id, &arguments, round)?,
-            builtin::WAIT_FOR | builtin::HAS_FINISHED => {
+            builtin::SPAWN_DRONE => {
+                let reply = self.spawn(id, &arguments, round)?;
+                self.stirred(key(round, id))?;
+                reply
+            }
+            builtin::WAIT_FOR => {
                 let [handle] = arguments[..] else {
                     return abort("error_wrong_number_args");
                 };
@@ -518,9 +560,7 @@ impl Engine {
                 };
                 let (awaited, result) = (handle.id as usize, handle.return_value);
                 let space = handle.generation as u32;
-                Reply::read(if code == builtin::HAS_FINISHED {
-                    Value::Bool(result.is_some())
-                } else if let Some(result) = result {
+                Reply::read(if let Some(result) = result {
                     self.vm.heap.space = space;
                     let copied = self.copy_result(result, drone.space)?;
                     self.vm.heap.space = drone.space;
@@ -529,17 +569,6 @@ impl Engine {
                     drone.waiting = Some(awaited);
                     Value::None
                 })
-            }
-            builtin::NUM_DRONES | builtin::MAX_DRONES => {
-                if !arguments.is_empty() {
-                    return abort("error_expected_no_args");
-                }
-                let number = if code == builtin::NUM_DRONES {
-                    1 + self.drones.iter().flatten().count()
-                } else {
-                    self.world.max_drones()
-                };
-                Reply::read(Value::Number(number as f64))
             }
             builtin::PRINT => {
                 let text = self.vm.joined(&arguments, &self.host)?;
@@ -556,6 +585,7 @@ impl Engine {
             builtin::SIMULATE | builtin::LEADERBOARD_RUN => return abort("nested simulation"),
             builtin::CLEAR => {
                 // Only the caller is left, as the main drone.
+                self.resume_all(key(round, id));
                 self.forget_later(id, round);
                 let reply = self.perform(id, code, &arguments, round)?;
                 self.changed(id, round, Lead::None)?;
@@ -567,7 +597,6 @@ impl Engine {
                 self.due = 0;
                 self.again = 0;
                 self.fresh = 0;
-                self.entered = 1;
                 drone.id = 0;
                 reply
             }
@@ -651,7 +680,6 @@ impl Engine {
             self.ops[id] = drone.ops;
             if drone.ops <= self.target {
                 self.due |= 1 << id;
-                self.entered |= 1 << id;
             }
         }
     }

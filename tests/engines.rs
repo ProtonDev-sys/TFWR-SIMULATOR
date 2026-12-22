@@ -248,7 +248,8 @@ impl Script {
         if self.chance(2) {
             let text = match self.below(6) {
                 0 => "clear()".into(),
-                1 => format!("set_execution_speed({})", self.below(20)),
+                // During another drone's dig this can stop the clock for good.
+                1 if !self.mining => format!("set_execution_speed({})", self.below(20)),
                 2 => format!("set_world_size({})", self.below(12) + 2),
                 3 => format!(
                     "unlock(Unlocks.{})",
@@ -683,10 +684,165 @@ impl Script {
         };
         self.line(&text);
     }
+    /// Writes a script whose drones wait, in loops that change nothing, for
+    /// what others do, for time and for growth.
+    fn waits(&mut self) {
+        self.line("begin = get_time()");
+        self.line("n0 = 1");
+        self.line("limits = [3, 40, 500]");
+        self.line("handles = []");
+        self.numbers.push("n0".into());
+        self.line("def enough(item, base, more):");
+        self.line("\treturn num_items(item) >= base + more");
+        self.line("def late(when):");
+        self.line("\treturn get_time() > when");
+        self.line("def ready():");
+        let truth = self.pick(&[
+            "can_harvest()",
+            "can_harvest() or get_water() > 0.5",
+            "not can_move(North)",
+            "get_entity_type() == None",
+            "get_entity_type() != Entities.Grass and can_harvest()",
+        ]);
+        self.line(&format!("\tif {truth}:"));
+        self.line("\t\treturn True");
+        self.line("\treturn False");
+        for name in ["w1", "w2", "w3"] {
+            self.line(&format!("def {name}(a, b):"));
+            self.indent += 1;
+            let busy = self.chance(45);
+            for _ in 0..self.below(4) + 1 {
+                if busy || self.chance(25) {
+                    let count = self.below(if busy { 12 } else { 3 }) + 1;
+                    let loop_name = self.name("i");
+                    self.line(&format!("for {loop_name} in range({count}):"));
+                    self.indent += 1;
+                    for _ in 0..self.below(4) + 1 {
+                        self.action();
+                    }
+                    self.indent -= 1;
+                }
+                if !busy || self.chance(20) {
+                    self.wait();
+                }
+            }
+            let value = self.pick(&["a", "get_time()", "num_items(Items.Hay)", "None"]);
+            self.line(&format!("return {value}"));
+            self.indent -= 1;
+        }
+        let (many, index) = (self.below(14) + 1, self.below(3) + 1);
+        self.line(&format!("for i in range({many}):"));
+        self.line(&format!("\tspawn_drone(w{index}, i, 7)"));
+        for _ in 0..self.below(5) + 1 {
+            let index = self.below(3) + 1;
+            match self.below(4) {
+                0 => self.line(&format!("w{index}(1, 2)")),
+                1 => self.line(&format!("handles.append(spawn_drone(w{index}, 1, 2))")),
+                2 => self.wait(),
+                _ => self.action(),
+            }
+        }
+        self.line("quick_print(get_time(), get_tick_count(), num_drones())");
+    }
+    /// One loop that mostly changes nothing, and what comes after it.
+    fn wait(&mut self) {
+        let (item, base) = (self.item(), self.name("b"));
+        let (now, amount) = (self.name("t"), self.name("m"));
+        let more = self.pick(&["1", "0", "5", "60", "limits[2]", "a", "-3", "-40"]);
+        let long = self.pick(&["0.02", "0.3", "1", "2.5", "4", "9"]);
+        let direction = self.direction();
+        self.line(&format!("{base} = num_items({item})"));
+        self.line(&format!("{now} = get_time()"));
+        self.line(&format!("{amount} = 0"));
+        let compare = self.pick(&["<", "<=", ">", ">=", "==", "!="]);
+        let mut truths = vec![];
+        for _ in 0..self.below(2) + 1 {
+            truths.push(match self.below(16) {
+                0 | 1 => format!("num_items({item}) {compare} {base} + {more}"),
+                2 => format!("num_items({item}) - {base} < {more}"),
+                3 => format!("not enough({item}, {base}, {more})"),
+                4 => "not ready()".into(),
+                5 => "not can_harvest()".into(),
+                6 => "get_water() < 0.4".into(),
+                7 => format!("can_move({direction})"),
+                8 => format!(
+                    "get_entity_type() {} {}",
+                    self.pick(&["==", "!="]),
+                    self.entity()
+                ),
+                9 => format!("{base} + 2 > num_items({item})"),
+                10 => format!("not num_items({item})"),
+                11 => format!("{amount} {compare} {more}"),
+                12 => "get_ground_type() == Grounds.Grassland".into(),
+                13 => "num_drones() > 1".into(),
+                14 => "len(handles) > 0 and not has_finished(handles[0])".into(),
+                _ => "num_items(Items.Power) < 3".into(),
+            });
+        }
+        let joined = truths.join(&self.pick(&[" and ", " or "]));
+        let ends = [
+            format!("get_time() < {now} + {long}"),
+            format!("get_time() - {now} < {long}"),
+            format!("{now} + {long} >= get_time()"),
+            format!("not late({now} + {long})"),
+        ];
+        let end = ends[self.below(4) as usize].clone();
+        let form = self.below(5);
+        match form {
+            0 => self.line(&format!("while {end} and ({joined}):")),
+            1 => self.line(&format!("while ({joined}) and {end}:")),
+            2 => self.line(&format!("while {end}:")),
+            _ => self.line("while True:"),
+        }
+        self.indent += 1;
+        for _ in 0..self.below(3) {
+            match self.below(13) {
+                0..=2 => self.line(&format!("{amount} = num_items({item})")),
+                3 => self.line(&format!("{amount} = num_items({item}) - {base}")),
+                4 => self.line(&format!("{amount} = get_time()")),
+                5 => self.line(&format!("{amount} = abs(get_water())")),
+                6 => self.line("ready()"),
+                7 => self.line(&format!("{amount} += 1")),
+                8 => self.line(&format!("{amount} = random()")),
+                9 => {
+                    self.line(&format!("if num_items({item}) {compare} {base} + {more}:"));
+                    self.line("\tcan_harvest()");
+                }
+                10 => self.action(),
+                11 => {
+                    self.line("if num_drones() < 3:");
+                    self.line("\tcan_harvest()");
+                }
+                _ => self.line("get_time()"),
+            }
+        }
+        if form >= 2 {
+            self.line(&format!("if {joined}:"));
+            let leave = self.pick(&["break", "pass", "continue", "quick_print(1)"]);
+            self.line(&format!("\t{leave}"));
+        }
+        if form > 2 {
+            self.line(&format!("if not ({end}):"));
+            self.line("\tbreak");
+        } else {
+            self.line("pass");
+        }
+        self.indent -= 1;
+        self.line(&format!(
+            "quick_print({amount}, {base}, get_time(), get_tick_count(), num_items({item}))"
+        ));
+        if self.chance(70) {
+            self.action();
+        }
+    }
     fn generate(seed: u64, board: &str) -> String {
         let mut script = Self::new(seed, board);
         if script.chance(25) {
             script.trades();
+            return script.text;
+        }
+        if script.chance(33) {
+            script.waits();
             return script.text;
         }
         script.line("n0 = 1");
@@ -844,6 +1000,9 @@ fn random_scripts_agree() {
                     }
                     let board = BOARDS[index as usize % BOARDS.len()];
                     let script = Script::generate(index, board);
+                    if count == 1 {
+                        println!("{script}");
+                    }
                     let round = index as usize / BOARDS.len() % 3;
                     let limit = [7_000_000_000, 90_000_000_000, 90_000_000_000][round];
                     let mut request = request(&[("main", &script)], board, limit);
@@ -863,9 +1022,6 @@ fn random_scripts_agree() {
                         Ok(Some(true)) => agreed.fetch_add(1, Ordering::Relaxed),
                         Ok(Some(false)) => {
                             println!("the fast engine gave up on script {index}");
-                            if count == 1 {
-                                println!("{script}");
-                            }
                             given_up.fetch_add(1, Ordering::Relaxed)
                         }
                         Ok(None) => 0,

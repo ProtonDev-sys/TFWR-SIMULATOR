@@ -8,7 +8,8 @@
 //! `Abort`. The caller then repeats the run with the same entropy on the
 //! reference interpreter, whose result stands. A run that does finish has
 //! exactly the reference's operation counts, clock, power, world, random
-//! draws and output.
+//! draws and output. A drone that only waits for something is put away, and
+//! what it does meanwhile is only counted (`wait`).
 use super::memory::Uses;
 use super::*;
 use crate::ast::builtin;
@@ -20,19 +21,20 @@ use crate::runtime::{Execution, Progress};
 use crate::surface::{Advance, World};
 use code::{GlobalName, ProgramCode, Target, Unit};
 use rounds::{DRONES, Key, Keys, NONE, Round, Rounds, START, UNKNOWN};
+use wait::{Trail, Wait, Waiting};
 
 pub(super) mod code;
 mod interp;
 mod rounds;
 mod schedule;
+mod wait;
 
 /// Why the fast engine gave up. Only for diagnosis: another run decides what
 /// is reported.
 #[derive(Debug)]
 pub(crate) enum Abort {
-    /// A drone that ran ahead read the clock, its position or the world size
-    /// before an earlier request of another drone changed it.
-    Overtaken(Lead),
+    /// The run needs an engine that takes no more freedom than this.
+    Overtaken(Freedom),
     Reason(#[allow(dead_code)] String),
 }
 /// How far drones may run ahead of requests of others that come first, by
@@ -44,6 +46,25 @@ pub(crate) enum Lead {
     /// Only while there is Power: the first to arrive sets the speed.
     Powered,
     Full,
+}
+/// What the fast engine may do out of order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Freedom {
+    pub lead: Lead,
+    /// Whether drones that only wait are put away.
+    pub wait: bool,
+}
+impl Freedom {
+    pub const FULL: Self = Self {
+        lead: Lead::Full,
+        wait: true,
+    };
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            lead: self.lead.min(other.lead),
+            wait: self.wait && other.wait,
+        }
+    }
 }
 type Fallible<T> = std::result::Result<T, Abort>;
 impl From<ValueError> for Abort {
@@ -175,6 +196,10 @@ struct Drone {
     importing: Vec<Value>,
     handle: Option<Value>,
     result: Value,
+    trail: Trail,
+    wait: Wait,
+    /// Requests of the iteration it waited in still to be repeated.
+    replay: u32,
 }
 impl Drone {
     /// Performs owed charges and yields. False when they end the step.
@@ -236,8 +261,7 @@ pub(crate) struct Engine {
     due: u32,
     /// Drones that ended a step at or below the target without a request.
     again: u32,
-    /// Drones that ran in this window, and those that have yet to begin it.
-    entered: u32,
+    /// Drones that have yet to begin this window.
     fresh: u32,
     keys: Keys,
     rounds: Rounds,
@@ -248,7 +272,8 @@ pub(crate) struct Engine {
     anchor: (Duration, i64),
     duration: Duration,
     power_resets: u32,
-    lead: Lead,
+    freedom: Freedom,
+    waiting: Waiting,
     /// Whether drones may run ahead in this window.
     ahead: bool,
     /// The furthest such read of this window, and all that cost something.
@@ -286,12 +311,12 @@ impl Engine {
         host: Services,
         entry: &str,
         program: &Arc<Program>,
-        lead: Lead,
+        freedom: Freedom,
     ) -> Fallible<Self> {
         match SchedulerWorld::script_random(&mut world, 0)? {
             Some(random) => {
                 let engine = Self::with_random(world, vm, host, entry, program, random)?;
-                Ok(Self { lead, ..engine })
+                Ok(Self { freedom, ..engine })
             }
             None => abort("external random"),
         }
@@ -301,7 +326,7 @@ impl Engine {
         execution: Execution,
         host: Services,
         entry: &str,
-        lead: Lead,
+        freedom: Freedom,
     ) -> Fallible<Self> {
         let Some((world, mut vm, thread)) = execution.into_unstarted() else {
             return abort("already started");
@@ -310,7 +335,7 @@ impl Engine {
         // Functions refer to this engine's modules, not to the reference's.
         vm.codes.clear();
         let engine = Self::with_random(world, vm, host, entry, &program, thread.random)?;
-        Ok(Self { lead, ..engine })
+        Ok(Self { freedom, ..engine })
     }
     pub fn global_ops(&self) -> f64 {
         self.global_ops as f64
@@ -370,7 +395,6 @@ impl Engine {
             running: 0,
             due: 0,
             again: 0,
-            entered: 0,
             fresh: 0,
             keys: Keys([NONE; DRONES]),
             rounds: Rounds::new(),
@@ -379,7 +403,8 @@ impl Engine {
             anchor: (Duration(0), 0),
             duration: Duration(0),
             power_resets: 0,
-            lead: Lead::Full,
+            freedom: Freedom::FULL,
+            waiting: Waiting::default(),
             ahead: false,
             furthest: UNKNOWN,
             reads: vec![],
@@ -431,6 +456,9 @@ impl Engine {
             importing: vec![],
             handle: None,
             result: Value::None,
+            trail: Trail::new(),
+            wait: Wait::default(),
+            replay: 0,
         }
     }
     fn add_drone(&mut self, id: usize, drone: Drone) -> Fallible<()> {

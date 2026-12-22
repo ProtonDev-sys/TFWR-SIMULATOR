@@ -10,8 +10,9 @@ use super::super::compile::Operator;
 use super::code::{CONSTANT, Collect, DYNAMIC, Op, SHADOWED, UNKNOWN as NO_FLAG};
 use super::rounds::{GRANTED, drone_of, key, round_at};
 use super::schedule::Reply;
+use super::wait::{WATCHED, ordered};
 use super::*;
-use crate::script::{floor_division, modulo, number_compare};
+use crate::script::{floor_division, modulo};
 
 /// How the interpreter left its loop.
 pub(super) enum Exit {
@@ -36,7 +37,7 @@ enum Named {
 
 impl Engine {
     #[inline(always)]
-    fn truth(&self, value: Value) -> Fallible<bool> {
+    pub(super) fn truth(&self, value: Value) -> Fallible<bool> {
         Ok(match value.kind() {
             Is::Bool(truth) => truth,
             Is::Number(number) => number != 0.0,
@@ -46,18 +47,12 @@ impl Engine {
     }
     /// One comparison and its steps.
     #[inline(always)]
-    fn compare(&self, op: Operator, left: Value, right: Value) -> Fallible<(bool, i32)> {
+    pub(super) fn compare(&self, op: Operator, left: Value, right: Value) -> Fallible<(bool, i32)> {
         if let (Some(a), Some(b)) = (left.plain_number(), right.plain_number()) {
-            let truth = match op {
-                Operator::Eq => a == b,
-                Operator::Ne => a != b,
-                Operator::Gt => a > b,
-                Operator::Lt => a < b,
-                Operator::Ge => number_compare(a, b) >= 0,
-                Operator::Le => number_compare(a, b) <= 0,
-                _ => return self.compare_any(op, left, right),
+            return match ordered(op, a, b) {
+                Some(truth) => Ok((truth, 1)),
+                None => self.compare_any(op, left, right),
             };
-            return Ok((truth, 1));
         }
         if matches!(op, Operator::Eq | Operator::Ne)
             && let Some(equal) = left.plain_equals(right)
@@ -193,7 +188,7 @@ impl Engine {
     /// `object.member`: the value, its flag, a receiver when it is a method,
     /// and the charge.
     #[inline(never)]
-    fn attribute(
+    pub(super) fn attribute(
         &mut self,
         globals: StoreId,
         object: Value,
@@ -305,6 +300,9 @@ impl Engine {
                     let id = drone_of(limit);
                     self.keys.0[id] = NONE;
                     drone = self.drones[id].take().expect("requesting drone");
+                    if self.waiting.drones >> id & 1 != 0 {
+                        self.resume(&mut drone, limit);
+                    }
                     if (drone.ops == target) != EDGE {
                         return Ok(Exit::Granted(drone));
                     }
@@ -604,6 +602,34 @@ impl Engine {
                                     stall!();
                                 }
                             }
+                            if drone.replay != 0 {
+                                let (value, cost) = self.replayed(&mut drone, index, made)?;
+                                window[to as usize] = value;
+                                yields = 0;
+                                ops = made + cost;
+                                if ops >= target {
+                                    drone.pending.zeros = u32::from(unit.zeros[at]);
+                                    if ops > target {
+                                        stall!();
+                                    }
+                                    leave!(Settle);
+                                }
+                                continue;
+                            }
+                            if !WATCHED[index as usize] || charged {
+                                drone.trail.leave();
+                            } else if limit != GRANTED && self.waiting.open {
+                                let site = (std::ptr::from_ref(unit) as u32) ^ at as u32;
+                                if drone.trail.visit(site, drone.depth, made)
+                                    && self.try_wait(&mut drone, window, at, made)
+                                {
+                                    pc = at;
+                                    ops = made;
+                                    limit = self.limit();
+                                    let id = drone.id;
+                                    switch!(self.drones[id] = Some(drone));
+                                }
+                            }
                             if count == 0
                                 && self.ahead
                                 && let Some(value) = self.private(drone.id, index, made)
@@ -649,6 +675,10 @@ impl Engine {
                             };
                             window[to as usize] = value;
                             drone.paid = false;
+                            if self.due != 0 {
+                                // The request made others run again.
+                                limit = UNKNOWN;
+                            }
                             served!(round, made, cost, cost - excluded);
                         }
                         let (value, steps) = match (index, first.kind()) {
@@ -1473,10 +1503,7 @@ impl Engine {
                 | builtin::SET_EXECUTION_SPEED
                 | builtin::SET_WORLD_SIZE
                 | builtin::SPAWN_DRONE
-                | builtin::NUM_DRONES
-                | builtin::MAX_DRONES
                 | builtin::WAIT_FOR
-                | builtin::HAS_FINISHED
                 | builtin::JUMP
         )
     }
