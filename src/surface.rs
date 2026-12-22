@@ -23,8 +23,26 @@ mod field;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EntityId {
-    pub slot: usize,
-    pub generation: u64,
+    /// Its slot and one more, so that a cell without one takes no more room.
+    place: std::num::NonZeroU32,
+    generation: u32,
+}
+impl EntityId {
+    #[inline(always)]
+    fn new(slot: usize, generation: u32) -> Self {
+        Self {
+            place: std::num::NonZeroU32::MIN.saturating_add(slot as u32),
+            generation,
+        }
+    }
+    #[inline(always)]
+    pub fn slot(self) -> usize {
+        self.place.get() as usize - 1
+    }
+    #[inline(always)]
+    pub fn generation(self) -> u32 {
+        self.generation
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Kind {
@@ -104,7 +122,7 @@ pub struct Entity {
 }
 #[derive(Clone, Debug)]
 struct EntitySlot {
-    generation: u64,
+    generation: u32,
     value: Option<Entity>,
 }
 #[derive(Clone, Debug)]
@@ -2142,10 +2160,7 @@ impl World {
             });
             self.entities.len() - 1
         };
-        let id = EntityId {
-            slot,
-            generation: self.entities[slot].generation,
-        };
+        let id = EntityId::new(slot, self.entities[slot].generation);
         self.entities[slot].value = Some(Entity {
             id,
             def_id,
@@ -2165,8 +2180,8 @@ impl World {
     /// An entity `allocate_entity` just returned: it is live in its slot.
     #[inline]
     fn allocated_mut(&mut self, id: EntityId) -> &mut Entity {
-        let slot = &mut self.entities[id.slot];
-        debug_assert_eq!(slot.generation, id.generation);
+        let slot = &mut self.entities[id.slot()];
+        debug_assert_eq!(slot.generation, id.generation());
         slot.value.as_mut().unwrap()
     }
     pub fn set_entity(&mut self, position: Position, name: &str) -> Result<EntityId> {
@@ -2284,7 +2299,7 @@ impl World {
             }
             let sample = self.random.various.next_double().map_err(stream_error)?;
             let factor = self.factor(id)?;
-            let entity = self.entities[id.slot].value.as_mut().unwrap();
+            let entity = self.entities[id.slot()].value.as_mut().unwrap();
             let immediate = entity.growth.as_mut().unwrap().restart(
                 sample,
                 dev,
@@ -2404,8 +2419,8 @@ impl World {
     fn free(&mut self, id: EntityId) -> Result<()> {
         let Some(mut entity) = self
             .entities
-            .get_mut(id.slot)
-            .filter(|slot| slot.generation == id.generation)
+            .get_mut(id.slot())
+            .filter(|slot| slot.generation == id.generation())
             .and_then(|slot| slot.value.take())
         else {
             return Ok(());
@@ -2413,7 +2428,7 @@ impl World {
         if self.size.contains(entity.position) && self.at(entity.position).entity == Some(id) {
             self.at_mut(entity.position).entity = None;
         }
-        self.free_entities.push(id.slot);
+        self.free_entities.push(id.slot());
         if let Some(growth) = entity.growth.as_mut() {
             growth.stop(&mut self.clock);
         }
@@ -2897,10 +2912,7 @@ impl World {
             });
             self.entities.len() - 1
         };
-        let id = EntityId {
-            slot,
-            generation: self.entities[slot].generation,
-        };
+        let id = EntityId::new(slot, self.entities[slot].generation);
         let orientation = if random_rotation {
             Direction::ALL[self.random.various.below(4).map_err(stream_error)? as usize]
         } else {
@@ -2970,10 +2982,10 @@ impl World {
                 let Some(id) = self.cells[cell_idx].entity else {
                     continue;
                 };
-                let is_maze = self.entities[id.slot]
+                let is_maze = self.entities[id.slot()]
                     .value
                     .as_ref()
-                    .filter(|_| self.entities[id.slot].generation == id.generation)
+                    .filter(|_| self.entities[id.slot()].generation == id.generation())
                     .is_some_and(|e| {
                         matches!(e.kind, Kind::Hedge { .. } | Kind::Treasure { .. }) && !e.removed
                     });
@@ -2986,19 +2998,16 @@ impl World {
                     if cell.depth == 0
                         && cell.ground == Name::GRASSLAND
                         && grass_max_h == Some(cell.hardness)
-                        && self.entities[id.slot]
+                        && self.entities[id.slot()]
                             .value
                             .as_ref()
                             .is_some_and(|e| e.pending_timers == 0)
                     {
                         // Overwrite the hedge/treasure slot in place with grass
                         // without touching `free_entities`.
-                        let new_gen = self.entities[id.slot].generation.wrapping_add(1);
-                        self.entities[id.slot].generation = new_gen;
-                        let new_id = EntityId {
-                            slot: id.slot,
-                            generation: new_gen,
-                        };
+                        let new_gen = self.entities[id.slot()].generation.wrapping_add(1);
+                        self.entities[id.slot()].generation = new_gen;
+                        let new_id = EntityId::new(id.slot(), new_gen);
                         let orientation = if random_rotation {
                             Direction::ALL
                                 [self.random.various.below(4).map_err(stream_error)? as usize]
@@ -3025,7 +3034,7 @@ impl World {
                             &mut self.clock,
                             Event::Grow(new_id),
                         );
-                        self.entities[id.slot].value = Some(Entity {
+                        self.entities[id.slot()].value = Some(Entity {
                             id: new_id,
                             def_id: grass_id,
                             position: p,
@@ -3043,9 +3052,9 @@ impl World {
                         }
                         continue;
                     }
-                    let slot_val = self.entities[id.slot].value.take().unwrap();
+                    let slot_val = self.entities[id.slot()].value.take().unwrap();
                     self.cells[cell_idx].entity = None;
-                    self.free_entities.push(id.slot);
+                    self.free_entities.push(id.slot());
                     let has_live_reposition = matches!(
                         slot_val.kind,
                         Kind::Treasure {
@@ -3373,10 +3382,12 @@ impl World {
                 let walls = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0];
                 let can_fast_place = skip_ground && {
                     if let Some(old_id) = self.cells[cell_idx].entity {
-                        self.entities[old_id.slot]
+                        self.entities[old_id.slot()]
                             .value
                             .as_ref()
-                            .filter(|_| self.entities[old_id.slot].generation == old_id.generation)
+                            .filter(|_| {
+                                self.entities[old_id.slot()].generation == old_id.generation()
+                            })
                             .is_some_and(|e| matches!(e.kind, Kind::Generic) && self.unbounded_goal)
                     } else {
                         self.unbounded_goal
@@ -3384,13 +3395,13 @@ impl World {
                 };
                 if can_fast_place {
                     let old_slot = if let Some(old_id) = self.cells[cell_idx].entity.take() {
-                        let mut old = self.entities[old_id.slot].value.take().unwrap();
+                        let mut old = self.entities[old_id.slot()].value.take().unwrap();
                         if let Some(growth) = old.growth.as_mut() {
                             growth.stop(&mut self.clock);
                         }
-                        self.entities[old_id.slot].generation =
-                            self.entities[old_id.slot].generation.wrapping_add(1);
-                        old_id.slot
+                        self.entities[old_id.slot()].generation =
+                            self.entities[old_id.slot()].generation.wrapping_add(1);
+                        old_id.slot()
                     } else if let Some(slot) = self.free_entities.pop() {
                         self.entities[slot].generation =
                             self.entities[slot].generation.wrapping_add(1);
@@ -3402,10 +3413,7 @@ impl World {
                         });
                         self.entities.len() - 1
                     };
-                    let id = EntityId {
-                        slot: old_slot,
-                        generation: self.entities[old_slot].generation,
-                    };
+                    let id = EntityId::new(old_slot, self.entities[old_slot].generation);
                     let kind = if is_treasure {
                         self.saw_treasure(corner, position);
                         Kind::Treasure {
@@ -4073,8 +4081,8 @@ impl World {
     pub fn entity(&self, id: EntityId) -> Option<&Entity> {
         debug_assert!(!Self::is_field(id));
         self.entities
-            .get(id.slot)
-            .filter(|slot| slot.generation == id.generation)
+            .get(id.slot())
+            .filter(|slot| slot.generation == id.generation())
             .and_then(|slot| slot.value.as_ref())
             .or_else(|| self.retired.get(&id).map(|entry| &entry.0))
     }
@@ -4082,10 +4090,10 @@ impl World {
         debug_assert!(!Self::is_field(id));
         if self
             .entities
-            .get(id.slot)
-            .is_some_and(|slot| slot.generation == id.generation && slot.value.is_some())
+            .get(id.slot())
+            .is_some_and(|slot| slot.generation == id.generation() && slot.value.is_some())
         {
-            self.entities[id.slot].value.as_mut()
+            self.entities[id.slot()].value.as_mut()
         } else {
             self.retired.get_mut(&id).map(|entry| &mut entry.0)
         }
@@ -4354,8 +4362,8 @@ impl World {
     fn release_entity_timer(&mut self, id: EntityId) {
         if let Some(entity) = self
             .entities
-            .get_mut(id.slot)
-            .filter(|slot| slot.generation == id.generation)
+            .get_mut(id.slot())
+            .filter(|slot| slot.generation == id.generation())
             .and_then(|slot| slot.value.as_mut())
         {
             entity.pending_timers = entity.pending_timers.saturating_sub(1);
@@ -4373,8 +4381,8 @@ impl World {
     pub(crate) fn record_entity_timer_scheduled(&mut self, id: EntityId) {
         if let Some(entity) = self
             .entities
-            .get_mut(id.slot)
-            .filter(|slot| slot.generation == id.generation)
+            .get_mut(id.slot())
+            .filter(|slot| slot.generation == id.generation())
             .and_then(|slot| slot.value.as_mut())
         {
             entity.pending_timers += 1;
@@ -4815,10 +4823,7 @@ mod pumpkin_tests {
                     assert_eq!(grid.sq, expected_sq);
                 } else {
                     let d = next(3) as i32;
-                    let id = EntityId {
-                        slot: next_slot,
-                        generation: 0,
-                    };
+                    let id = EntityId::new(next_slot, 0);
                     next_slot += 1;
                     ref_depth[idx] = Some(d);
                     let max_containing = grid.insert(p, id, d);

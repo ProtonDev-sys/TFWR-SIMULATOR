@@ -1,6 +1,7 @@
 //! Simulation clock and event queue. Gameplay events are typed by the owning
 //! world; the VM supplies its next execution deadline and consumes Execute work.
 use crate::{numeric::Duration, timer_queue::TimerQueue};
+use std::num::NonZeroU32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TimerOwner {
@@ -11,12 +12,12 @@ pub struct TimerOwner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TimerId {
     slot: u32,
-    generation: u64,
+    generation: NonZeroU32,
 }
 
 #[derive(Clone, Debug)]
 struct Timer<E> {
-    generation: u64,
+    generation: NonZeroU32,
     event: Option<E>,
     stopped: bool,
     deferred: bool,
@@ -188,7 +189,7 @@ impl<E> Clock<E> {
     fn timer(&mut self, event: E, deferred: bool) -> TimerId {
         let slot = if let Some(slot) = self.free.pop() {
             let timer = &mut self.timers[slot as usize];
-            timer.generation = timer.generation.wrapping_add(1);
+            timer.generation = timer.generation.checked_add(1).unwrap_or(NonZeroU32::MIN);
             timer.event = Some(event);
             timer.stopped = false;
             timer.deferred = deferred;
@@ -196,7 +197,7 @@ impl<E> Clock<E> {
         } else {
             let slot = self.timers.len() as u32;
             self.timers.push(Timer {
-                generation: 0,
+                generation: NonZeroU32::MIN,
                 event: Some(event),
                 stopped: false,
                 deferred,

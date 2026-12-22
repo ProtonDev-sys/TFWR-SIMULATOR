@@ -13,7 +13,7 @@ use super::*;
 use crate::streams::{BufferedCrypto, RandomStream};
 
 /// `Cell::entity` of a cell of field `n` has slot `FIELDS + n`.
-const FIELDS: usize = usize::MAX - 255;
+const FIELDS: usize = (u32::MAX - 256) as usize;
 const MAXIMUM: usize = 64;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,14 +81,14 @@ impl World {
     /// The field that a cell's entity stands for.
     #[inline(always)]
     fn field(&self, id: EntityId) -> Option<&Field> {
-        if id.slot < FIELDS {
+        if id.slot() < FIELDS {
             return None;
         }
-        self.fields.all.get(id.slot - FIELDS)
+        self.fields.all.get(id.slot() - FIELDS)
     }
     #[inline(always)]
     pub(crate) fn is_field(id: EntityId) -> bool {
-        id.slot >= FIELDS
+        id.slot() >= FIELDS
     }
     #[inline]
     pub(super) fn is_maze(&self, id: EntityId) -> bool {
@@ -137,7 +137,7 @@ impl World {
     pub(super) fn leave_field(&mut self, id: EntityId, position: Position) {
         let index = self.size.index(position);
         self.cells[index].entity = None;
-        let field = &mut self.fields.all[id.slot - FIELDS];
+        let field = &mut self.fields.all[id.slot() - FIELDS];
         debug_assert_eq!(field.state, State::Grass);
         field.left.push(index);
     }
@@ -192,7 +192,7 @@ impl World {
 
     /// Harvests a cell of a maze field.
     pub(super) fn harvest_field(&mut self, id: EntityId, position: Position) -> Result<()> {
-        let index = id.slot - FIELDS;
+        let index = id.slot() - FIELDS;
         let field = &self.fields.all[index];
         let size = field.size;
         let treasure = field.treasure == position;
@@ -378,12 +378,12 @@ impl World {
     }
     fn empty_cell(&mut self, index: usize) {
         if let Some(id) = self.cells[index].entity.take()
-            && let Some(mut entity) = self.entities[id.slot].value.take()
+            && let Some(mut entity) = self.entities[id.slot()].value.take()
         {
             if let Some(growth) = entity.growth.as_mut() {
                 growth.stop(&mut self.clock);
             }
-            self.free_entities.push(id.slot);
+            self.free_entities.push(id.slot());
         }
     }
 
@@ -486,10 +486,7 @@ impl World {
 }
 
 fn field_id(index: usize) -> EntityId {
-    EntityId {
-        slot: FIELDS + index,
-        generation: 0,
-    }
+    EntityId::new(FIELDS + index, 0)
 }
 #[inline(always)]
 fn word_at(bytes: &[u8], index: usize) -> u32 {
