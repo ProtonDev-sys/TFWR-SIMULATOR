@@ -527,7 +527,7 @@ impl Engine {
             left &= left - 1;
             let mut drone = self.drones[id].take().expect("waiting drone");
             self.catch_up(&mut drone, GRANTED);
-            self.ops[id] = self.target + 1;
+            self.ops[id] = (self.target + 1) as f64;
             self.drones[id] = Some(drone);
         }
     }

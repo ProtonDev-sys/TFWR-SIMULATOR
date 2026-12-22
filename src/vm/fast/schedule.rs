@@ -110,8 +110,9 @@ impl Engine {
         self.printed = self.host.output.len();
         self.refresh_unlocks();
         self.due = 0;
+        let target = self.target as f64;
         for (id, ops) in self.ops.iter().enumerate() {
-            self.due |= u32::from(*ops <= self.target) << id;
+            self.due |= u32::from(*ops <= target) << id;
         }
         self.due &= !self.waiting.drones;
         self.fresh = self.due;
@@ -160,10 +161,22 @@ impl Engine {
         self.global_ops = if self.running == 0 {
             self.target
         } else {
-            self.ops.iter().copied().fold(i64::MAX, i64::min)
+            self.least_ops()
         };
         self.next_time = now + self.duration * (self.global_ops - self.target) as f64;
         Ok(())
+    }
+    /// The operation counter of the drone that is furthest behind.
+    #[inline(always)]
+    fn least_ops(&self) -> i64 {
+        let least = |a: f64, b: f64| if b < a { b } else { a };
+        let mut lowest = [f64::INFINITY; 8];
+        for some in self.ops.as_chunks::<8>().0 {
+            for (lowest, ops) in lowest.iter_mut().zip(some) {
+                *lowest = least(*lowest, *ops);
+            }
+        }
+        lowest.into_iter().fold(f64::INFINITY, least) as i64
     }
     /// The next drone to run, and the first request of the others that it
     /// must not pass.
@@ -218,7 +231,7 @@ impl Engine {
         let id = drone.id;
         self.rounds.step(drone.event, drone.ops - drone.mark);
         drone.mark = drone.ops;
-        self.ops[id] = drone.ops;
+        self.ops[id] = drone.ops as f64;
         if drone.ops <= self.target {
             self.again |= 1 << id;
             self.stop_waiting();
@@ -629,7 +642,7 @@ impl Engine {
                 self.changed(id, round, Lead::None)?;
                 self.drones.clear();
                 self.drones.push(None);
-                self.ops = [i64::MAX; DRONES];
+                self.ops = [f64::INFINITY; DRONES];
                 self.keys = Keys([NONE; DRONES]);
                 self.running = 1;
                 self.due = 0;
@@ -668,7 +681,7 @@ impl Engine {
         drone.mark = drone.ops;
         if drone.waiting.is_some() {
             self.running &= !(1 << id);
-            self.ops[id] = i64::MAX;
+            self.ops[id] = f64::INFINITY;
             self.drones[id] = Some(drone);
             return Ok(None);
         }
@@ -677,7 +690,7 @@ impl Engine {
     fn terminate(&mut self, mut drone: Box<Drone>) -> Fallible<()> {
         let id = drone.id;
         self.running &= !(1 << id);
-        self.ops[id] = i64::MAX;
+        self.ops[id] = f64::INFINITY;
         if let Some(estate) = drone.estate.take() {
             // A function in the result would still need it. What can be shared
             // has none.
@@ -725,7 +738,7 @@ impl Engine {
     /// Lets a drone run that joined in the middle of a window.
     fn enter_window(&mut self, id: usize) {
         if let Some(drone) = &self.drones[id] {
-            self.ops[id] = drone.ops;
+            self.ops[id] = drone.ops as f64;
             if drone.ops <= self.target {
                 self.due |= 1 << id;
             }

@@ -194,8 +194,25 @@ impl Rounds {
     }
     /// Adds every round, and the window's last one, which has no requests.
     pub fn finish(&mut self, used: &mut f64) {
-        self.flush(Round::MAX, used);
-        self.repeats = 0;
-        *used += power(std::mem::take(&mut self.carry));
+        if self.repeats != 0 {
+            self.flush(Round::MAX, used);
+            self.repeats = 0;
+            *used += power(std::mem::take(&mut self.carry));
+            return;
+        }
+        // Nearly always, no counter has a second round.
+        let mut carry = std::mem::take(&mut self.carry);
+        let mut total = *used;
+        let sums = self.sums.as_chunks_mut::<64>().0;
+        for (sums, marks) in sums.iter_mut().zip(&mut self.marks[0]) {
+            let mut offsets = std::mem::take(marks);
+            while offsets != 0 {
+                let sum = std::mem::take(&mut sums[offsets.trailing_zeros() as usize]);
+                offsets &= offsets - 1;
+                total += power(carry + sum.requests);
+                carry = sum.steps;
+            }
+        }
+        *used = total + power(carry);
     }
 }

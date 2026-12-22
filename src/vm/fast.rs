@@ -289,9 +289,9 @@ pub(crate) struct Engine {
     next_time: Duration,
     stopped: bool,
     drones: Vec<Option<Box<Drone>>>,
-    /// Counters of running drones after their last step; the largest number
-    /// for every other slot.
-    ops: [i64; DRONES],
+    /// Counters of running drones after their last step; infinity for every
+    /// other slot. Floating point because processors find its minimum fast.
+    ops: [f64; DRONES],
     running: u32,
     /// Drones to run up to their next request before any request is served.
     due: u32,
@@ -432,7 +432,7 @@ impl Engine {
             global_ops: 0,
             stopped: false,
             drones: vec![],
-            ops: [i64::MAX; DRONES],
+            ops: [f64::INFINITY; DRONES],
             running: 0,
             due: 0,
             again: 0,
@@ -518,7 +518,7 @@ impl Engine {
             return abort("occupied drone slot");
         }
         self.running |= 1 << id;
-        self.ops[id] = drone.ops;
+        self.ops[id] = drone.ops as f64;
         self.drones[id] = Some(drone);
         Ok(())
     }
