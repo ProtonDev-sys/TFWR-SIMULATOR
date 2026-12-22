@@ -91,6 +91,12 @@ fn utf16(text: &str) -> Vec<u16> {
     }
 }
 
+/// A thread for parsing or running scripts, whose code and values can be
+/// nested as deeply as they like. Stack that is never used takes no memory.
+pub fn roomy_thread() -> thread::Builder {
+    thread::Builder::new().stack_size(256 << 20)
+}
+
 /// Applies `map` to each item on up to eight threads, keeping their order.
 /// Small inputs stay on the calling thread.
 pub fn map_parallel<T: Sync, R: Send>(items: &[T], map: impl Fn(&T) -> R + Sync) -> Vec<R> {
@@ -105,7 +111,11 @@ pub fn map_parallel<T: Sync, R: Send>(items: &[T], map: impl Fn(&T) -> R + Sync)
     thread::scope(|scope| {
         let workers: Vec<_> = items
             .chunks(items.len().div_ceil(threads))
-            .map(|part| scope.spawn(move || part.iter().map(map).collect::<Vec<_>>()))
+            .map(|part| {
+                roomy_thread()
+                    .spawn_scoped(scope, move || part.iter().map(map).collect::<Vec<_>>())
+                    .expect("a thread")
+            })
             .collect();
         workers
             .into_iter()
@@ -450,7 +460,7 @@ fn schedule<State>(
     }
     thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(work);
+            roomy_thread().spawn_scoped(scope, work).expect("a thread");
         }
     });
 }

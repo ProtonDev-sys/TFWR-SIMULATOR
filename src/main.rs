@@ -13,6 +13,11 @@ mod extract;
 mod ui;
 
 fn main() -> ExitCode {
+    let work = tfwr_sim::run::roomy_thread().spawn(run);
+    work.expect("a thread").join().unwrap_or(ExitCode::FAILURE)
+}
+
+fn run() -> ExitCode {
     // Release builds abort on panic. Exit with the code an unwinding panic
     // gives instead, so a closed pipe (`tfwr-sim ... | head`) or a bug does
     // not raise SIGABRT and leave a core dump.

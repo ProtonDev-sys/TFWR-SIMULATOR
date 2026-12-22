@@ -16,7 +16,6 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    thread,
     time::{Duration, Instant},
 };
 use tfwr_sim::{assets::Catalogue, run};
@@ -108,9 +107,10 @@ pub(crate) fn command(args: &[String]) -> Result<ExitCode, String> {
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
         let server = Arc::clone(&server);
-        thread::spawn(move || {
+        let connection = run::roomy_thread().spawn(move || {
             let _ = server.serve(stream);
         });
+        connection.expect("a thread");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -340,7 +340,7 @@ impl Server {
             runs.insert(id, Arc::clone(&job));
         }
         let worker_job = Arc::clone(&job);
-        thread::spawn(move || {
+        let work = run::roomy_thread().spawn(move || {
             let job = worker_job;
             run::run_seeds(
                 &prepared,
@@ -366,6 +366,7 @@ impl Server {
             );
             *job.finished.lock().unwrap() = Some(job.began.elapsed().as_secs_f64());
         });
+        work.expect("a thread");
         Ok(json!({"id": id, "count": count}))
     }
 
