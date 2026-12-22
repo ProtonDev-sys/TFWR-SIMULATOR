@@ -6,6 +6,9 @@ pub struct MonoRandom {
     values: [i32; 56],
     next: usize,
     next_pair: usize,
+    /// How far the original's slots are ahead of these, which begin with the
+    /// oldest draw after a long run of them.
+    turned: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -14,7 +17,13 @@ pub struct InvalidRange;
 impl MonoRandom {
     /// Engine checkpoint/debug state, never a script-visible RNG facility.
     pub fn snapshot(&self) -> (usize, usize, [i32; 56]) {
-        (self.next, self.next_pair, self.values)
+        let place = |slot: usize| match slot + self.turned {
+            0 => 0,
+            place => (place - 1) % 55 + 1,
+        };
+        let mut values = self.values;
+        values[1..].rotate_right(self.turned);
+        (place(self.next), place(self.next_pair), values)
     }
     pub fn new(seed: i32) -> Self {
         let magnitude = seed.checked_abs().unwrap_or(i32::MAX);
@@ -44,6 +53,7 @@ impl MonoRandom {
             values,
             next: 0,
             next_pair: 21,
+            turned: 0,
         }
     }
 
@@ -105,20 +115,15 @@ impl MonoRandom {
         }
         // Position (from slot 1) of the slot the next draw overwrites: it
         // holds the draw from 55 draws ago, the oldest one.
-        let start = if self.next >= 55 { 0 } else { self.next };
-        let state = &mut self.values[1..];
-        let mut last = [0; 55];
-        last[..55 - start].copy_from_slice(&state[start..]);
-        last[55 - start..].copy_from_slice(&state[..start]);
-        crate::simd::lagged_draws(&mut last, output);
-        // The last 55 draws go to the slots single draws would have left.
-        let count = output.len();
-        let end = (start + count) % 55;
-        state[end..].copy_from_slice(&last[..55 - end]);
-        state[..end].copy_from_slice(&last[55 - end..]);
-        let advance = |slot: usize| (if slot == 0 { 54 } else { slot - 1 } + count) % 55 + 1;
-        self.next = advance(self.next);
-        self.next_pair = advance(self.next_pair);
+        let start = self.next % 55;
+        let state: &mut [i32; 55] = (&mut self.values[1..]).try_into().expect("55 slots");
+        if start > 0 {
+            state.rotate_left(start);
+        }
+        crate::simd::lagged_draws(state, output);
+        (self.next, self.next_pair) = (0, 21);
+        // Zero only before the first draw.
+        self.turned = (self.turned + start + output.len() - 1) % 55 + 1;
     }
 
     /// Advances by `count` draws without returning them.

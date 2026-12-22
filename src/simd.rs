@@ -1,67 +1,54 @@
 //! Loops over random draws, with the widest vectors the processor has.
 //!
 //! This is the crate's only unsafe code: loads and stores through references
-//! to arrays of the vector's size, and calls behind a test for the features
-//! they need. Every loop also exists without vectors, and must give the same.
+//! to arrays of the vector's size, a shuffle that the compiler would replace,
+//! and calls behind a test for the features they need. Every loop also exists
+//! without vectors, and must give the same.
 #![allow(unsafe_code)]
+
+/// The draws before a block that the vectors keep. They ignore the first 13.
+const KEPT: usize = 2 * BLOCK;
+/// Draws that depend only on earlier ones, at least 34 before them.
+const BLOCK: usize = 34;
 
 /// Fills `output` with the low bytes of draws that each subtract the draws 34
 /// and 55 before it, modulo `i32::MAX`. `last` holds the latest 55 draws,
 /// oldest first.
 pub fn lagged_draws(last: &mut [i32; 55], output: &mut [u8]) {
+    let mut line = [0_i32; KEPT + BLOCK];
+    line[KEPT - 55..KEPT].copy_from_slice(last);
+    let mut done = 0;
+    // All of them, which takes no branches.
+    let whole = |all: bool, &draw: &i32| all & (0..i32::MAX).contains(&draw);
     #[cfg(target_arch = "x86_64")]
-    let output = if output.len() >= 128 && last.iter().all(|&draw| (0..i32::MAX).contains(&draw)) {
-        // A few draws first: the vectors hold the latest 64.
-        let mut line = [0; 64];
-        line[..55].copy_from_slice(last);
-        for index in 55..64 {
-            line[index] = draw(line[index - 55], line[index - 34]);
-            output[index - 55] = line[index] as u8;
-        }
-        let (blocks, _) = output[9..].as_chunks_mut::<32>();
-        let done = if is_x86_feature_detected!("avx512f") {
+    if output.len() >= 128 && last.iter().fold(true, whole) {
+        let kept = line.first_chunk_mut().expect("kept draws");
+        if is_x86_feature_detected!("avx512f") {
             // SAFETY: the processor has the feature.
-            unsafe { wide::draws_512(&mut line, blocks) }
-            true
+            done = unsafe { wide::draws_512(kept, output) };
         } else if is_x86_feature_detected!("avx2") {
             // SAFETY: the processor has the feature.
-            unsafe { wide::draws_256(&mut line, blocks) }
-            true
-        } else {
-            false
-        };
-        if done {
-            let count = 9 + blocks.len() * 32;
-            last.copy_from_slice(&line[9..]);
-            &mut output[count..]
-        } else {
-            output
+            done = unsafe { wide::draws_256(kept, output) };
         }
-    } else {
-        output
-    };
-    const BLOCK: usize = 256;
-    let mut history = [0_i32; 55 + BLOCK + 32];
-    for chunk in output.chunks_mut(BLOCK) {
-        let count = chunk.len();
-        history[..55].copy_from_slice(last);
-        // Blocks of 32 depend only on earlier blocks. Whole blocks past the
-        // end are computed too and ignored.
-        let mut index = 55;
-        while index < 55 + count {
-            let (past, current) = history.split_at_mut(index);
-            let older: &[i32; 32] = past[index - 55..index - 23].try_into().unwrap();
-            let pairs: &[i32; 32] = past[index - 34..index - 2].try_into().unwrap();
-            let current: &mut [i32; 32] = (&mut current[..32]).try_into().unwrap();
-            for lane in 0..32 {
-                current[lane] = draw(older[lane], pairs[lane]);
-            }
-            index += 32;
+    }
+    loop {
+        let (past, next) = line.split_at_mut(KEPT);
+        let next: &mut [i32; BLOCK] = next.try_into().expect("a block");
+        // Draws past the end are made too and ignored.
+        for (index, next) in next.iter_mut().enumerate() {
+            *next = draw(past[KEPT - 55 + index], past[KEPT - 34 + index]);
         }
-        for (byte, &value) in chunk.iter_mut().zip(&history[55..55 + count]) {
+        let bytes = &mut output[done..];
+        for (byte, &mut value) in bytes.iter_mut().zip(next) {
             *byte = value as u8;
         }
-        last.copy_from_slice(&history[count..count + 55]);
+        if bytes.len() <= BLOCK {
+            let start = KEPT - 55 + bytes.len();
+            *last = *line[start..].first_chunk().expect("latest draws");
+            return;
+        }
+        line.copy_within(BLOCK.., 0);
+        done += BLOCK;
     }
 }
 #[inline(always)]
@@ -290,80 +277,133 @@ pub fn noise(
 
 #[cfg(target_arch = "x86_64")]
 mod wide {
-    use super::{FIRST, LEAST, Meanings, SECOND, STEP};
+    use super::{BLOCK, FIRST, KEPT, LEAST, Meanings, SECOND, STEP};
     use std::arch::x86_64::*;
 
-    /// In each block, draw `n` needs the draws 55 and 34 before it. Taking
-    /// them from registers instead of the memory just written is what makes
-    /// this fast.
+    /// Fills whole blocks of `output` with draws and returns how many it made.
+    /// `kept` holds the draws before them.
+    ///
+    /// Vectors that begin where those of the block before began have the draw
+    /// 34 before each in the same lane. So what the next block waits for
+    /// first takes no shuffles, and those for the draw 55 before have longer.
+    /// The last vector overlaps the one before it.
     #[target_feature(enable = "avx512f")]
-    pub fn draws_512(line: &mut [i32; 64], blocks: &mut [[u8; 32]]) {
-        // SAFETY: 64 numbers are four vectors, and a block is two halves.
-        let vectors = unsafe { &mut *line.as_mut_ptr().cast::<[[i32; 16]; 4]>() };
-        let load = |numbers: &[i32; 16]| unsafe { _mm512_loadu_si512(numbers.as_ptr().cast()) };
-        let [mut a, mut b, mut c, mut d] = [0, 1, 2, 3].map(|index| load(&vectors[index]));
+    pub fn draws_512(kept: &mut [i32; KEPT], output: &mut [u8]) -> usize {
+        const STARTS: [usize; 3] = [0, 16, BLOCK - 16];
         let maximum = _mm512_set1_epi32(i32::MAX);
-        for block in blocks {
-            let first = _mm512_sub_epi32(
-                _mm512_alignr_epi32::<9>(b, a),
-                _mm512_alignr_epi32::<14>(c, b),
-            );
-            let second = _mm512_sub_epi32(
-                _mm512_alignr_epi32::<9>(c, b),
-                _mm512_alignr_epi32::<14>(d, c),
-            );
-            // Of a negative number and its positive counterpart, the latter
-            // is smaller without a sign.
-            let first = _mm512_min_epu32(first, _mm512_add_epi32(first, maximum));
-            let second = _mm512_min_epu32(second, _mm512_add_epi32(second, maximum));
-            let (low, high) = block.split_at_mut(16);
-            // SAFETY: each half takes 16 bytes.
-            unsafe {
-                _mm_storeu_si128(low.as_mut_ptr().cast(), _mm512_cvtepi32_epi8(first));
-                _mm_storeu_si128(high.as_mut_ptr().cast(), _mm512_cvtepi32_epi8(second));
-            }
-            (a, b, c, d) = (c, d, first, second);
-        }
-        for (numbers, vector) in vectors.iter_mut().zip([a, b, c, d]) {
+        let load = |start: usize| {
+            let numbers: &[i32; 16] = kept[start..].first_chunk().expect("a vector");
             // SAFETY: the array has the vector's size.
-            unsafe { _mm512_storeu_si512(numbers.as_mut_ptr().cast(), vector) }
+            unsafe { _mm512_loadu_si512(numbers.as_ptr().cast()) }
+        };
+        let mut older = STARTS.map(load);
+        let mut last = STARTS.map(|start| load(BLOCK + start));
+        let (blocks, _) = output.as_chunks_mut::<BLOCK>();
+        for block in blocks.iter_mut() {
+            let lagged = [
+                _mm512_alignr_epi32::<13>(older[1], older[0]),
+                _mm512_alignr_epi32::<11>(last[0], older[2]),
+                _mm512_alignr_epi32::<13>(last[0], older[2]),
+            ];
+            let mut next = last;
+            for index in 0..3 {
+                // Of a negative number and its positive counterpart, the
+                // latter is smaller without a sign.
+                let value = _mm512_sub_epi32(lagged[index], last[index]);
+                next[index] = _mm512_min_epu32(value, _mm512_add_epi32(value, maximum));
+                let bytes: &mut [u8; 16] = block[STARTS[index]..].first_chunk_mut().unwrap();
+                // SAFETY: the bytes take 16 bytes.
+                unsafe {
+                    _mm_storeu_si128(bytes.as_mut_ptr().cast(), _mm512_cvtepi32_epi8(next[index]))
+                }
+            }
+            (older, last) = (last, next);
         }
+        for (half, vectors) in kept
+            .as_chunks_mut::<BLOCK>()
+            .0
+            .iter_mut()
+            .zip([older, last])
+        {
+            for (start, vector) in STARTS.into_iter().zip(vectors) {
+                let numbers: &mut [i32; 16] = half[start..].first_chunk_mut().unwrap();
+                // SAFETY: the array has the vector's size.
+                unsafe { _mm512_storeu_si512(numbers.as_mut_ptr().cast(), vector) }
+            }
+        }
+        blocks.len() * BLOCK
     }
     #[target_feature(enable = "avx2")]
-    pub fn draws_256(line: &mut [i32; 64], blocks: &mut [[u8; 32]]) {
-        // SAFETY: 64 numbers are eight vectors.
-        let vectors = unsafe { &mut *line.as_mut_ptr().cast::<[[i32; 8]; 8]>() };
-        let load = |numbers: &[i32; 8]| unsafe { _mm256_loadu_si256(numbers.as_ptr().cast()) };
-        let mut v = [0, 1, 2, 3, 4, 5, 6, 7].map(|index| load(&vectors[index]));
+    pub fn draws_256(kept: &mut [i32; KEPT], output: &mut [u8]) -> usize {
+        const STARTS: [usize; 5] = [0, 8, 16, 24, BLOCK - 8];
         let maximum = _mm256_set1_epi32(i32::MAX);
+        let low = _mm256_set1_epi32(0xff);
         let order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-        for block in blocks {
-            // Lanes 1 to 8, and 6 to 13, of two vectors.
-            let one = |low: __m256i, high: __m256i| {
-                _mm256_alignr_epi8::<4>(_mm256_permute2x128_si256::<0x21>(low, high), low)
-            };
-            let six = |low: __m256i, high: __m256i| {
-                _mm256_alignr_epi8::<8>(high, _mm256_permute2x128_si256::<0x21>(low, high))
-            };
-            let mut next = [maximum; 4];
-            for lane in 0..4 {
-                let older = one(v[1 + lane], v[2 + lane]);
-                let pair = six(v[3 + lane], v[4 + lane]);
-                let value = _mm256_sub_epi32(older, pair);
-                next[lane] = _mm256_min_epu32(value, _mm256_add_epi32(value, maximum));
+        let ends = _mm_set1_epi16(0x0c08);
+        let load = |start: usize| {
+            let numbers: &[i32; 8] = kept[start..].first_chunk().expect("a vector");
+            // SAFETY: the array has the vector's size.
+            unsafe { _mm256_loadu_si256(numbers.as_ptr().cast()) }
+        };
+        let mut older = STARTS.map(load);
+        let mut last = STARTS.map(|start| load(BLOCK + start));
+        // Lanes 3 to 10, and 5 to 12, of two vectors.
+        let three = |a: __m256i, b: __m256i| _mm256_alignr_epi8::<12>(across(a, b), a);
+        let five = |a: __m256i, b: __m256i| _mm256_alignr_epi8::<4>(b, across(a, b));
+        let (blocks, _) = output.as_chunks_mut::<BLOCK>();
+        for block in blocks.iter_mut() {
+            let lagged = [
+                five(older[1], older[2]),
+                five(older[2], older[3]),
+                three(older[4], last[0]),
+                three(last[0], last[1]),
+                five(last[0], last[1]),
+            ];
+            let mut next = last;
+            for index in 0..5 {
+                let value = _mm256_sub_epi32(lagged[index], last[index]);
+                next[index] = _mm256_min_epu32(value, _mm256_add_epi32(value, maximum));
             }
-            let mask = _mm256_set1_epi32(0xff);
-            let [a, b, c, d] = next.map(|vector| _mm256_and_si256(vector, mask));
+            let [a, b, c, d, e] = next;
+            let [a, b, c, d] = [a, b, c, d].map(|vector| _mm256_and_si256(vector, low));
             let bytes = _mm256_packus_epi16(_mm256_packus_epi32(a, b), _mm256_packus_epi32(c, d));
             let bytes = _mm256_permutevar8x32_epi32(bytes, order);
-            // SAFETY: a block has the vector's size.
-            unsafe { _mm256_storeu_si256(block.as_mut_ptr().cast(), bytes) }
-            v = [v[4], v[5], v[6], v[7], next[0], next[1], next[2], next[3]];
+            let (most, rest) = block.split_first_chunk_mut::<32>().unwrap();
+            // SAFETY: the bytes have the vector's size.
+            unsafe { _mm256_storeu_si256(most.as_mut_ptr().cast(), bytes) }
+            let end = _mm_shuffle_epi8(_mm256_extracti128_si256::<1>(e), ends);
+            rest.copy_from_slice(&(_mm_cvtsi128_si32(end) as u16).to_le_bytes());
+            (older, last) = (last, next);
         }
-        for (numbers, vector) in vectors.iter_mut().zip(v) {
-            // SAFETY: the array has the vector's size.
-            unsafe { _mm256_storeu_si256(numbers.as_mut_ptr().cast(), vector) }
+        for (half, vectors) in kept
+            .as_chunks_mut::<BLOCK>()
+            .0
+            .iter_mut()
+            .zip([older, last])
+        {
+            for (start, vector) in STARTS.into_iter().zip(vectors) {
+                let numbers: &mut [i32; 8] = half[start..].first_chunk_mut().unwrap();
+                // SAFETY: the array has the vector's size.
+                unsafe { _mm256_storeu_si256(numbers.as_mut_ptr().cast(), vector) }
+            }
         }
+        blocks.len() * BLOCK
+    }
+    /// The high half of `a` and the low half of `b`. The compiler would put
+    /// slower shuffles in the place of this one and the next.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn across(a: __m256i, b: __m256i) -> __m256i {
+        let halves;
+        // SAFETY: the instruction only reads and writes these registers.
+        unsafe {
+            std::arch::asm!(
+                "vperm2i128 {}, {}, {}, 0x21",
+                out(ymm_reg) halves, in(ymm_reg) a, in(ymm_reg) b,
+                options(pure, nomem, nostack, preserves_flags)
+            )
+        }
+        halves
     }
 
     #[target_feature(enable = "avx512f")]
@@ -628,7 +668,9 @@ mod tests {
         let mut state = 7;
         let start: [i32; 55] =
             std::array::from_fn(|_| (mix(&mut state) % (i32::MAX as u64 - 1)) as i32);
-        let sizes = [1, 54, 128, 129, 159, 160, 161, 4095, 4096, 5000, 9999];
+        let sizes = [
+            1, 34, 54, 68, 128, 129, 136, 160, 170, 4095, 4096, 5000, 9999,
+        ];
         for count in sizes {
             for edge in [None, Some(0), Some(i32::MAX - 1), Some(i32::MAX)] {
                 let mut last = start;
@@ -640,18 +682,18 @@ mod tests {
                 lagged_draws(&mut last, &mut output);
                 assert_eq!((output, last), (expected.clone(), expected_last));
                 #[cfg(target_arch = "x86_64")]
-                if is_x86_feature_detected!("avx2") && count >= 128 && edge != Some(i32::MAX) {
-                    let mut line = [0; 64];
-                    line[..55].copy_from_slice(&start);
-                    line[3] = edge.unwrap_or(line[3]);
-                    line[24] = 0;
-                    for index in 55..64 {
-                        line[index] = draw(line[index - 55], line[index - 34]);
-                    }
-                    let mut output = vec![[0; 32]; (count - 9) / 32];
+                if is_x86_feature_detected!("avx2") && edge != Some(i32::MAX) {
+                    let mut kept = [-1; KEPT];
+                    kept[KEPT - 55..].copy_from_slice(&start);
+                    kept[KEPT - 52] = edge.unwrap_or(start[3]);
+                    kept[KEPT - 31] = 0;
+                    let mut output = vec![0; count];
                     // SAFETY: the processor has the feature.
-                    unsafe { wide::draws_256(&mut line, &mut output) }
-                    assert_eq!(output.as_flattened(), &expected[9..9 + output.len() * 32]);
+                    let done = unsafe { wide::draws_256(&mut kept, &mut output) };
+                    assert_eq!(done, count / BLOCK * BLOCK);
+                    assert_eq!(output[..done], expected[..done]);
+                    let whole = done == count;
+                    assert!(!whole || kept[KEPT - 55..] == expected_last);
                 }
             }
         }
