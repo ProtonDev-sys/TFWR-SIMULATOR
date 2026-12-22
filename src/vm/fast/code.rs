@@ -2288,7 +2288,13 @@ impl<'a, H: Host> Lower<'a, H> {
             Form::Bracket => return self.condition(program.children(node)[0], then, otherwise),
             Form::Unary(op) if *op == *"not" => {
                 self.require(form);
-                return self.condition(program.children(node)[0], otherwise, then);
+                self.depth += 1;
+                if self.depth > 400 {
+                    return Err(Unsupported);
+                }
+                self.condition(program.children(node)[0], otherwise, then)?;
+                self.depth -= 1;
+                return Ok(());
             }
             Form::Binary { op, .. } if *op == *"and" || *op == *"or" => {
                 self.require(form);

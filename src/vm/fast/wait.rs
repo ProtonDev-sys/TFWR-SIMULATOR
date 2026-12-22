@@ -162,6 +162,9 @@ pub(super) struct Wait {
     tests: Vec<Test>,
     /// Registers that hold a changing answer when an iteration ends.
     left: Vec<(u32, Held)>,
+    /// Others that hold something else then than before the wait, because the
+    /// last iteration went another way.
+    set: Vec<(u32, Value)>,
     /// Operations of one iteration.
     period: i64,
     /// Where the wait began.
@@ -316,15 +319,21 @@ impl Wait {
         self.calls.clear();
         self.tests.clear();
         self.left.clear();
+        self.set.clear();
         self.answers.clear();
         Self {
             calls: self.calls,
             turns: self.turns,
             tests: self.tests,
             left: self.left,
+            set: self.set,
             answers: self.answers,
             ..Self::default()
         }
+    }
+    /// What registers will hold if the drone goes on waiting.
+    pub(super) fn values(&self) -> impl Iterator<Item = Value> + '_ {
+        self.set.iter().map(|(_, value)| *value)
     }
     /// The iteration depends on the exact answer. False when that answer
     /// keeps changing.
@@ -399,6 +408,7 @@ impl Engine {
         wait.calls.clear();
         wait.tests.clear();
         wait.left.clear();
+        wait.set.clear();
         wait.began = made;
         wait.head = made;
         wait.next = 0;
@@ -667,6 +677,10 @@ impl Engine {
         wait.head = head;
         wait.next = next;
         if head != first {
+            let base = drone.frame.base as usize;
+            for &(register, value) in &wait.set {
+                drone.registers[base + register as usize] = value;
+            }
             let last = head - wait.period;
             for (register, held) in &wait.left {
                 let index = held.call as usize;
@@ -676,8 +690,7 @@ impl Engine {
                     wait.answers[index]
                 };
                 let answer = answer.plain_number().expect("numeric answer");
-                drone.registers[drone.frame.base as usize + *register as usize] =
-                    Value::Number(held.value(answer));
+                drone.registers[base + *register as usize] = Value::Number(held.value(answer));
             }
         }
         for index in 0..next {
@@ -759,7 +772,7 @@ impl Engine {
         for step in 0..LENGTH {
             if step != 0 && level.pc == at && stage.levels.is_empty() {
                 wait.period = ops - wait.head;
-                return Ok(yields < LENGTH && Self::closes(wait, stage, size));
+                return Ok(yields < LENGTH && Self::closes(wait, stage, window));
             }
             let unit = Rc::clone(&level.unit);
             let place = level.pc;
@@ -1130,7 +1143,8 @@ impl Engine {
         Ok(Some(answer))
     }
     /// Whether the next iteration begins as this one did.
-    fn closes(wait: &mut Wait, stage: &Stage, size: usize) -> bool {
+    fn closes(wait: &mut Wait, stage: &Stage, window: &[Value]) -> bool {
+        let size = window.len();
         if wait
             .calls
             .last()
@@ -1149,6 +1163,8 @@ impl Engine {
         for (register, note) in stage.notes[..size].iter().enumerate() {
             if let Some(held) = note.held {
                 wait.left.push((register as u32, held));
+            } else if note.known && stage.registers[register] != window[register] {
+                wait.set.push((register as u32, stage.registers[register]));
             }
         }
         let mut end = wait.period;

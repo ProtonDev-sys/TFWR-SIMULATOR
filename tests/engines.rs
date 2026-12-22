@@ -1096,11 +1096,12 @@ for i in range(40):
     }
 }
 
-/// The farm keeps its size, but the drones go home.
-#[test]
-#[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
-fn a_size_that_no_farm_can_have_moves_the_drones() {
-    let script = "
+/// Scripts that once went wrong in the fast engine alone, and why.
+const MISTAKES: [(&str, &str); 7] = [
+    // The farm keeps its size, but the drones go home.
+    (
+        "maze",
+        "
 def job():
 	x = 0
 	for i in range(20):
@@ -1112,12 +1113,114 @@ spawn_drone(job)
 for i in range(3):
 	pass
 set_world_size(40)
-";
-    let prepared = prepare(
-        &catalogue(),
-        &request(&[("main", script)], "maze", 90_000_000_000),
-    );
-    assert_eq!(compare(&prepared, 1), Ok(Some(true)));
+",
+    ),
+    // The iterations that are waited out go another way than the last one.
+    (
+        "hay",
+        "
+def f(k):
+	r = 0
+	t = get_time() + k * 0.00005
+	e = t + 0.2
+	while get_time() < e:
+		if get_time() > t:
+			r = 1
+		else:
+			r = 2
+		if num_items(Items.Hay) < 5:
+			pass
+	return r
+for k in range(300):
+	quick_print(k, f(k))
+",
+    ),
+    // Containers that hold themselves cannot be shared.
+    (
+        "hay",
+        "
+a = {'id': 1}
+b = {'id': 2, 'other': a}
+a['other'] = b
+c = []
+c.append(c)
+def g():
+	return a['other']['id'] + len(c)
+def f():
+	return wait_for(spawn_drone(g))
+for i in range(60):
+	quick_print(wait_for(spawn_drone(f)))
+",
+    ),
+    // Grounds in code that an earlier seed compiled.
+    (
+        "hay",
+        "
+d = {Grounds.Soil: 1, Grounds.Grassland: 2}
+quick_print(d[Grounds.Soil])
+",
+    ),
+    // Versions of ended drones, which nobody can ask for any more, and of one
+    // that somebody can.
+    (
+        "hay",
+        "
+l = [1]
+def f(n):
+	l[0] = [n]
+	l.append(n)
+	return l
+kept = spawn_drone(f, -1)
+for i in range(30000):
+	x = wait_for(spawn_drone(f, i))
+quick_print(l, x, wait_for(kept), get_time())
+",
+    ),
+    // Many ways lead to the same list.
+    (
+        "hay",
+        "
+bottom = [0]
+x = bottom
+for i in range(40):
+	x = [x, x]
+def write():
+	bottom[0] = 1
+	return len(x)
+def read():
+	return len(x)
+for task in [write, read, read, write]:
+	quick_print(wait_for(spawn_drone(task)))
+",
+    ),
+    // A long way down.
+    (
+        "hay",
+        "
+t = ([], 0)
+for i in range(10000):
+	t = (t, i)
+	q = []
+	q.append(t)
+quick_print(get_time())
+",
+    ),
+];
+#[test]
+#[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
+fn mistakes_are_not_made_again() {
+    let catalogue = catalogue();
+    for (index, (board, script)) in MISTAKES.iter().enumerate() {
+        let request = request(&[("main", script)], board, 90_000_000_000);
+        let prepared = prepare(&catalogue, &request);
+        assert_eq!(compare(&prepared, 1), Ok(Some(true)), "script {index}");
+        // Later seeds of a batch use the code of the first.
+        let mut cache = CodeCache::default();
+        for seed in 1..4 {
+            let run = prepared.inspect_seed(Engine::Fast, seed, &mut cache);
+            assert!(run.is_ok_and(|run| run.is_some()), "script {index}");
+        }
+    }
 }
 
 #[test]

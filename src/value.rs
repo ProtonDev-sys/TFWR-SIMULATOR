@@ -762,6 +762,7 @@ struct Split {
     space: u32,
     own: Object,
     base: Object,
+    /// Those of other writers, ordered by space.
     more: Vec<(u32, Object)>,
 }
 impl Split {
@@ -775,8 +776,15 @@ impl Split {
     }
     #[cold]
     fn find(&self, space: u32) -> Option<&Object> {
-        let own = self.more.iter().find(|(owner, _)| *owner == space);
-        own.map(|(_, object)| object)
+        self.place(space).ok().map(|place| &self.more[place].1)
+    }
+    fn place(&self, space: u32) -> std::result::Result<usize, usize> {
+        self.more.binary_search_by_key(&space, |(owner, _)| *owner)
+    }
+    fn spaces(&self) -> impl Iterator<Item = u32> + '_ {
+        [self.space]
+            .into_iter()
+            .chain(self.more.iter().map(|(space, _)| *space))
     }
     fn is_owned(&self, space: u32) -> bool {
         self.space == space || self.find(space).is_some()
@@ -830,10 +838,11 @@ pub struct Heap {
     resource_hashes: Option<Box<HashMap<ResourceHashKey, ResourceHashes>>>,
     symbols: Symbols,
     sharing: Option<Box<Sharing>>,
-    /// Script hashes of ground names by ground index.
-    ground_hashes: Vec<i32>,
     /// The drone whose objects are being used, for `HeapObject::Split`.
     pub(crate) space: u32,
+    /// The spaces of all running drones, for the collector. While there are
+    /// none it keeps every version of an object.
+    pub(crate) living: Vec<u32>,
 }
 
 /// Optimistic sharing for deep copies.
@@ -1030,6 +1039,9 @@ impl Sharing {
 pub struct Symbols {
     numbers: HashMap<String, u32, std::hash::BuildHasherDefault<names::NameHasher>>,
     names: Vec<std::rc::Rc<str>>,
+    /// Script hashes of ground names by ground index. They are kept with the
+    /// names, because code that later runs use again has grounds in it.
+    ground_hashes: Vec<i32>,
 }
 
 pub enum Utf16<'a> {
@@ -1126,11 +1138,12 @@ impl Heap {
     /// The value of a ground.
     pub fn ground(&mut self, index: u32, variant: u32, name: &str) -> Value {
         let slot = index as usize;
-        if self.ground_hashes.get(slot).is_none_or(|hash| *hash == 0) {
-            if self.ground_hashes.len() <= slot {
-                self.ground_hashes.resize(slot + 1, 0);
+        let hashes = &mut self.symbols.ground_hashes;
+        if hashes.get(slot).is_none_or(|hash| *hash == 0) {
+            if hashes.len() <= slot {
+                hashes.resize(slot + 1, 0);
             }
-            self.ground_hashes[slot] = string_hash_units(name.encode_utf16());
+            hashes[slot] = string_hash_units(name.encode_utf16());
         }
         Value::Ground(index, variant)
     }
@@ -1232,8 +1245,8 @@ impl Heap {
         if split.space == space {
             return &mut split.own;
         }
-        let own = split.more.iter_mut().find(|(owner, _)| *owner == space);
-        &mut own.expect("own version").1
+        let place = split.place(space).expect("own version");
+        &mut split.more[place].1
     }
     #[cold]
     fn split(&mut self, index: usize) {
@@ -1248,7 +1261,9 @@ impl Heap {
             HeapObject::Owned(object) => object,
             HeapObject::Shared(object) => std::rc::Rc::unwrap_or_clone(object),
             HeapObject::Split(mut split) => {
-                split.more.push((space, split.base.clone()));
+                if let Err(place) = split.place(space) {
+                    split.more.insert(place, (space, split.base.clone()));
+                }
                 *slot = Some(HeapObject::Split(split));
                 return;
             }
@@ -2011,7 +2026,7 @@ impl Heap {
             Is::Unassigned => 12903875,
             Is::Direction(x) => i32::from(x),
             Is::Resource { category, index } => ((u32::from(category) << 24) ^ index) as i32,
-            Is::Ground { index, .. } => self.ground_hashes[index as usize],
+            Is::Ground { index, .. } => self.symbols.ground_hashes[index as usize],
             Is::Object(id) => match self.get(value).unwrap() {
                 Object::Tuple(elements) => {
                     let mut hash = 1430287_i32;

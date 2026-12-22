@@ -865,6 +865,11 @@ impl Heap {
     /// Whether an object is a tuple that reaches nothing a script can write
     /// to (see `CONSTANT`).
     fn is_constant(&mut self, id: ObjId) -> bool {
+        self.is_constant_within(id, 64)
+    }
+    /// The same, if that takes no more than `depth` tuples in each other. It
+    /// is never wrong to copy one that is.
+    fn is_constant_within(&mut self, id: ObjId, depth: u32) -> bool {
         let index = id.0 as usize;
         let Some(sharing) = self.sharing.as_deref() else {
             return false;
@@ -884,7 +889,9 @@ impl Heap {
                 Is::Null => false,
                 Is::Object(child) => match self.get(value) {
                     Some(Object::Text(_) | Object::Range(_)) => true,
-                    Some(Object::Tuple(_)) => self.is_constant(child),
+                    Some(Object::Tuple(_)) => {
+                        depth > 0 && self.is_constant_within(child, depth - 1)
+                    }
                     _ => false,
                 },
                 _ => true,
@@ -986,25 +993,33 @@ impl Heap {
         if !touched(id) {
             return true;
         }
-        let object = match &self.objects[id.0 as usize] {
-            Some(HeapObject::Split(split)) if split.is_owned(self.space) => return false,
-            Some(HeapObject::Split(split)) => &split.base,
-            Some(HeapObject::Owned(object)) => object,
-            Some(HeapObject::Shared(_)) | None => return true,
-        };
-        let check = |value: Value| {
-            value
-                .object()
-                .is_none_or(|child| !touched(child) || self.untouched(child))
-        };
-        match object {
-            Object::List(values) => values.iter().copied().all(check),
-            Object::Tuple(values) => values.iter().copied().all(check),
-            Object::Dict(table) | Object::Set(table) => table
-                .entries()
-                .all(|entry| check(entry.key) && check(entry.value)),
-            _ => true,
+        // Many may hold the same object.
+        let mut seen = crate::fxhash::FxHashSet::default();
+        let mut pending = vec![id];
+        while let Some(id) = pending.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let object = match &self.objects[id.0 as usize] {
+                Some(HeapObject::Split(split)) if split.is_owned(self.space) => return false,
+                Some(HeapObject::Split(split)) => &split.base,
+                Some(HeapObject::Owned(object)) => object,
+                Some(HeapObject::Shared(_)) | None => continue,
+            };
+            let mut look = |value: Value| pending.extend(value.object().filter(|id| touched(*id)));
+            match object {
+                Object::List(values) => values.iter().copied().for_each(&mut look),
+                Object::Tuple(values) => values.iter().copied().for_each(&mut look),
+                Object::Dict(table) | Object::Set(table) => {
+                    for entry in table.entries() {
+                        look(entry.key);
+                        look(entry.value);
+                    }
+                }
+                _ => {}
+            }
         }
+        true
     }
     /// Notes what the frozen container `id` holds.
     fn hold_all(&mut self, id: ObjId) {
@@ -1052,17 +1067,17 @@ impl Heap {
             Some(Object::Dict(table) | Object::Set(table)) => table.count() == 0,
             _ => true,
         };
-        let shared = if banned || empty {
-            None
-        } else {
-            self.counterpart(id, false, &mut |heap, child| heap.represent(child))
-        };
+        // Whoever comes by here again finds that it is private: what holds
+        // itself must be copied.
+        let mark = &mut self.sharing.as_mut().unwrap().marks[index];
+        *mark = (*mark | PRIVATE) & !QUIET;
+        if banned || empty {
+            return None;
+        }
+        let shared = self.counterpart(id, false, &mut |heap, child| heap.represent(child))?;
         let sharing = self.sharing.as_mut().unwrap();
         let mark = &mut sharing.marks[index];
-        let Some(shared) = shared else {
-            *mark |= PRIVATE;
-            return None;
-        };
+        *mark &= !PRIVATE;
         if shared != id {
             *mark |= TWIN;
             sharing.freeze(shared);

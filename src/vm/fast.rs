@@ -901,6 +901,7 @@ impl Engine {
             estate.roots(&mut values, &mut scopes);
         }
         for drone in self.drones.iter().flatten() {
+            self.vm.heap.living.push(drone.space);
             if let Some(estate) = &drone.estate {
                 estate.roots(&mut values, &mut scopes);
             }
@@ -917,6 +918,9 @@ impl Engine {
             values.extend(&drone.arguments);
             values.extend(drone.handle);
             values.push(drone.result);
+            if self.waiting.drones >> drone.id & 1 != 0 {
+                values.extend(drone.wait.values());
+            }
             for frame in drone.frames.iter().chain([&drone.frame]) {
                 scopes.push(frame.scope);
                 stores.push(frame.globals);
@@ -924,6 +928,7 @@ impl Engine {
         }
         values.retain(|value| self.vm.heap.is_live_value(*value));
         let collection = self.vm.collect_roots(values, scopes, stores, vec![])?;
+        self.vm.heap.living.clear();
         self.threshold = 16384.max(4 * (collection.objects_live + collection.stores_live));
         Ok(())
     }

@@ -41,6 +41,8 @@ pub struct Collection {
 }
 enum Root {
     Object(ObjId),
+    /// What a space sees of an object that has versions.
+    Version(ObjId, u32),
     Store(StoreId),
     Scope(u32),
 }
@@ -93,36 +95,51 @@ impl Heap {
         let mut work: Vec<Root> = Vec::with_capacity(values.len() + stores.len());
         work.extend(values.iter().copied().filter_map(object_root));
         work.extend(stores.iter().copied().map(Root::Store));
+        // Versions of a drone are for itself, and once it has ended for those
+        // who have its handle and can ask for its result.
+        let mut living: FxHashSet<u32> = self.living.iter().copied().collect();
+        let all = living.is_empty();
+        let mut split = vec![];
+        let mut dormant: crate::fxhash::FxHashMap<u32, Vec<ObjId>> = Default::default();
         while let Some(root) = work.pop() {
             match root {
-                Root::Object(id) => {
+                Root::Object(id) | Root::Version(id, _) => {
                     let index = id.0 as usize;
-                    if !self.is_live_value(Value::Object(id)) {
-                        return Err(ValueError::new("error_invalid_value_handle"));
-                    }
-                    if std::mem::replace(&mut object_marks[index], true) {
-                        continue;
-                    }
-                    if let Some(sharing) = &self.sharing
-                        && sharing.marks[index] & BARE != 0
-                    {
-                        continue;
-                    }
-                    let mut own = None;
-                    let object = match &self.objects[index] {
-                        Some(HeapObject::Owned(object)) => object,
-                        Some(HeapObject::Shared(object)) => object,
-                        Some(HeapObject::Split(split)) => {
-                            own = Some(split);
-                            &split.base
-                        }
-                        None => continue,
+                    let version = match root {
+                        Root::Version(_, space) => Some(space),
+                        _ => None,
                     };
-                    let own = own.into_iter().flat_map(|split| {
-                        let more = split.more.iter().map(|(_, own)| own);
-                        [&split.own].into_iter().chain(more)
-                    });
-                    for object in [object].into_iter().chain(own) {
+                    if version.is_none() {
+                        if !self.is_live_value(Value::Object(id)) {
+                            return Err(ValueError::new("error_invalid_value_handle"));
+                        }
+                        if std::mem::replace(&mut object_marks[index], true) {
+                            continue;
+                        }
+                        if let Some(sharing) = &self.sharing
+                            && sharing.marks[index] & BARE != 0
+                        {
+                            continue;
+                        }
+                    }
+                    let object = match (&self.objects[index], version) {
+                        (Some(HeapObject::Owned(object)), _) => object,
+                        (Some(HeapObject::Shared(object)), _) => object,
+                        (Some(HeapObject::Split(versions)), Some(space)) => versions.view(space),
+                        (Some(HeapObject::Split(versions)), None) => {
+                            split.push(index);
+                            for space in versions.spaces() {
+                                if all || living.contains(&space) {
+                                    work.push(Root::Version(id, space));
+                                } else {
+                                    dormant.entry(space).or_default().push(id);
+                                }
+                            }
+                            &versions.base
+                        }
+                        (None, _) => continue,
+                    };
+                    {
                         match object {
                             Object::List(values) => {
                                 work.extend(values.iter().copied().filter_map(object_root))
@@ -160,6 +177,11 @@ impl Heap {
                             }
                             Object::Drone(drone) => {
                                 work.extend(drone.return_value.and_then(object_root));
+                                let space = drone.generation as u32;
+                                if !all && living.insert(space) {
+                                    let ids = dormant.remove(&space).unwrap_or_default();
+                                    work.extend(ids.into_iter().map(|id| Root::Version(id, space)));
+                                }
                             }
                             Object::Text(_) | Object::Range(_) => (),
                         }
@@ -196,13 +218,35 @@ impl Heap {
                 }
             }
         }
+        for index in split.into_iter().filter(|_| !all) {
+            let Some(HeapObject::Split(versions)) = &mut self.objects[index] else {
+                unreachable!()
+            };
+            versions.more.retain(|(space, _)| living.contains(space));
+            if living.contains(&versions.space) {
+                continue;
+            }
+            if let Some((space, own)) = versions.more.pop() {
+                (versions.space, versions.own) = (space, own);
+                continue;
+            }
+            let Some(HeapObject::Split(versions)) = self.objects[index].take() else {
+                unreachable!()
+            };
+            self.slots[index] = room(&versions.base);
+            self.objects[index] = Some(HeapObject::Owned(versions.base));
+        }
         if let Some(sharing) = &mut self.sharing {
             sharing
                 .twins
                 .retain(|id, twin| object_marks[id.0 as usize] && object_marks[twin.0 as usize]);
-            sharing.given.retain(|(id, _)| object_marks[id.0 as usize]);
-            sharing.results.retain(|(id, _), shared| {
+            let known = |space: &u32| all || living.contains(space);
+            sharing
+                .given
+                .retain(|(id, space)| object_marks[id.0 as usize] && known(space));
+            sharing.results.retain(|(id, space), shared| {
                 object_marks[id.0 as usize]
+                    && known(space)
                     && (*shared == NOBODY || object_marks[shared.0 as usize])
             });
         }
