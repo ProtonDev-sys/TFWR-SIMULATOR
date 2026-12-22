@@ -9,7 +9,7 @@ impl World {
             .filter(|f| {
                 names
                     .iter()
-                    .any(|n| n == &f.name || n == &f.record.id || n == &f.jump_unlock)
+                    .any(|n| n == &f.name || n == f.record.id() || n == &f.jump_unlock)
             })
             .cloned()
             .collect::<Vec<_>>();

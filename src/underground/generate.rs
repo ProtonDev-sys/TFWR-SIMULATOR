@@ -98,12 +98,13 @@ impl Generator<'_> {
             };
             let pyramid_jump = self.settings.forced_features.iter().any(|name| {
                 self.catalogue.features.iter().any(|f| {
-                    (&f.name == name || &f.record.id == name) && f.kind.ends_with("PyramidFeature")
+                    (&f.name == name || f.record.id() == name) && f.kind.ends_with("PyramidFeature")
                 })
             });
             let mut pretend_depth = None;
             for (position, feature) in self.catalogue.features.iter().enumerate() {
-                let chosen = selected.is_some_and(|s| s == feature.name || s == feature.record.id);
+                let chosen =
+                    selected.is_some_and(|s| s == feature.name || s == feature.record.id());
                 if !feature.enabled
                     || (!feature.loop_unlock.is_empty()
                         && if board {
@@ -181,7 +182,7 @@ impl Generator<'_> {
                         .settings
                         .forced_features
                         .iter()
-                        .any(|n| n == &feature.name || n == &feature.record.id);
+                        .any(|n| n == &feature.name || n == feature.record.id());
                 if !forced && probability < chunk.random.as_mut().unwrap().next_double() {
                     continue;
                 }

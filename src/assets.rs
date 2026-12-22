@@ -1,14 +1,15 @@
 //! Version-bound, lossless private asset catalogue. No game assets are embedded.
 use crate::name::{ByName, Name};
-use serde_json::{Map, Value};
+use document::{Document, Entry, Field, Part};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fmt,
-    ops::Deref,
     path::Path,
     sync::{Arc, OnceLock},
 };
+
+mod document;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AssetError(pub String);
@@ -28,119 +29,128 @@ pub const CURRENT_CORE_SHA256: &str =
 pub const CURRENT_UTILS_SHA256: &str =
     "ff1a4622a364286a3a7e5e81a52768bc5eeb3a24f05dfe7ded7b1a7f7420e766";
 
-#[derive(Clone, Debug)]
-pub struct Record(Arc<RecordData>);
-#[derive(Debug)]
-pub struct RecordData {
-    pub id: String,
-    pub kind: String,
-    pub fields: Map<String, Value>,
-    objects: BTreeMap<String, Record>,
-    /// Numeric fields converted once; arbitrary-precision numbers would
-    /// otherwise be parsed from text on every design-constant read.
-    numbers: BTreeMap<String, Parsed>,
+/// A record of the asset file, or an object in one.
+#[derive(Clone)]
+pub struct Record {
+    document: Arc<Document>,
+    /// Of the whole record.
+    id: Part,
+    kind: Part,
+    whole: Part,
+    fields: Part,
 }
-#[derive(Debug)]
-struct Parsed {
-    float: Option<f64>,
-    integer: Option<i64>,
-}
-impl Deref for Record {
-    type Target = RecordData;
-    fn deref(&self) -> &Self::Target {
-        &self.0
+impl fmt::Debug for Record {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (id, kind) = self.names();
+        f.debug_struct("Record")
+            .field("id", &id)
+            .field("kind", &kind)
+            .finish_non_exhaustive()
     }
 }
 impl Record {
-    /// Asset records and their child objects are immutable after extraction.
-    /// Prebuilding child handles keeps hot design-constant lookups allocation
-    /// free while retaining the original ordered JSON fields verbatim.
-    pub fn new(id: String, kind: String, fields: Map<String, Value>) -> Self {
-        let objects = fields
-            .iter()
-            .filter_map(|(key, value)| {
-                value.as_object().map(|fields| {
-                    (
-                        key.clone(),
-                        Self::new(
-                            format!("{id}.{key}"),
-                            format!("{kind}.{key}"),
-                            fields.clone(),
-                        ),
-                    )
-                })
-            })
-            .collect();
-        let numbers = fields
-            .iter()
-            .filter_map(|(key, value)| {
-                value.as_number().map(|number| {
-                    (
-                        key.clone(),
-                        Parsed {
-                            float: number.as_f64(),
-                            integer: number.as_i64(),
-                        },
-                    )
-                })
-            })
-            .collect();
-        Self(Arc::new(RecordData {
-            id,
-            kind,
+    /// The ID of the whole record.
+    pub fn id(&self) -> &str {
+        self.document.text(self.id)
+    }
+    /// The type of the whole record.
+    pub fn kind(&self) -> &str {
+        self.document.text(self.kind)
+    }
+    /// The fields of this object as a JSON value.
+    pub fn json(&self) -> serde_json::Value {
+        self.document.json(Field::Object(self.fields))
+    }
+    fn part(&self, fields: Part) -> Self {
+        Self {
+            document: Arc::clone(&self.document),
             fields,
-            objects,
-            numbers,
-        }))
+            ..*self
+        }
     }
+    fn keys(&self) -> impl Iterator<Item = &str> {
+        let entries = self.document.entries(self.fields).iter();
+        entries.map(|entry| self.document.text(entry.key))
+    }
+    /// What errors call this object, by the way to it through the record.
+    fn names(&self) -> (String, String) {
+        fn find(record: &Record, at: Part, id: &str, kind: &str) -> Option<(String, String)> {
+            if at == record.fields {
+                return Some((id.into(), kind.into()));
+            }
+            let document = &record.document;
+            document.entries(at).iter().find_map(|entry| {
+                let key = document.text(entry.key);
+                match entry.value {
+                    Field::Object(part) => find(
+                        record,
+                        part,
+                        &format!("{id}.{key}"),
+                        &format!("{kind}.{key}"),
+                    ),
+                    Field::Array(part) => {
+                        let mut entries = document.entries(part).iter().enumerate();
+                        entries.find_map(|(index, entry)| {
+                            let Field::Object(part) = entry.value else {
+                                return None;
+                            };
+                            let (id, kind) = match key {
+                                "multiUnlockCost" => (format!("{id}:{index}"), "ItemBlock"),
+                                "bands" => (format!("{id}.bands[{index}]"), "Band"),
+                                _ => (format!("{id}[{index}]"), "SerializableItem"),
+                            };
+                            find(record, part, &id, kind)
+                        })
+                    }
+                    _ => None,
+                }
+            })
+        }
+        find(self, self.whole, self.id(), self.kind()).unwrap_or_default()
+    }
+    #[cold]
     fn error(&self, key: &str, expected: &str) -> AssetError {
-        AssetError(format!(
-            "{} {}: field {key:?} must be {expected}",
-            self.kind, self.id
-        ))
+        let (id, kind) = self.names();
+        AssetError(format!("{kind} {id}: field {key:?} must be {expected}"))
     }
-    pub fn value(&self, key: &str) -> Result<&Value> {
-        self.fields
-            .get(key)
-            .ok_or_else(|| self.error(key, "present"))
+    fn get(&self, key: &str) -> Option<Field> {
+        self.document.get(self.fields, key)
+    }
+    fn field(&self, key: &str) -> Result<Field> {
+        self.get(key).ok_or_else(|| self.error(key, "present"))
     }
     pub fn string(&self, key: &str) -> Result<&str> {
-        self.value(key)?
-            .as_str()
+        let field = self.field(key)?;
+        self.document
+            .str(field)
             .ok_or_else(|| self.error(key, "a string"))
     }
     pub fn boolean(&self, key: &str) -> Result<bool> {
-        match self.value(key)? {
-            Value::Bool(value) => Ok(*value),
-            Value::Number(value) if value.as_i64() == Some(0) => Ok(false),
-            Value::Number(value) if value.as_i64() == Some(1) => Ok(true),
+        let field = self.field(key)?;
+        match (field, self.document.integer(field)) {
+            (Field::Bool(value), _) => Ok(value),
+            (_, Some(0)) => Ok(false),
+            (_, Some(1)) => Ok(true),
             _ => Err(self.error(key, "a boolean or 0/1")),
         }
     }
-    pub fn number_text(&self, key: &str) -> Result<String> {
-        self.value(key)?
-            .as_number()
-            .map(ToString::to_string)
-            .ok_or_else(|| self.error(key, "a number"))
+    pub fn number_text(&self, key: &str) -> Result<&str> {
+        match self.field(key)? {
+            Field::Number(text) => Ok(self.document.text(text)),
+            _ => Err(self.error(key, "a number")),
+        }
     }
     /// Native extraction writes Python's shortest round-trip representation of
     /// the serialized binary value. Nearest parsing recovers that original value,
     /// including signed zero; the historical Mono JSON adapter is not the target.
     pub fn number_native(&self, key: &str) -> Result<f64> {
-        if let Some(Parsed {
-            float: Some(value), ..
-        }) = self.numbers.get(key)
-            && value.is_finite()
-        {
-            return Ok(*value);
-        }
-        self.value(key)?
-            .as_f64()
-            .filter(|value| value.is_finite())
+        let field = self.field(key)?;
+        self.document
+            .float(field)
             .ok_or_else(|| self.error(key, "a finite native binary64 number"))
     }
     pub fn number_legacy(&self, key: &str) -> Result<f64> {
-        crate::decimal::parse(&self.number_text(key)?)
+        crate::decimal::parse(self.number_text(key)?)
             .filter(|value| value.is_finite())
             .ok_or_else(|| self.error(key, "a finite legacy-adapter binary64 number"))
     }
@@ -155,30 +165,34 @@ impl Record {
             Err(self.error(key, "a finite binary32 number"))
         }
     }
+    fn int32(&self, field: Field) -> Option<i32> {
+        i32::try_from(self.document.integer(field)?).ok()
+    }
     pub fn integer(&self, key: &str) -> Result<i32> {
-        if let Some(Parsed {
-            integer: Some(value),
-            ..
-        }) = self.numbers.get(key)
-            && let Ok(value) = i32::try_from(*value)
-        {
-            return Ok(value);
-        }
-        self.value(key)?
-            .as_i64()
-            .and_then(|n| i32::try_from(n).ok())
+        let field = self.field(key)?;
+        self.int32(field)
             .ok_or_else(|| self.error(key, "a signed 32-bit integer"))
     }
-    pub fn array(&self, key: &str) -> Result<&Vec<Value>> {
-        self.value(key)?
-            .as_array()
-            .ok_or_else(|| self.error(key, "an array"))
+    fn array(&self, key: &str) -> Result<&[Entry]> {
+        match self.field(key)? {
+            Field::Array(part) => Ok(self.document.entries(part)),
+            _ => Err(self.error(key, "an array")),
+        }
+    }
+    /// The elements of an array: None for each that is not an object.
+    pub fn records(&self, key: &str) -> Result<impl Iterator<Item = Option<Self>>> {
+        let entries = self.array(key)?.iter();
+        Ok(entries.map(|entry| match entry.value {
+            Field::Object(part) => Some(self.part(part)),
+            _ => None,
+        }))
     }
     pub fn strings(&self, key: &str) -> Result<Vec<String>> {
         self.array(key)?
             .iter()
-            .map(|v| {
-                v.as_str()
+            .map(|entry| {
+                self.document
+                    .str(entry.value)
                     .map(str::to_owned)
                     .ok_or_else(|| self.error(key, "a string array"))
             })
@@ -187,43 +201,39 @@ impl Record {
     pub fn integers(&self, key: &str) -> Result<Vec<i32>> {
         self.array(key)?
             .iter()
-            .map(|v| {
-                v.as_i64()
-                    .and_then(|n| i32::try_from(n).ok())
+            .map(|entry| {
+                self.int32(entry.value)
                     .ok_or_else(|| self.error(key, "an int32 array"))
             })
             .collect()
     }
-    pub fn object(&self, key: &str) -> Result<Record> {
-        if let Some(record) = self.objects.get(key) {
-            return Ok(record.clone());
+    pub fn object(&self, key: &str) -> Result<Self> {
+        match self.field(key)? {
+            Field::Object(part) => Ok(self.part(part)),
+            _ => Err(self.error(key, "an object")),
         }
-        self.value(key)?;
-        Err(self.error(key, "an object"))
     }
     pub fn reference(&self, key: &str) -> Result<Option<&str>> {
-        match self.value(key)? {
-            Value::Null => Ok(None),
-            Value::Object(map) if map.len() == 1 => map
-                .get("$ref")
-                .and_then(Value::as_str)
-                .map(Some)
-                .ok_or_else(|| self.error(key, "a $ref or null")),
-            _ => Err(self.error(key, "a $ref or null")),
-        }
+        let target = match self.field(key)? {
+            Field::Null => return Ok(None),
+            Field::Object(part) if part.len() == 1 => self.document.get(part, "$ref"),
+            _ => None,
+        };
+        target
+            .and_then(|target| self.document.str(target))
+            .map(Some)
+            .ok_or_else(|| self.error(key, "a $ref or null"))
     }
     pub fn optional_strings(&self, key: &str) -> Result<Option<Vec<String>>> {
-        if self.value(key)?.is_null() {
-            Ok(None)
-        } else {
-            self.strings(key).map(Some)
+        match self.field(key)? {
+            Field::Null => Ok(None),
+            _ => self.strings(key).map(Some),
         }
     }
     pub fn optional_integers(&self, key: &str) -> Result<Option<Vec<i32>>> {
-        if self.value(key)?.is_null() {
-            Ok(None)
-        } else {
-            self.integers(key).map(Some)
+        match self.field(key)? {
+            Field::Null => Ok(None),
+            _ => self.integers(key).map(Some),
         }
     }
 }
@@ -458,7 +468,7 @@ pub struct Catalogue {
     pub board_order: Vec<String>,
     pub hat_order: Vec<String>,
     item_ids: crate::fxhash::FxHashMap<String, usize>,
-    record_ids: BTreeMap<String, usize>,
+    record_ids: crate::fxhash::FxHashMap<String, usize>,
     dlc_keys: crate::fxhash::FxHashMap<String, DlcType>,
     prospect_costs: [OnceLock<Result<crate::stock::Stock>>; 2],
 }
@@ -471,45 +481,40 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn schema(record: &Record, fields: &str) -> Result<()> {
-    let expected: std::collections::BTreeSet<_> = "m_GameObject m_Enabled m_Script m_Name"
-        .split_whitespace()
-        .chain(fields.split_whitespace())
-        .collect();
-    if record.fields.len() != expected.len()
-        || record
-            .fields
-            .keys()
-            .any(|key| !expected.contains(key.as_str()))
-    {
+    let expected = || {
+        "m_GameObject m_Enabled m_Script m_Name"
+            .split_whitespace()
+            .chain(fields.split_whitespace())
+    };
+    // Extraction writes them in this order.
+    if record.keys().eq(expected()) {
+        return Ok(());
+    }
+    let expected: std::collections::BTreeSet<_> = expected().collect();
+    if record.fields.len() != expected.len() || record.keys().any(|key| !expected.contains(key)) {
+        let (id, kind) = record.names();
         return Err(AssetError(format!(
-            "{} {}: unsupported serialized schema; expected {:?}, found {:?}",
-            record.kind,
-            record.id,
-            expected,
-            record.fields.keys().collect::<Vec<_>>()
+            "{kind} {id}: unsupported serialized schema; expected {expected:?}, found {:?}",
+            record.keys().collect::<Vec<_>>()
         )));
     }
     Ok(())
 }
 
-fn validate_references(value: &Value) -> Result<()> {
-    match value {
-        Value::Object(map) if map.contains_key("$ref") => {
-            if map.len() != 1 || map["$ref"].as_str().is_none_or(str::is_empty) {
-                return Err(AssetError("malformed serialized reference".into()));
-            }
+fn validate_references(document: &Document, field: Field) -> Result<()> {
+    let (Field::Array(part) | Field::Object(part)) = field else {
+        return Ok(());
+    };
+    if matches!(field, Field::Object(_))
+        && let Some(target) = document.get(part, "$ref")
+    {
+        if part.len() != 1 || document.str(target).is_none_or(str::is_empty) {
+            return Err(AssetError("malformed serialized reference".into()));
         }
-        Value::Object(map) => {
-            for child in map.values() {
-                validate_references(child)?;
-            }
-        }
-        Value::Array(values) => {
-            for child in values {
-                validate_references(child)?;
-            }
-        }
-        _ => (),
+        return Ok(());
+    }
+    for entry in document.entries(part) {
+        validate_references(document, entry.value)?;
     }
     Ok(())
 }
@@ -517,34 +522,37 @@ fn validate_references(value: &Value) -> Result<()> {
 impl Catalogue {
     pub fn load(path: impl AsRef<Path>, binding: &SourceBinding) -> Result<Self> {
         let bytes = std::fs::read(path).map_err(|error| AssetError(error.to_string()))?;
-        Self::from_bytes(&bytes, binding)
+        Self::from_vec(bytes, binding)
     }
     pub fn from_bytes(bytes: &[u8], binding: &SourceBinding) -> Result<Self> {
-        if !binding.asset_sha256.eq_ignore_ascii_case(&digest(bytes)) {
+        Self::from_vec(bytes.to_vec(), binding)
+    }
+    pub fn from_vec(bytes: Vec<u8>, binding: &SourceBinding) -> Result<Self> {
+        if !binding.asset_sha256.eq_ignore_ascii_case(&digest(&bytes)) {
             return Err(AssetError(
                 "asset data SHA-256 differs from expected binding".into(),
             ));
         }
-        let mut document: Value =
-            serde_json::from_slice(bytes).map_err(|error| AssetError(error.to_string()))?;
-        let root = document
-            .as_object_mut()
-            .ok_or_else(|| AssetError("asset root must be an object".into()))?;
-        if root.len() != 3
-            || !["unity_version", "hashes", "objects"]
-                .iter()
-                .all(|key| root.contains_key(*key))
-        {
+        let document = Document::read(bytes).map_err(|error| AssetError(error.to_string()))?;
+        let Field::Object(root) = document.root else {
+            return Err(AssetError("asset root must be an object".into()));
+        };
+        let [Some(unity_version), Some(hashes), Some(objects)] =
+            ["unity_version", "hashes", "objects"].map(|key| document.get(root, key))
+        else {
+            return Err(AssetError("unsupported asset envelope".into()));
+        };
+        if root.len() != 3 {
             return Err(AssetError("unsupported asset envelope".into()));
         }
-        if root["unity_version"].as_str() != Some(binding.unity_version.as_str()) {
+        if document.str(unity_version) != Some(binding.unity_version.as_str()) {
             return Err(AssetError(
                 "Unity version differs from expected binding".into(),
             ));
         }
-        let hashes = root["hashes"]
-            .as_object()
-            .ok_or_else(|| AssetError("asset source hashes missing".into()))?;
+        let Field::Object(hashes) = hashes else {
+            return Err(AssetError("asset source hashes missing".into()));
+        };
         let required = [
             "resources.assets",
             "sharedassets0.assets",
@@ -559,9 +567,9 @@ impl Catalogue {
             ));
         }
         for key in required {
-            let actual = hashes
-                .get(key)
-                .and_then(Value::as_str)
+            let actual = document
+                .get(hashes, key)
+                .and_then(|hash| document.str(hash))
                 .ok_or_else(|| AssetError(format!("missing original hash {key}")))?;
             let expected = binding
                 .game_hashes
@@ -586,46 +594,46 @@ impl Catalogue {
                 "game code version is not audited by this engine build".into(),
             ));
         }
-        let objects = root["objects"]
-            .as_array_mut()
-            .ok_or_else(|| AssetError("asset objects must be an array".into()))?;
-        let mut records = vec![];
-        let mut record_ids = BTreeMap::new();
-        for object in objects {
-            let object = object
-                .as_object_mut()
-                .ok_or_else(|| AssetError("asset record must be object".into()))?;
+        let Field::Array(objects) = objects else {
+            return Err(AssetError("asset objects must be an array".into()));
+        };
+        let document = Arc::new(document);
+        let mut records = Vec::with_capacity(objects.len());
+        let mut record_ids = crate::fxhash::FxHashMap::default();
+        record_ids.reserve(objects.len());
+        for object in document.entries(objects) {
+            let Field::Object(object) = object.value else {
+                return Err(AssetError("asset record must be object".into()));
+            };
             if object.len() != 3 {
                 return Err(AssetError("unsupported asset record envelope".into()));
             }
-            let id = object
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| AssetError("asset ID missing".into()))?
-                .to_owned();
-            let kind = object
-                .get("type")
-                .and_then(Value::as_str)
-                .ok_or_else(|| AssetError("asset type missing".into()))?
-                .to_owned();
-            let fields = object
-                .get_mut("fields")
-                .filter(|fields| fields.is_object())
-                .ok_or_else(|| AssetError("serialized fields missing".into()))?
-                .take();
-            validate_references(&fields)?;
-            let Value::Object(fields) = fields else {
-                unreachable!()
+            let id = match document.get(object, "id") {
+                Some(Field::Text(id)) if id.len() > 0 => id,
+                _ => return Err(AssetError("asset ID missing".into())),
             };
-            if record_ids.insert(id.clone(), records.len()).is_some() {
-                return Err(AssetError(format!("duplicate asset ID {id}")));
+            let Some(Field::Text(kind)) = document.get(object, "type") else {
+                return Err(AssetError("asset type missing".into()));
+            };
+            let Some(Field::Object(fields)) = document.get(object, "fields") else {
+                return Err(AssetError("serialized fields missing".into()));
+            };
+            validate_references(&document, Field::Object(fields))?;
+            let name = document.text(id);
+            if record_ids.insert(name.to_owned(), records.len()).is_some() {
+                return Err(AssetError(format!("duplicate asset ID {name}")));
             }
-            records.push(Record::new(id, kind, fields));
+            records.push(Record {
+                document: Arc::clone(&document),
+                id,
+                kind,
+                whole: fields,
+                fields,
+            });
         }
         let mut item_records: Vec<_> = records
             .iter()
-            .filter(|record| record.kind == "ItemSO")
+            .filter(|record| record.kind() == "ItemSO")
             .cloned()
             .collect();
         for record in &item_records {
@@ -666,11 +674,11 @@ impl Catalogue {
         }
         let designs: Vec<_> = records
             .iter()
-            .filter(|record| record.kind == "DesignConstants")
+            .filter(|record| record.kind() == "DesignConstants")
             .collect();
         let drones: Vec<_> = records
             .iter()
-            .filter(|record| record.kind == "DroneSO")
+            .filter(|record| record.kind() == "DroneSO")
             .collect();
         if designs.len() != 1 || drones.len() != 1 {
             return Err(AssetError(
@@ -828,23 +836,15 @@ impl Catalogue {
             .map_err(Clone::clone)
     }
     pub fn cost(&self, record: &Record) -> Result<Cost> {
-        if record.fields.len() != 1 || !record.fields.contains_key("serializeList") {
+        if record.fields.len() != 1 || record.get("serializeList").is_none() {
             return Err(AssetError(format!(
                 "{}: unsupported ItemBlock schema",
-                record.id
+                record.names().0
             )));
         }
         let mut amounts = vec![0.0; self.items.len()];
-        for (index, value) in record.array("serializeList")?.iter().enumerate() {
-            let fields = value
-                .as_object()
-                .ok_or_else(|| AssetError("serialized item must be object".into()))?
-                .clone();
-            let entry = Record::new(
-                format!("{}[{index}]", record.id),
-                "SerializableItem".into(),
-                fields,
-            );
+        for entry in record.records("serializeList")? {
+            let entry = entry.ok_or_else(|| AssetError("serialized item must be object".into()))?;
             if entry.fields.len() != 2 {
                 return Err(AssetError("unsupported SerializableItem schema".into()));
             }
@@ -866,7 +866,7 @@ impl Catalogue {
         Ok(Cost { amounts })
     }
     fn add_record(&mut self, record: Record) -> Result<()> {
-        match record.kind.as_str() {
+        match record.kind() {
             "ItemSO" => (),
             "EntitySO" => {
                 schema(
@@ -926,7 +926,7 @@ impl Catalogue {
                     name: name.clone(),
                     key: Name::new(&name),
                     is_treasure_map: record.string("controller")? == "TreasureMap",
-                    is_mushroom: record.kind == "MushroomGroundSO",
+                    is_mushroom: record.kind() == "MushroomGroundSO",
                     name_hash,
                     controller: record.string("controller")?.into(),
                     dlc: DlcType::from_record(&record)?,
@@ -961,16 +961,10 @@ impl Catalogue {
                 let requirement = additional.string("unlockName")?.to_owned();
                 let level = additional.integer("level")?;
                 let mut multi_costs = vec![];
-                for (index, value) in record.array("multiUnlockCost")?.iter().enumerate() {
-                    let fields = value
-                        .as_object()
-                        .ok_or_else(|| AssetError("multi cost must be object".into()))?
-                        .clone();
-                    multi_costs.push(self.cost(&Record::new(
-                        format!("{}:{index}", record.id),
-                        "ItemBlock".into(),
-                        fields,
-                    ))?);
+                for cost in record.records("multiUnlockCost")? {
+                    let cost =
+                        cost.ok_or_else(|| AssetError("multi cost must be object".into()))?;
+                    multi_costs.push(self.cost(&cost)?);
                 }
                 let value = UnlockDef {
                     id,
@@ -1090,7 +1084,7 @@ impl Catalogue {
                 schema(&record, &fields)?;
                 self.features.push(FeatureDef {
                     name: record.string("m_Name")?.into(),
-                    kind: record.kind.clone(),
+                    kind: kind.into(),
                     enabled: record.boolean("enabled")?,
                     priority: record.integer("priority")?,
                     only_first_loop_chunk: record.boolean("onlyIncludeFirstChunkInGroundLoop")?,
@@ -1157,11 +1151,11 @@ impl Catalogue {
                 "strataGround",
                 "mapGround",
             ] {
-                if feature.record.fields.contains_key(key)
+                if feature.record.get(key).is_some()
                     && let Some(id) = feature.record.reference(key)?
                 {
                     let record = self.record(id)?;
-                    if record.kind != "GroundSO" && record.kind != "MushroomGroundSO" {
+                    if record.kind() != "GroundSO" && record.kind() != "MushroomGroundSO" {
                         return Err(AssetError(format!(
                             "feature {} references non-ground {id}",
                             feature.name

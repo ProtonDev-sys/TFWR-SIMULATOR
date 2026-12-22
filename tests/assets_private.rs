@@ -52,11 +52,7 @@ fn summary(catalogue: &Catalogue) -> Value {
     }
     let mut numeric_bits = vec![];
     for record in &catalogue.records {
-        numbers(
-            &Value::Object(record.fields.clone()),
-            &record.id,
-            &mut numeric_bits,
-        );
+        numbers(&record.json(), record.id(), &mut numeric_bits);
     }
     let items: Vec<_> = catalogue
         .items
@@ -202,9 +198,9 @@ fn current_asset_catalogue_and_rejection_gate() {
             .as_array()
             .unwrap()
             .iter()
-            .find(|source| source["id"].as_str() == Some(&record.id))
+            .find(|source| source["id"].as_str() == Some(record.id()))
             .unwrap();
-        assert_eq!(&Value::Object(record.fields.clone()), &source["fields"]);
+        assert_eq!(record.json(), source["fields"]);
     }
     let mut corrupt = bytes.clone();
     corrupt[0] = b'[';

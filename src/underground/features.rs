@@ -100,7 +100,7 @@ impl Context<'_> {
             .catalogue
             .grounds
             .values()
-            .find(|g| g.record.id == id)
+            .find(|g| g.record.id() == id)
             .ok_or_else(|| Error(format!("unknown_ground_asset:{id}")))?;
         Ok(Ground::new(def))
     }
@@ -1000,7 +1000,7 @@ impl Context<'_> {
     }
     fn layered(&mut self, r: &Record) -> Result<Option<Vec<Bounds>>> {
         let seed = self.random.next_i32();
-        let bands = asset(r.array("bands"))?;
+        let bands = asset(r.records("bands"))?;
         struct Band {
             start: i32,
             end: i32,
@@ -1008,15 +1008,8 @@ impl Context<'_> {
             transition: i32,
         }
         let mut parsed = vec![];
-        for (index, value) in bands.iter().enumerate() {
-            let band = Record::new(
-                format!("{}.bands[{index}]", r.id),
-                "Band".into(),
-                value
-                    .as_object()
-                    .ok_or_else(|| Error("invalid_band".into()))?
-                    .clone(),
-            );
+        for band in bands {
+            let band = band.ok_or_else(|| Error("invalid_band".into()))?;
             parsed.push(Band {
                 start: self.int(&band, "start")?,
                 end: self.int(&band, "end")?,
