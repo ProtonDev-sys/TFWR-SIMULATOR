@@ -308,6 +308,7 @@ impl World {
             } else {
                 Variant::TreasureCleared
             });
+            self.underground.varied = true;
             self.underground.mark_changed(p.column());
             if self.at(p.column()).depth == p.z {
                 self.sync_mining_column(p.column())?;

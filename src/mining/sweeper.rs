@@ -372,6 +372,7 @@ impl World {
                 }
             }
             count = strata_map[size.index(p.column())];
+            self.underground.varied = true;
             let chunk_below = self.underground.chunks[cb].as_mut().unwrap();
             chunk_below
                 .at_mut(below, size)
@@ -424,6 +425,7 @@ impl World {
                         self.underground
                             .at_mut_existing(below)
                             .set_variant(Variant::Soot(0));
+                        self.underground.varied = true;
                         self.underground.mark_changed(below.column());
                     }
                 }

@@ -366,6 +366,8 @@ pub struct Terrain {
     /// For columns whose cell has what lies at its depth: whether that is
     /// destroyed when something is dug beside it.
     pub(crate) settled: Vec<Option<bool>>,
+    /// Whether any block may be a variant of its ground.
+    pub(crate) varied: bool,
     pub loop_start: i32,
     pub maximum_uncovered_depth: i32,
     pub default_ground: Ground,
@@ -380,6 +382,7 @@ impl Terrain {
             longest_observed_chunks: 0,
             dirty: vec![false; size.width as usize * size.height as usize],
             settled: vec![None; size.width as usize * size.height as usize],
+            varied: false,
             loop_start: 0,
             maximum_uncovered_depth: 0,
             default_ground: Ground::default(),
@@ -435,6 +438,7 @@ impl Terrain {
         while index >= self.start_chunk + self.chunks.len() as i32 {
             self.chunks.push_back(None);
         }
+        self.varied = self.varied || chunk.tiles.iter().any(|tile| tile.managed_variant != 0);
         self.chunks[(index - self.start_chunk) as usize] = Some(chunk);
         if self.chunks.len() > self.longest_observed_chunks {
             if trim {
@@ -472,6 +476,7 @@ impl Terrain {
             longest_observed_chunks: self.longest_observed_chunks,
             dirty: self.dirty.clone(),
             settled: self.settled.clone(),
+            varied: self.varied,
             loop_start: 0,
             maximum_uncovered_depth: self.maximum_uncovered_depth,
             default_ground: self.default_ground,

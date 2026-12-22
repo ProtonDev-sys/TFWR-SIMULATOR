@@ -1024,10 +1024,17 @@ impl World {
     }
     pub(crate) fn ground_value(&self, position: Position) -> Value {
         let cell = self.at(position);
-        let ground = self.underground.at(crate::underground::Point::new(
-            position.x, position.y, cell.depth,
-        ));
-        Value::Ground(cell.ground, ground.managed_variant)
+        let variant = || {
+            let point = crate::underground::Point::new(position.x, position.y, cell.depth);
+            self.underground.at(point).managed_variant
+        };
+        debug_assert!(self.underground.varied || variant() == 0);
+        let variant = if self.underground.varied {
+            variant()
+        } else {
+            0
+        };
+        Value::Ground(cell.ground, variant)
     }
     pub(crate) fn harvest_below(&mut self, drone_id: usize) -> Result<(bool, f64)> {
         let position = self.over(drone_id)?;
