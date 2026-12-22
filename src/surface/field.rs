@@ -375,13 +375,11 @@ impl World {
             })
     }
     fn empty_cell(&mut self, index: usize) {
-        if let Some(id) = self.cells[index].vacate()
-            && let Some(mut entity) = self.entities[id.slot()].value.take()
-        {
-            if let Some(growth) = entity.growth.as_mut() {
-                growth.stop(&mut self.clock);
+        if let Some(id) = self.cells[index].vacate() {
+            if let Some(growth) = &self.entities[id.slot()].growth {
+                growth.end(&mut self.clock);
             }
-            self.free_entities.push(id.slot());
+            self.give_up(id);
         }
     }
 
@@ -446,7 +444,7 @@ impl World {
             let id = self.allocate_entity(position, self.ids.grass, 0, Kind::Generic, true);
             let entity = self.allocated_mut(id);
             entity.orientation = orientation;
-            entity.companion = Some(companion);
+            entity.set_companion(Some(companion));
             entity.pending_timers = 1;
             entity.growth = Some(growth);
             timers.push((time, Event::Grow(id)));
@@ -508,32 +506,24 @@ impl Field {
         let (corner, size) = (self.corner, self.size);
         let walls = self.walls_at(position);
         let treasure = position == self.treasure;
-        Entity {
-            id,
-            def_id: if treasure { ids.treasure } else { ids.hedge },
-            position,
-            depth: 0,
-            orientation: Direction::South,
-            growth: None,
-            companion: None,
-            kind: if treasure {
-                Kind::Treasure {
-                    walls,
-                    corner,
-                    size,
-                    factor: 1,
-                    next: self.next,
-                    repositioning: false,
-                }
-            } else {
-                Kind::Hedge {
-                    walls,
-                    corner,
-                    size,
-                }
-            },
-            removed: false,
-            pending_timers: 0,
-        }
+        let (def_id, kind) = if treasure {
+            let kind = Kind::Treasure {
+                walls,
+                corner,
+                size,
+                factor: 1,
+                next: self.next,
+                repositioning: false,
+            };
+            (ids.treasure, kind)
+        } else {
+            let kind = Kind::Hedge {
+                walls,
+                corner,
+                size,
+            };
+            (ids.hedge, kind)
+        };
+        Entity::new(id, def_id, position, 0, kind)
     }
 }

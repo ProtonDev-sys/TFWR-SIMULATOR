@@ -121,23 +121,56 @@ impl PumpkinNumber {
         self.0.map_or(0, |bytes| streams::hash_seed(&bytes))
     }
 }
+/// It takes two lines of the processor's cache, and what grows changes only
+/// the first.
 #[derive(Clone, Debug)]
+#[repr(C, align(64))]
 pub struct Entity {
+    /// Where this is kept there is no entity unless `live`. Then this is the
+    /// next one's.
     pub id: EntityId,
-    pub def_id: u16,
-    pub position: Position,
-    pub depth: i32,
-    pub orientation: Direction,
     pub growth: Option<Growth>,
-    pub companion: Option<(u16, Position)>,
     pub kind: Kind,
-    pub removed: bool,
+    pub position: Position,
+    companion_at: Position,
+    /// `Occupant::NOTHING` without a companion.
+    companion: u16,
+    pub def_id: u16,
+    pub depth: i32,
     pub(crate) pending_timers: u32,
+    pub orientation: Direction,
+    pub removed: bool,
+    live: bool,
 }
-#[derive(Clone, Debug)]
-struct EntitySlot {
-    generation: u32,
-    value: Option<Entity>,
+const _: () = assert!(size_of::<Entity>() == 128);
+impl Entity {
+    /// One that does not grow, or not yet.
+    fn new(id: EntityId, def_id: u16, position: Position, depth: i32, kind: Kind) -> Self {
+        Self {
+            id,
+            growth: None,
+            kind,
+            position,
+            companion_at: Position::default(),
+            companion: Occupant::NOTHING,
+            def_id,
+            depth,
+            pending_timers: 0,
+            orientation: Direction::South,
+            removed: false,
+            live: true,
+        }
+    }
+    /// The plant that this one wants to grow beside, and where.
+    #[inline]
+    pub fn companion(&self) -> Option<(u16, Position)> {
+        (self.companion != Occupant::NOTHING).then_some((self.companion, self.companion_at))
+    }
+    #[inline]
+    fn set_companion(&mut self, companion: Option<(u16, Position)>) {
+        (self.companion, self.companion_at) =
+            companion.unwrap_or((Occupant::NOTHING, Position::default()));
+    }
 }
 #[derive(Clone, Debug)]
 pub struct Cell {
@@ -408,7 +441,7 @@ pub struct World {
     size_limit: i32,
     world_override: Option<Size>,
     pub(crate) starting_chunk: i32,
-    entities: Vec<EntitySlot>,
+    entities: Vec<Entity>,
     free_entities: Vec<usize>,
     pumpkin_grid: PumpkinGrid,
     snakes: Vec<Option<Box<Snake>>>,
@@ -991,7 +1024,7 @@ impl World {
                     if Self::is_field(id) {
                         self.field_companion(id, position)
                     } else {
-                        self.entity(id)?.companion
+                        self.entity(id)?.companion()
                     }
                 })
                 .map_or(Value::None, |(def_id, p)| {
@@ -1833,11 +1866,8 @@ impl World {
                 self.put_snake(0, snake);
             }
         }
-        for slot in &mut self.entities {
-            if let Some(Entity {
-                kind: Kind::Dinosaur { owner, .. },
-                ..
-            }) = &mut slot.value
+        for entity in &mut self.entities {
+            if let Kind::Dinosaur { owner, .. } = &mut entity.kind
                 && *owner == old_main
             {
                 *owner = 0;
@@ -2285,6 +2315,26 @@ fn direction_from_delta(delta: Position) -> Direction {
     }
 }
 impl World {
+    /// The id of the next entity, which is still to be kept in its slot.
+    #[inline]
+    fn next_id(&mut self) -> EntityId {
+        if let Some(slot) = self.free_entities.pop() {
+            return self.entities[slot].id;
+        }
+        let id = EntityId::new(self.entities.len(), 0);
+        let nothing = Entity::new(id, 0, Position::default(), 0, Kind::Generic);
+        self.entities.push(nothing);
+        id
+    }
+    /// Gives up the slot of an entity. Its id is not used again.
+    #[inline]
+    fn give_up(&mut self, id: EntityId) {
+        let entity = &mut self.entities[id.slot()];
+        debug_assert_eq!((entity.id, entity.live), (id, true));
+        entity.live = false;
+        entity.id.generation = id.generation.wrapping_add(1);
+        self.free_entities.push(id.slot());
+    }
     fn allocate_entity(
         &mut self,
         position: Position,
@@ -2293,29 +2343,11 @@ impl World {
         kind: Kind,
         growable: bool,
     ) -> EntityId {
-        let slot = if let Some(slot) = self.free_entities.pop() {
-            self.entities[slot].generation = self.entities[slot].generation.wrapping_add(1);
-            slot
-        } else {
-            self.entities.push(EntitySlot {
-                generation: 0,
-                value: None,
-            });
-            self.entities.len() - 1
-        };
-        let id = EntityId::new(slot, self.entities[slot].generation);
-        self.entities[slot].value = Some(Entity {
-            id,
-            def_id,
-            position,
-            depth,
-            orientation: Direction::South,
+        let id = self.next_id();
+        self.entities[id.slot()] = Entity {
             growth: growable.then(Growth::default),
-            companion: None,
-            kind,
-            removed: false,
-            pending_timers: 0,
-        });
+            ..Entity::new(id, def_id, position, depth, kind)
+        };
         self.obstructed |= kind.obstructs();
         let crop = if growable {
             Crop::Growing
@@ -2356,9 +2388,9 @@ impl World {
     /// An entity `allocate_entity` just returned: it is live in its slot.
     #[inline]
     fn allocated_mut(&mut self, id: EntityId) -> &mut Entity {
-        let slot = &mut self.entities[id.slot()];
-        debug_assert_eq!(slot.generation, id.generation());
-        slot.value.as_mut().unwrap()
+        let entity = &mut self.entities[id.slot()];
+        debug_assert_eq!((entity.id, entity.live), (id, true));
+        entity
     }
     pub fn set_entity(&mut self, position: Position, name: &str) -> Result<EntityId> {
         let def_id = self.definition_id(name)?;
@@ -2454,8 +2486,7 @@ impl World {
             let index = self.size.index(position);
             self.snake_cells[index / 64] |= 1 << (index % 64);
         }
-        let depth = self.at(position).depth;
-        let id = self.allocate_entity(position, def_id, depth, kind, growable);
+        self.obstructed |= kind.obstructs();
         let orientation = if class == EntityClass::UndergroundTreasure {
             Direction::North
         } else if random_rotation {
@@ -2463,31 +2494,35 @@ impl World {
         } else {
             Direction::South
         };
-        self.allocated_mut(id).orientation = orientation;
+        let id = self.next_id();
+        let mut entity = Entity {
+            orientation,
+            ..Entity::new(id, def_id, position, self.at(position).depth, kind)
+        };
+        let mut crop = Self::grown_crop(&kind);
+        let mut immediate = false;
         if growable {
-            let goo = self.random.various.below(maximum).map_err(stream_error)?;
-            self.allocated_mut(id).growth.as_mut().unwrap().goo_index = goo;
+            let goo_index = self.random.various.below(maximum).map_err(stream_error)?;
             if can_have_companion {
                 let companion = self.draw_companion(position, def_id)?;
-                self.allocated_mut(id).companion = Some(companion);
+                entity.set_companion(Some(companion));
             }
             let sample = self.random.various.next_double().map_err(stream_error)?;
-            let factor = self.factor(id)?;
-            let entity = self.entities[id.slot()].value.as_mut().unwrap();
-            let immediate = entity.growth.as_mut().unwrap().restart(
-                sample,
-                dev,
-                mean,
-                factor,
-                &mut self.clock,
-                Event::Grow(id),
-            );
-            if !immediate {
-                entity.pending_timers += 1;
-            }
-            if immediate {
-                self.fully_grown(id)?;
-            }
+            let factor = self.factor_at(position, class);
+            let growth = entity.growth.insert(Growth {
+                goo_index,
+                ..Growth::default()
+            });
+            let grow = Event::Grow(id);
+            immediate = growth.restart(sample, dev, mean, factor, &mut self.clock, grow);
+            entity.pending_timers = u32::from(!immediate);
+            crop = Crop::Growing;
+        }
+        self.entities[id.slot()] = entity;
+        self.at_mut(position)
+            .occupy(Occupant::new(id, def_id, crop));
+        if immediate {
+            self.fully_grown(id)?;
         }
         match class {
             EntityClass::Tree => self.update_neighbors(position)?,
@@ -2591,24 +2626,31 @@ impl World {
         self.free(id)
     }
     fn free(&mut self, id: EntityId) -> Result<()> {
-        let Some(mut entity) = self
-            .entities
-            .get_mut(id.slot())
-            .filter(|slot| slot.generation == id.generation())
-            .and_then(|slot| slot.value.take())
-        else {
+        let known = self.entities.get_mut(id.slot());
+        let Some(entity) = known.filter(|entity| entity.id == id) else {
             return Ok(());
         };
-        if self.size.contains(entity.position) && self.at(entity.position).entity == Some(id) {
-            self.at_mut(entity.position).vacate();
+        let (kind, position, removed) = (entity.kind, entity.position, entity.removed);
+        let has_live_reposition = matches!(
+            kind,
+            Kind::Treasure {
+                repositioning: true,
+                ..
+            }
+        );
+        let count = entity.pending_timers as usize;
+        if count > 0 && (has_live_reposition || !self.unbounded_goal) {
+            if let Some(growth) = entity.growth.as_mut() {
+                growth.stop(&mut self.clock);
+            }
+            self.retired.insert(id, (entity.clone(), count));
+        } else if let Some(growth) = &entity.growth {
+            growth.end(&mut self.clock);
         }
-        self.free_entities.push(id.slot());
-        if let Some(growth) = entity.growth.as_mut() {
-            growth.stop(&mut self.clock);
+        self.give_up(id);
+        if self.size.contains(position) && self.at(position).entity == Some(id) {
+            self.at_mut(position).vacate();
         }
-        let kind = entity.kind;
-        let position = entity.position;
-        let removed = entity.removed;
         match kind {
             Kind::Dinosaur { .. } | Kind::Apple { .. } => {
                 self.snake_occupied_count = self.snake_occupied_count.saturating_sub(1);
@@ -2621,17 +2663,6 @@ impl World {
                 self.remove_sunflower_petal(number);
             }
             _ => (),
-        }
-        let has_live_reposition = matches!(
-            kind,
-            Kind::Treasure {
-                repositioning: true,
-                ..
-            }
-        );
-        let count = entity.pending_timers as usize;
-        if count > 0 && (has_live_reposition || !self.unbounded_goal) {
-            self.retired.insert(id, (entity, count));
         }
         match kind {
             Kind::Tree => self.update_neighbors(position)?,
@@ -2661,21 +2692,8 @@ impl World {
         if let Some(id) = self.at(position).entity {
             self.free_at(id, position)?;
             if regrow {
-                let fast_grass = !self.underground.generation.enabled
-                    && self.underground.chunk(0).is_some()
-                    && {
-                        let cell = &self.cells[self.size.index(position)];
-                        cell.depth == 0
-                            && cell.ground == Name::GRASSLAND
-                            && self
-                                .grassland
-                                .as_ref()
-                                .is_some_and(|g| cell.hardness == g.max_hardness)
-                    };
-                if !fast_grass {
-                    self.ensure_surface_ground(position)?;
-                }
-                if fast_grass || self.at(position).ground == Name::GRASSLAND {
+                self.ensure_surface_ground(position)?;
+                if self.at(position).ground == Name::GRASSLAND {
                     self.set_entity_by_id(position, self.ids.grass)?;
                 }
             }
@@ -2685,7 +2703,7 @@ impl World {
     fn has_companion(&self, entity: &Entity, definition: &EntityDef) -> bool {
         self.plans[definition.id].can_have_companion
             && entity
-                .companion
+                .companion()
                 .is_some_and(|(comp_id, position)| self.entity_type(position) == Some(comp_id))
     }
     pub(crate) fn entity_yield_factor(&self, id: EntityId) -> Result<f64> {
@@ -3061,190 +3079,17 @@ impl World {
         }
         Ok((rect.size + 1, weird))
     }
-    /// Fast path for planting plain grass on a known-empty surface grassland
-    /// cell (used in `remove_maze`). Draws and schedules identically to
-    /// `set_entity_by_id(position, self.ids.grass)`.
-    fn plant_grass_empty(&mut self, cell_idx: usize, position: Position) -> Result<()> {
-        let grass_id = self.ids.grass;
-        let &Plan {
-            random_rotation,
-            can_have_companion,
-            goo: maximum,
-            deviation: dev,
-            mean,
-            ..
-        } = &self.plans[grass_id as usize];
-        let slot = if let Some(slot) = self.free_entities.pop() {
-            self.entities[slot].generation = self.entities[slot].generation.wrapping_add(1);
-            slot
-        } else {
-            self.entities.push(EntitySlot {
-                generation: 0,
-                value: None,
-            });
-            self.entities.len() - 1
-        };
-        let id = EntityId::new(slot, self.entities[slot].generation);
-        let orientation = if random_rotation {
-            Direction::ALL[self.random.various.below(4).map_err(stream_error)? as usize]
-        } else {
-            Direction::South
-        };
-        let goo_index = self.random.various.below(maximum).map_err(stream_error)?;
-        let companion = if can_have_companion {
-            Some(self.draw_companion(position, grass_id)?)
-        } else {
-            None
-        };
-        let sample = self.random.various.next_double().map_err(stream_error)?;
-        let factor = 1.0 / (1.0 + self.cells[cell_idx].water * 4.0);
-        let mut growth = crate::crops::Growth {
-            goo_index,
-            ..Default::default()
-        };
-        let immediate = growth.restart(sample, dev, mean, factor, &mut self.clock, Event::Grow(id));
-        self.entities[slot].value = Some(Entity {
-            id,
-            def_id: grass_id,
-            position,
-            depth: 0,
-            orientation,
-            growth: Some(growth),
-            companion,
-            kind: Kind::Generic,
-            removed: false,
-            pending_timers: u32::from(!immediate),
-        });
-        self.cells[cell_idx].occupy(Occupant::new(id, grass_id, Crop::Growing));
-        if immediate {
-            self.fully_grown(id)?;
-        }
-        Ok(())
-    }
     fn remove_maze(&mut self, corner: Position, size: i32) -> Result<()> {
-        let grass_id = self.ids.grass;
-        let &Plan {
-            class: grass_class,
-            random_rotation,
-            can_have_companion,
-            goo: maximum,
-            deviation: dev,
-            mean,
-            ..
-        } = &self.plans[grass_id as usize];
-        let can_fast_grass = grass_class == EntityClass::Growable
-            && !self.underground.generation.enabled
-            && self.underground.chunk(0).is_some()
-            && self.grassland.is_some();
-        let grass_max_h = self.grassland.as_ref().map(|g| g.max_hardness);
-        let w = self.size.width;
-        for x in 0..size {
-            let px = x + corner.x;
-            for y in 0..size {
-                let py = y + corner.y;
-                let cell_idx = (py * w + px) as usize;
-                let Some(id) = self.cells[cell_idx].entity else {
-                    continue;
-                };
-                let is_maze = self.entities[id.slot()]
-                    .value
-                    .as_ref()
-                    .filter(|_| self.entities[id.slot()].generation == id.generation())
-                    .is_some_and(|e| {
-                        matches!(e.kind, Kind::Hedge { .. } | Kind::Treasure { .. }) && !e.removed
-                    });
-                if !is_maze {
-                    continue;
-                }
-                let p = Position::new(px, py);
-                if can_fast_grass {
-                    let cell = &self.cells[cell_idx];
-                    if cell.depth == 0
-                        && cell.ground == Name::GRASSLAND
-                        && grass_max_h == Some(cell.hardness)
-                        && self.entities[id.slot()]
-                            .value
-                            .as_ref()
-                            .is_some_and(|e| e.pending_timers == 0)
-                    {
-                        // Overwrite the hedge/treasure slot in place with grass
-                        // without touching `free_entities`.
-                        let new_gen = self.entities[id.slot()].generation.wrapping_add(1);
-                        self.entities[id.slot()].generation = new_gen;
-                        let new_id = EntityId::new(id.slot(), new_gen);
-                        let orientation = if random_rotation {
-                            Direction::ALL
-                                [self.random.various.below(4).map_err(stream_error)? as usize]
-                        } else {
-                            Direction::South
-                        };
-                        let goo_index = self.random.various.below(maximum).map_err(stream_error)?;
-                        let companion = if can_have_companion {
-                            Some(self.draw_companion(p, grass_id)?)
-                        } else {
-                            None
-                        };
-                        let sample = self.random.various.next_double().map_err(stream_error)?;
-                        let factor = 1.0 / (1.0 + self.cells[cell_idx].water * 4.0);
-                        let mut growth = crate::crops::Growth {
-                            goo_index,
-                            ..Default::default()
-                        };
-                        let immediate = growth.restart(
-                            sample,
-                            dev,
-                            mean,
-                            factor,
-                            &mut self.clock,
-                            Event::Grow(new_id),
-                        );
-                        self.entities[id.slot()].value = Some(Entity {
-                            id: new_id,
-                            def_id: grass_id,
-                            position: p,
-                            depth: 0,
-                            orientation,
-                            growth: Some(growth),
-                            companion,
-                            kind: Kind::Generic,
-                            removed: false,
-                            pending_timers: u32::from(!immediate),
-                        });
-                        self.cells[cell_idx].occupy(Occupant::new(new_id, grass_id, Crop::Growing));
-                        if immediate {
-                            self.fully_grown(new_id)?;
-                        }
-                        continue;
-                    }
-                    let slot_val = self.entities[id.slot()].value.take().unwrap();
-                    self.cells[cell_idx].vacate();
-                    self.free_entities.push(id.slot());
-                    let has_live_reposition = matches!(
-                        slot_val.kind,
-                        Kind::Treasure {
-                            repositioning: true,
-                            ..
-                        }
-                    );
-                    let count = slot_val.pending_timers as usize;
-                    if count > 0 && (has_live_reposition || !self.unbounded_goal) {
-                        self.retired.insert(id, (slot_val, count));
-                    }
-                    let cell = &self.cells[cell_idx];
-                    if cell.depth == 0
-                        && cell.ground == Name::GRASSLAND
-                        && grass_max_h == Some(cell.hardness)
-                    {
-                        self.plant_grass_empty(cell_idx, p)?;
-                    } else {
-                        self.ensure_surface_ground(p)?;
-                        if self.cells[cell_idx].ground == Name::GRASSLAND {
-                            self.set_entity_by_id(p, self.ids.grass)?;
-                        }
-                    }
-                } else {
-                    self.entity_mut(id).unwrap().removed = true;
-                    self.remove_entity(p, true)?;
+        for x in corner.x..corner.x + size {
+            for y in corner.y..corner.y + size {
+                let position = Position::new(x, y);
+                if let Some(id) = self.at(position).entity
+                    && let Some(entity) = self.entity_mut(id)
+                    && matches!(entity.kind, Kind::Hedge { .. } | Kind::Treasure { .. })
+                    && !entity.removed
+                {
+                    entity.removed = true;
+                    self.remove_entity(position, true)?;
                 }
             }
         }
@@ -3544,40 +3389,16 @@ impl World {
                 let is_treasure = (x + size * y) as usize == treasure;
                 let bits = scratch.walls[(x + size * y) as usize];
                 let walls = [bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0];
-                let can_fast_place = skip_ground && {
-                    if let Some(old_id) = self.cells[cell_idx].entity {
-                        self.entities[old_id.slot()]
-                            .value
-                            .as_ref()
-                            .filter(|_| {
-                                self.entities[old_id.slot()].generation == old_id.generation()
-                            })
-                            .is_some_and(|e| matches!(e.kind, Kind::Generic) && self.unbounded_goal)
-                    } else {
-                        self.unbounded_goal
-                    }
-                };
+                let can_fast_place = skip_ground
+                    && self.unbounded_goal
+                    && self.cells[cell_idx].entity.is_none_or(|old_id| {
+                        self.entity(old_id)
+                            .is_some_and(|e| matches!(e.kind, Kind::Generic))
+                    });
                 if can_fast_place {
-                    let old_slot = if let Some(old_id) = self.cells[cell_idx].vacate() {
-                        let mut old = self.entities[old_id.slot()].value.take().unwrap();
-                        if let Some(growth) = old.growth.as_mut() {
-                            growth.stop(&mut self.clock);
-                        }
-                        self.entities[old_id.slot()].generation =
-                            self.entities[old_id.slot()].generation.wrapping_add(1);
-                        old_id.slot()
-                    } else if let Some(slot) = self.free_entities.pop() {
-                        self.entities[slot].generation =
-                            self.entities[slot].generation.wrapping_add(1);
-                        slot
-                    } else {
-                        self.entities.push(EntitySlot {
-                            generation: 0,
-                            value: None,
-                        });
-                        self.entities.len() - 1
-                    };
-                    let id = EntityId::new(old_slot, self.entities[old_slot].generation);
+                    if let Some(old_id) = self.cells[cell_idx].entity {
+                        self.free(old_id)?;
+                    }
                     let kind = if is_treasure {
                         self.saw_treasure(corner, position);
                         Kind::Treasure {
@@ -3595,22 +3416,8 @@ impl World {
                             size,
                         }
                     };
-                    self.obstructed = true;
                     let def_id = if is_treasure { treasure_id } else { hedge_id };
-                    let occupant = Occupant::new(id, def_id, Self::grown_crop(&kind));
-                    self.entities[old_slot].value = Some(Entity {
-                        id,
-                        def_id,
-                        position,
-                        depth,
-                        orientation: Direction::South,
-                        growth: None,
-                        companion: None,
-                        kind,
-                        removed: false,
-                        pending_timers: 0,
-                    });
-                    self.cells[cell_idx].occupy(occupant);
+                    self.allocate_entity(position, def_id, depth, kind, false);
                 } else {
                     let entity = self.set_entity_by_id(
                         position,
@@ -3799,8 +3606,22 @@ impl World {
     fn harvest(&mut self, id: EntityId) -> Result<()> {
         let entity = self
             .entity(id)
-            .cloned()
             .ok_or_else(|| Error("stale_entity".into()))?;
+        if matches!(entity.kind, Kind::Generic | Kind::Tree) {
+            let position = entity.position;
+            let Some(growth) = &entity.growth else {
+                return Ok(());
+            };
+            let (pairs, len) = if growth.grown {
+                self.ensure_surface_ground(position)?;
+                self.generic_yield_items(id)?
+            } else {
+                ([(0, 0.0); 2], 0)
+            };
+            self.remove_entity(position, true)?;
+            return self.collect_pairs_over(&pairs[..len], Duration(0));
+        }
+        let entity = entity.clone();
         let (drop_item, drop_amount) = {
             let def = self.def(entity.def_id);
             (def.drop_item, def.drop_amount)
@@ -4266,26 +4087,20 @@ impl World {
     /// The entity `id`, which must not stand for a field.
     pub fn entity(&self, id: EntityId) -> Option<&Entity> {
         debug_assert!(!Self::is_field(id));
-        self.entities
-            .get(id.slot())
-            .filter(|slot| slot.generation == id.generation())
-            .and_then(|slot| slot.value.as_ref())
-            .or_else(|| self.retired.get(&id).map(|entry| &entry.0))
+        match self.entities.get(id.slot()) {
+            Some(entity) if entity.id == id => Some(entity),
+            _ => self.retired.get(&id).map(|entry| &entry.0),
+        }
     }
     pub(crate) fn entity_mut(&mut self, id: EntityId) -> Option<&mut Entity> {
         debug_assert!(!Self::is_field(id));
-        if self
-            .entities
-            .get(id.slot())
-            .is_some_and(|slot| slot.generation == id.generation() && slot.value.is_some())
-        {
-            self.entities[id.slot()].value.as_mut()
-        } else {
-            self.retired.get_mut(&id).map(|entry| &mut entry.0)
+        match self.entities.get_mut(id.slot()) {
+            Some(entity) if entity.id == id => Some(entity),
+            _ => self.retired.get_mut(&id).map(|entry| &mut entry.0),
         }
     }
     pub fn entities(&self) -> impl Iterator<Item = &Entity> {
-        self.entities.iter().filter_map(|slot| slot.value.as_ref())
+        self.entities.iter().filter(|entity| entity.live)
     }
     pub fn at(&self, position: Position) -> &Cell {
         &self.cells[self.size.index(position)]
@@ -4573,8 +4388,7 @@ impl World {
         if let Some(entity) = self
             .entities
             .get_mut(id.slot())
-            .filter(|slot| slot.generation == id.generation())
-            .and_then(|slot| slot.value.as_mut())
+            .filter(|entity| entity.id == id)
         {
             entity.pending_timers = entity.pending_timers.saturating_sub(1);
             return;
@@ -4592,8 +4406,7 @@ impl World {
         if let Some(entity) = self
             .entities
             .get_mut(id.slot())
-            .filter(|slot| slot.generation == id.generation())
-            .and_then(|slot| slot.value.as_mut())
+            .filter(|entity| entity.id == id)
         {
             entity.pending_timers += 1;
         } else if let Some((_, count)) = self.retired.get_mut(&id) {
@@ -4838,18 +4651,26 @@ impl World {
         let entity = self
             .entity(id)
             .ok_or_else(|| Error("stale_entity".into()))?;
-        let mut factor = 1.0 / (1.0 + self.at(entity.position).water * 4.0);
-        if matches!(entity.kind, Kind::Tree) {
+        Ok(self.factor_at(
+            entity.position,
+            self.plans[usize::from(entity.def_id)].class,
+        ))
+    }
+    /// How much longer something of this class takes to grow at a cell.
+    #[inline]
+    fn factor_at(&self, position: Position, class: EntityClass) -> f64 {
+        let mut factor = 1.0 / (1.0 + self.at(position).water * 4.0);
+        if class == EntityClass::Tree {
             let mut neighbors_factor = 1.0;
             for direction in Direction::ALL {
-                let position = entity.position.offset(direction);
+                let position = position.offset(direction);
                 if self.size.contains(position) && self.at(position).definition == self.ids.tree {
                     neighbors_factor *= 2.0;
                 }
             }
             factor *= neighbors_factor;
         }
-        Ok(factor)
+        factor
     }
     /// Brings the growth beside a cell up to date when a tree came or went.
     pub(crate) fn update_neighbors(&mut self, position: Position) -> Result<()> {
@@ -4898,15 +4719,19 @@ impl World {
         }
         Ok(())
     }
-    pub(crate) fn reschedule(&mut self, id: EntityId, factor: f64) -> Result<()> {
-        let Some(entity) = self.entity(id) else {
-            return Ok(());
+    fn reschedule(&mut self, id: EntityId, factor: f64) -> Result<()> {
+        let known = self.entities.get_mut(id.slot());
+        let entity = match known.filter(|entity| entity.id == id) {
+            Some(entity) => entity,
+            None => match self.retired.get_mut(&id) {
+                Some((entity, _)) => entity,
+                None => return Ok(()),
+            },
         };
         let mean = self.plans[usize::from(entity.def_id)].mean;
-        let mut growth = self.entity_mut(id).unwrap().growth.take().unwrap();
+        let growth = entity.growth.as_mut().expect("a plant");
         let was_grown = growth.grown;
         let immediate = growth.schedule(mean, factor, &mut self.clock, Event::Grow(id));
-        self.entity_mut(id).unwrap().growth = Some(growth);
         if !was_grown && !immediate {
             self.record_entity_timer_scheduled(id);
         }
@@ -4924,7 +4749,13 @@ impl World {
         }
         let kind = entity.kind;
         let position = entity.position;
-        self.growth_changed(id);
+        let index = self.size.index(position);
+        // What has left its cell may still end growing.
+        if let Some(cell) = self.cells.get_mut(index)
+            && cell.entity == Some(id)
+        {
+            cell.crop = Self::grown_crop(&kind);
+        }
         match kind {
             Kind::Pumpkin { .. } => {
                 if self.random.pumpkin.next_double().map_err(stream_error)? <= 0.2 {

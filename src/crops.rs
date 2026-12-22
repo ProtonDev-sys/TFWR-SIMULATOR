@@ -53,6 +53,15 @@ impl Growth {
             }
         }
     }
+    /// `stop` for a plant that will not be looked at again.
+    #[inline]
+    pub fn end<E>(&self, clock: &mut Clock<E>) {
+        if !self.grown
+            && let Some(timer) = self.timer
+        {
+            clock.stop(timer);
+        }
+    }
     pub fn duration(&mut self, mean: f32, factor: f64) -> Duration {
         self.previous_factor = factor;
         Duration::from_seconds(self.previous_factor * mean as f64 * self.random_factor as f64)
