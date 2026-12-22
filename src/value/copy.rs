@@ -234,10 +234,13 @@ impl Heap {
         ) {
             return Ok(value);
         }
-        if self.sharing.is_some()
-            && let Some(shared) = self.represent(id)
-        {
-            return Ok(Value::Object(shared));
+        if self.sharing.is_some() {
+            if let Some(shared) = self.represent(id) {
+                return Ok(Value::Object(shared));
+            }
+            if self.is_constant(id) {
+                return Ok(value);
+            }
         }
         let slot = self.objects[id.0 as usize].as_ref().expect("live value");
         if let Some(copy) = copies.objects.get(id) {
@@ -636,6 +639,40 @@ impl Heap {
         }
         self.represent_any(id)
     }
+    /// Whether an object is a tuple that reaches nothing a script can write
+    /// to (see `CONSTANT`).
+    fn is_constant(&mut self, id: ObjId) -> bool {
+        let index = id.0 as usize;
+        let Some(sharing) = self.sharing.as_deref() else {
+            return false;
+        };
+        if sharing.marks[index] & CONSTANT != 0 {
+            return true;
+        }
+        let Some(Object::Tuple(values)) = self.get(Value::Object(id)) else {
+            return false;
+        };
+        for position in 0..values.len() {
+            let Some(Object::Tuple(values)) = self.get(Value::Object(id)) else {
+                return false;
+            };
+            let value = values[position];
+            let constant = match value.kind() {
+                Is::Null => false,
+                Is::Object(child) => match self.get(value) {
+                    Some(Object::Text(_) | Object::Range(_)) => true,
+                    Some(Object::Tuple(_)) => self.is_constant(child),
+                    _ => false,
+                },
+                _ => true,
+            };
+            if !constant {
+                return false;
+            }
+        }
+        self.sharing.as_mut().expect("sharing").marks[index] |= CONSTANT;
+        true
+    }
     fn represent_any(&mut self, id: ObjId) -> Option<ObjId> {
         let sharing = self.sharing.as_deref()?;
         let mark = sharing.marks[id.0 as usize];
@@ -685,6 +722,9 @@ impl Heap {
     /// The counterpart of a part of a result: the object itself, unless a
     /// drone may hold it already or its copy would be laid out differently.
     fn share_part(&mut self, id: ObjId) -> Option<ObjId> {
+        if self.is_constant(id) {
+            return Some(id);
+        }
         let sharing = self.sharing.as_mut()?;
         match sharing.parts.get(id) {
             Some(NOBODY) => return None, // Reached from itself.

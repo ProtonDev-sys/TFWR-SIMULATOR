@@ -806,7 +806,10 @@ const HELD: u32 = 16;
 /// Part of a drone's result. Others share it with the whole result only, so
 /// none ever gets it twice.
 const RESULT: u32 = 32;
-const SITE_SHIFT: u32 = 6;
+/// A tuple that reaches nothing a script can write to. Copies are the tuple
+/// itself: unlike a list, not even printing it tells them apart.
+const CONSTANT: u32 = 64;
+const SITE_SHIFT: u32 = 7;
 
 impl Sharing {
     pub fn new(banned: crate::fxhash::FxHashSet<u32>) -> Self {
@@ -816,7 +819,7 @@ impl Sharing {
         }
     }
     /// Records `site` (any number; 0 is "unknown") for the objects that are
-    /// allocated next. Sites are kept to 26 bits, which only merges sites.
+    /// allocated next. Sites are kept to 25 bits, which only merges sites.
     #[inline]
     pub fn set_site(&mut self, site: u32) {
         self.site = site << SITE_SHIFT;
