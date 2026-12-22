@@ -72,12 +72,7 @@ impl ErrorView {
                 let scope = &execution.vm.scopes[*scope as usize];
                 if let Some(location) = scope.function {
                     let code = &execution.vm.codes[location.module as usize];
-                    let node = &code.program.nodes[location.node];
-                    let function = if let crate::ast::Form::Function { name, .. } = &node.form {
-                        name.clone()
-                    } else {
-                        String::new()
-                    };
+                    let function = code.program.function_name(location.node).to_owned();
                     view.stack.push(StackFrame {
                         module: code.name.to_string(),
                         function,

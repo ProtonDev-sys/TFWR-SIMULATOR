@@ -1,9 +1,11 @@
 use crate::{
-    ast::{self, Children, Environment, Form, Id, Literal, Node, Op, Program},
-    fxhash::FxHashSet,
+    ast::{
+        BAGS, Children, Environment, Form, Function, Id, Import, Literal, Node, Op, Operators,
+        Program, Word, Words,
+    },
     lexer::{self, Kind, Token, Tokens},
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::{collections::BTreeSet, sync::LazyLock};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Error {
@@ -11,86 +13,213 @@ pub struct Error {
     pub start: i32,
     pub end: i32,
 }
-type Result<T> = std::result::Result<T, Error>;
+/// Boxed, so that a result fits in registers.
+type Result<T> = std::result::Result<T, Box<Error>>;
 
-#[derive(Default)]
-struct Bindings {
-    vars: FxHashSet<String>,
-    globals: FxHashSet<String>,
-    root: bool,
+/// Finds the number of a name by its UTF-16 text.
+struct Dictionary {
+    /// A name's hash and its number plus one; zero is a free slot.
+    slots: Vec<(u32, u32)>,
+    words: Words,
+}
+impl Dictionary {
+    /// The names every program has.
+    fn new() -> Self {
+        static KNOWN: LazyLock<Vec<(u32, u32)>> = LazyLock::new(|| {
+            let mut slots = vec![(0, 0); 1 << 11];
+            for (number, name) in Words::known().enumerate() {
+                let hash = Dictionary::hash(&name.encode_utf16().collect::<Vec<_>>());
+                Dictionary::place(&mut slots, (hash, number as u32 + 1));
+            }
+            slots
+        });
+        Self {
+            slots: KNOWN.clone(),
+            words: Words::default(),
+        }
+    }
+    #[inline]
+    fn hash(name: &[u16]) -> u32 {
+        const SEED: u64 = 0xf135_7aea_2e62_a9c5;
+        let (parts, rest) = name.as_chunks::<4>();
+        let mut hash = name.len() as u64;
+        for &[a, b, c, d] in parts {
+            let part = u64::from(a) | u64::from(b) << 16 | u64::from(c) << 32 | u64::from(d) << 48;
+            hash = (hash.rotate_left(5) ^ part).wrapping_mul(SEED);
+        }
+        let mut last = 0;
+        for unit in rest {
+            last = last << 16 | u64::from(*unit);
+        }
+        ((hash.rotate_left(5) ^ last).wrapping_mul(SEED) >> 32) as u32
+    }
+    fn place(slots: &mut [(u32, u32)], slot: (u32, u32)) {
+        let mask = slots.len() - 1;
+        let mut at = slot.0 as usize & mask;
+        while slots[at].1 != 0 {
+            at = (at + 1) & mask;
+        }
+        slots[at] = slot;
+    }
+    fn word(&mut self, name: &[u16]) -> Word {
+        let hash = Self::hash(name);
+        let mask = self.slots.len() - 1;
+        let mut at = hash as usize & mask;
+        loop {
+            let (known, number) = self.slots[at];
+            if number == 0 {
+                break;
+            }
+            let word = Word::new(number - 1);
+            if known == hash && Self::same(&self.words[word], name) {
+                return word;
+            }
+            at = (at + 1) & mask;
+        }
+        let word = self.words.add(name);
+        self.slots[at] = (hash, word.index() as u32 + 1);
+        if self.words.count() * 2 > self.slots.len() {
+            let mut slots = vec![(0, 0); self.slots.len() * 4];
+            for slot in self.slots.iter().filter(|slot| slot.1 != 0) {
+                Self::place(&mut slots, *slot);
+            }
+            self.slots = slots;
+        }
+        word
+    }
+    #[inline]
+    fn same(text: &str, name: &[u16]) -> bool {
+        let mut units = 0;
+        let mut bytes = text.bytes();
+        for unit in name {
+            units |= *unit;
+            if bytes.next().map(u16::from) != Some(*unit) {
+                // Only names in ASCII have as many bytes as units.
+                return units >= 128 && text.encode_utf16().eq(name.iter().copied());
+            }
+        }
+        if units >= 128 {
+            return text.encode_utf16().eq(name.iter().copied());
+        }
+        bytes.next().is_none()
+    }
+}
+
+/// What a function, or the module, did with a name so far.
+const ASSIGNED: u32 = 1;
+const GLOBAL: u32 = 2;
+/// The function whose body is being parsed, or the module.
+struct Scope {
+    /// Zero is the module.
+    serial: u32,
+    /// Where its part of the parser's `assigned` and `replaced` begins.
+    assigned: usize,
+    replaced: usize,
+    /// Its number in the program.
+    function: Option<u32>,
 }
 
 struct Parser<'a> {
     tokens: Tokens<'a>,
-    nodes: Vec<Node>,
-    variables: FxHashSet<String>,
-    imports: BTreeSet<String>,
-    functions: BTreeMap<String, Id>,
-    environment: &'a Environment,
+    program: Program,
+    dictionary: Dictionary,
+    /// Children of the nodes being parsed, those of the innermost last, and
+    /// the operators of the comparisons.
+    children: Vec<Id>,
+    operators: Vec<Op>,
+    scope: Scope,
+    scopes: u32,
+    /// By name: the number of the scope that last used it, times four, and
+    /// what that did with it. What another scope did comes back at the end
+    /// of the function that replaced it.
+    uses: Vec<u32>,
+    replaced: Vec<(Word, u32)>,
+    /// The names that the current scope, and those around it, assign.
+    assigned: Vec<Word>,
+    /// By name: whether it is a variable, and the bags it is a member of.
+    variables: Vec<bool>,
+    members: Vec<u8>,
+    /// The members of bags that occur, if there is no environment yet.
+    resources: Vec<(u8, Word)>,
+    /// Nodes that are not in the tree of children.
+    apart: usize,
+    environment: Option<&'a Environment>,
+    lowered: Vec<u16>,
 }
 
 impl<'a> Parser<'a> {
-    fn identifiers(&mut self, error: Option<&str>) -> Result<Vec<String>> {
+    fn identifiers(&mut self, error: Option<&'static str>) -> Result<Vec<Word>> {
         let mut names = vec![];
         if self.kind() == Some(Kind::OpenParen) {
-            self.consume(Kind::OpenParen)?;
+            self.tokens.advance();
             self.linebreaks();
-            names.push(self.take(Some(Kind::Identifier), error, false)?.text());
+            names.push(self.identifier(error)?);
             self.linebreaks();
             loop {
                 if self.kind() != Some(Kind::Comma) {
                     self.take(Some(Kind::CloseParen), error, false)?;
                     break;
                 }
-                self.consume(Kind::Comma)?;
+                self.tokens.advance();
                 self.linebreaks();
                 if self.kind() == Some(Kind::CloseParen) {
-                    self.consume(Kind::CloseParen)?;
+                    self.tokens.advance();
                     break;
                 }
-                names.push(self.take(Some(Kind::Identifier), error, false)?.text());
+                names.push(self.identifier(error)?);
                 self.linebreaks();
             }
         } else {
-            names.push(self.take(Some(Kind::Identifier), error, false)?.text());
+            names.push(self.identifier(error)?);
             while self.kind() == Some(Kind::Comma) {
-                self.consume(Kind::Comma)?;
-                names.push(self.take(Some(Kind::Identifier), error, false)?.text());
+                self.tokens.advance();
+                names.push(self.identifier(error)?);
             }
             if let Some(error) = error
-                && self.current().is_some()
-                && self.kind() != Some(Kind::Newline)
+                && self.kind().is_some_and(|kind| kind != Kind::Newline)
             {
                 return Err(self.error(error));
             }
         }
         Ok(names)
     }
+    fn identifier(&mut self, error: Option<&'static str>) -> Result<Word> {
+        let token = self.take(Some(Kind::Identifier), error, false)?;
+        Ok(self.word(&token))
+    }
     fn function(&mut self, indentation: i32, global: bool, is_static: bool) -> Result<Id> {
         let token = self.consume(Kind::Def)?;
-        let name = self.consume(Kind::Identifier)?.text();
+        let name = self.identifier(None)?;
         if self.kind() == Some(Kind::OpenBracket) {
             self.type_list()?;
         }
         self.consume(Kind::OpenParen)?;
         self.linebreaks();
+        self.scopes += 1;
+        let scope = Scope {
+            serial: self.scopes,
+            assigned: self.assigned.len(),
+            replaced: self.replaced.len(),
+            function: None,
+        };
+        let outer = std::mem::replace(&mut self.scope, scope);
         let mut parameters = vec![];
-        let mut defaults = vec![];
-        let mut bindings = Bindings::default();
-        let mut default_seen = false;
+        let children = self.children.len();
+        // The body comes before the defaults.
+        self.children.push(0);
         while self.kind() != Some(Kind::CloseParen) {
-            let name = self.consume(Kind::Identifier)?.text();
-            parameters.push(name.clone());
-            bindings.vars.insert(name.clone());
-            self.variables.insert(name);
+            let name = self.identifier(None)?;
+            parameters.push(name);
+            self.assign(name);
+            self.variable(name);
             self.variable_annotation()?;
             self.linebreaks();
             if self.kind() == Some(Kind::Assign) {
-                self.consume(Kind::Assign)?;
+                self.tokens.advance();
                 self.linebreaks();
-                defaults.push(self.expression(0, true, Kind::NoToken, false)?);
-                default_seen = true;
-            } else if default_seen {
+                let default = self.expression(0, true, Kind::NoToken, false)?;
+                self.children.push(default);
+            } else if self.children.len() > children + 1 {
                 return Err(self.span_error(
                     "error_missing_default_parameter",
                     token.start as i32,
@@ -100,39 +229,50 @@ impl<'a> Parser<'a> {
             if self.kind() != Some(Kind::Comma) {
                 break;
             }
-            self.consume(Kind::Comma)?;
+            self.tokens.advance();
             self.linebreaks();
         }
         self.consume(Kind::CloseParen)?;
         if self.kind() == Some(Kind::Arrow) {
-            self.consume(Kind::Arrow)?;
+            self.tokens.advance();
             self.type_expression(false)?;
         }
         let colon = self.colon()?;
-        let function = self.node(
-            Form::Function {
-                name: name.clone(),
-                parameters,
-                locals: BTreeSet::new(),
-            },
+        let number = self.program.functions.len() as u32;
+        let node = self.node(
+            Form::Function(number),
             token.start as i32,
             colon.end() as i32,
-            vec![],
+            Children::None,
         );
-        if global {
-            self.functions.insert(name.clone(), function);
+        self.scope.function = Some(number);
+        if let Some(outer) = outer.function {
+            self.program.functions[outer as usize].nests = true;
         }
-        let body = self.block(indentation, &mut bindings, false, true)?;
-        self.nodes[function].children = std::iter::once(body)
-            .chain(defaults)
-            .collect::<Vec<_>>()
-            .into();
-        if let Form::Function { locals, .. } = &mut self.nodes[function].form {
-            *locals = bindings.vars.into_iter().collect();
+        self.program.functions.push(Function {
+            node,
+            name,
+            parameters: parameters.into(),
+            locals: Box::default(),
+            parent: outer.function,
+            nests: false,
+            imports: false,
+            global,
+        });
+        self.children[children] = self.block(indentation, false, true)?;
+        self.program.nodes[node].children = self.children_from(children);
+        let words = &self.dictionary.words;
+        let locals = &mut self.assigned[self.scope.assigned..];
+        locals.sort_unstable_by(|a, b| words[*a].cmp(&words[*b]));
+        self.program.functions[number as usize].locals = Box::from(&*locals);
+        self.assigned.truncate(self.scope.assigned);
+        for (name, uses) in self.replaced.drain(self.scope.replaced..).rev() {
+            self.uses[name.index()] = uses;
         }
-        Ok(self.at_token(Form::Definition { name, is_static }, &token, [function]))
+        self.scope = outer;
+        Ok(self.at_token(Form::Definition { name, is_static }, &token, [node]))
     }
-    fn flow(&mut self, indentation: i32, bindings: &mut Bindings, is_elif: bool) -> Result<Id> {
+    fn flow(&mut self, indentation: i32, is_elif: bool) -> Result<Id> {
         let token = self.take(
             Some(if is_elif {
                 Kind::Elif
@@ -146,8 +286,10 @@ impl<'a> Parser<'a> {
         let form = match token.kind {
             Kind::While => Form::While,
             Kind::For => {
+                let nodes = self.program.nodes.len();
                 let pattern = self.tuple(false, Kind::In, None, false)?;
-                self.pattern(pattern, bindings)?;
+                self.apart += self.program.nodes.len() - nodes;
+                self.pattern(pattern)?;
                 self.take(Some(Kind::In), Some("error_invalid_for_syntax"), false)?;
                 Form::For { pattern }
             }
@@ -158,21 +300,27 @@ impl<'a> Parser<'a> {
             return Err(self.error("error_unexpected_assign"));
         }
         self.colon()?;
-        let body = self.block(indentation, bindings, false, false)?;
-        let mut children = vec![condition, body];
+        let body = self.block(indentation, false, false)?;
+        let mut otherwise = None;
         if conditional && self.look() == Some(Kind::Else) && self.indentation()? == indentation {
             self.take(Some(Kind::Newline), Some("error_new_line_expected"), false)?;
             self.consume(Kind::Else)?;
             self.colon()?;
-            children.push(self.block(indentation, bindings, false, false)?);
+            otherwise = Some(self.block(indentation, false, false)?);
         } else if conditional
             && self.look() == Some(Kind::Elif)
             && self.indentation()? == indentation
         {
             self.take(Some(Kind::Newline), Some("error_new_line_expected"), false)?;
-            children.push(self.flow(indentation, bindings, true)?);
+            otherwise = Some(self.flow(indentation, true)?);
         }
-        Ok(self.at_token(form, &token, children))
+        let children = match otherwise {
+            None => Children::from([condition, body]),
+            Some(otherwise) => Children::Many(Box::new([condition, body, otherwise])),
+        };
+        let id = self.at_token(form, &token, children);
+        self.inspect(id);
+        Ok(id)
     }
     fn tuple(
         &mut self,
@@ -181,33 +329,32 @@ impl<'a> Parser<'a> {
         first: Option<Id>,
         leftmost: bool,
     ) -> Result<Id> {
-        if first.is_none() && self.kind() == Some(end) {
-            let sequence = self.sequence_node(vec![]);
-            return Ok(self.node(Form::Tuple, self.start(), self.start(), [sequence]));
+        let children = self.children.len();
+        if first.is_some() || self.kind() != Some(end) {
+            let first = match first {
+                Some(first) => first,
+                None => self.expression(0, linebreaks, end, leftmost)?,
+            };
+            if self.kind() != Some(Kind::Comma) {
+                return Ok(first);
+            }
+            self.tokens.advance();
+            self.children.push(first);
+            self.items(end, false, linebreaks)?;
         }
-        let first = if let Some(first) = first {
-            first
-        } else {
-            self.expression(0, linebreaks, end, leftmost)?
-        };
-        if self.kind() != Some(Kind::Comma) {
-            return Ok(first);
-        }
-        self.consume(Kind::Comma)?;
-        let (sequence, _) = self.sequence(end, false, linebreaks)?;
-        let rest = &self.nodes[sequence].children;
-        let all: Vec<_> = std::iter::once(first).chain(rest.iter().copied()).collect();
-        self.nodes[sequence].children = all.into();
+        let sequence = self.sequence_node(children);
         Ok(self.node(Form::Tuple, self.start(), self.start(), [sequence]))
     }
-    fn sequence(&mut self, end: Kind, allow_pairs: bool, linebreaks: bool) -> Result<(Id, bool)> {
+    /// Expressions up to `end` as children of a node to come, and whether
+    /// they were pairs.
+    fn items(&mut self, end: Kind, allow_pairs: bool, linebreaks: bool) -> Result<bool> {
         let mut pairs = true;
-        let mut children = vec![];
+        let mut first = true;
         if linebreaks {
             self.linebreaks();
         }
         if self.kind() != Some(end)
-            && (linebreaks || (self.current().is_some() && self.kind() != Some(Kind::Newline)))
+            && (linebreaks || self.kind().is_some_and(|kind| kind != Kind::Newline))
         {
             loop {
                 let item = self.expression(0, linebreaks, end, false)?;
@@ -218,32 +365,32 @@ impl<'a> Parser<'a> {
                     if !pairs || !allow_pairs {
                         return Err(self.error("error_invalid_expression"));
                     }
-                    self.take(Some(Kind::Colon), Some("error_wrong_dict_literal"), false)?;
+                    self.tokens.advance();
                     if linebreaks {
                         self.linebreaks();
                     }
-                    children.push(item);
-                    children.push(self.expression(0, linebreaks, end, false)?);
+                    let value = self.expression(0, linebreaks, end, false)?;
+                    self.children.extend([item, value]);
                 } else {
-                    if pairs && !children.is_empty() {
+                    if pairs && !first {
                         return Err(self.error("error_invalid_expression"));
                     }
-                    children.push(item);
+                    self.children.push(item);
                     pairs = false;
                 }
+                first = false;
                 if linebreaks {
                     self.linebreaks();
                 }
                 let comma = self.kind() == Some(Kind::Comma);
                 if comma {
-                    self.consume(Kind::Comma)?;
+                    self.tokens.advance();
                     if linebreaks {
                         self.linebreaks();
                     }
                 }
                 if self.kind() == Some(end)
-                    || (!linebreaks
-                        && (self.current().is_none() || self.kind() == Some(Kind::Newline)))
+                    || (!linebreaks && self.kind().is_none_or(|kind| kind == Kind::Newline))
                 {
                     break;
                 }
@@ -256,7 +403,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
-        Ok((self.sequence_node(children), pairs))
+        Ok(pairs)
     }
     fn variable_annotation(&mut self) -> Result<()> {
         if self.kind() == Some(Kind::Colon)
@@ -302,24 +449,12 @@ impl<'a> Parser<'a> {
         self.consume(Kind::CloseBracket)?;
         Ok(())
     }
-    /// The operators of a precedence, except the unary ones.
-    fn precedence(kind: Kind) -> Option<usize> {
-        Some(match kind {
-            Kind::Or => 0,
-            Kind::And => 1,
-            Kind::Compare | Kind::In => 3,
-            Kind::Add => 4,
-            Kind::Multiply => 5,
-            Kind::Exponent => 7,
-            _ => return None,
-        })
-    }
     /// Parses operators from `lowest` up: `or`, `and`, `not`, comparisons,
     /// sums, products, signs, powers, and then calls and the like. Where `in`
     /// is excluded, no comparison is part of the expression.
     fn expression(
         &mut self,
-        lowest: usize,
+        lowest: u8,
         linebreaks: bool,
         exclude: Kind,
         leftmost: bool,
@@ -349,7 +484,7 @@ impl<'a> Parser<'a> {
             // Operators above the last one belong to its right operand.
             let Some(found) = self
                 .kind()
-                .and_then(Self::precedence)
+                .map(|kind| PRECEDENCE[kind as usize])
                 .filter(|found| (lowest..=level).contains(found))
                 .filter(|found| *found != 3 || exclude != Kind::In)
             else {
@@ -357,19 +492,25 @@ impl<'a> Parser<'a> {
             };
             level = found;
             if level == 3 {
-                let mut operands = vec![left];
-                let mut operators = vec![];
+                let operands = self.children.len();
+                let operators = self.operators.len();
+                self.children.push(left);
                 while matches!(self.kind(), Some(Kind::Compare | Kind::In)) {
                     let token = self.take(None, None, false)?;
-                    operators.push(token.op());
-                    operands.push(self.expression(4, linebreaks, exclude, false)?);
+                    self.operators.push(token.op());
+                    let operand = self.expression(4, linebreaks, exclude, false)?;
+                    self.children.push(operand);
                 }
-                left = self.node(
-                    Form::Comparison(operators),
-                    self.nodes[left].start,
-                    self.end(),
-                    operands,
-                );
+                let all = &mut self.program.operators;
+                let first = all.len() as u32;
+                all.extend(self.operators.drain(operators..));
+                let form = Form::Comparison(Operators {
+                    first,
+                    count: all.len() as u32 - first,
+                });
+                let children = self.children_from(operands);
+                left = self.node(form, self.program.nodes[left].start, self.end(), children);
+                self.inspect(left);
                 level = 2;
                 continue;
             }
@@ -383,6 +524,9 @@ impl<'a> Parser<'a> {
                 &token,
                 [left, right],
             );
+            if token.kind == Kind::Or {
+                self.inspect(left);
+            }
         }
     }
     fn postfix(&mut self, linebreaks: bool, leftmost: bool) -> Result<Id> {
@@ -394,15 +538,19 @@ impl<'a> Parser<'a> {
             match self.kind() {
                 Some(Kind::OpenBracket) => {
                     let token = self.consume(Kind::OpenBracket)?;
-                    let mut indices = vec![self.slice_index(false)?];
+                    let indices = self.children.len();
+                    let index = self.slice_index(false)?;
+                    self.children.push(index);
                     if self.kind() == Some(Kind::Colon) {
-                        self.consume(Kind::Colon)?;
-                        indices.push(self.slice_index(true)?);
+                        self.tokens.advance();
+                        let index = self.slice_index(true)?;
+                        self.children.push(index);
                         if self.kind() == Some(Kind::Colon) {
-                            self.consume(Kind::Colon)?;
+                            self.tokens.advance();
                             self.linebreaks();
                             if self.kind() != Some(Kind::CloseBracket) {
-                                indices.push(self.expression(0, true, Kind::NoToken, false)?);
+                                let index = self.expression(0, true, Kind::NoToken, false)?;
+                                self.children.push(index);
                             }
                         }
                     }
@@ -411,7 +559,7 @@ impl<'a> Parser<'a> {
                     let sequence = self.sequence_node(indices);
                     left = self.at_token(
                         Form::Binary {
-                            op: Op::Borrowed("[]"),
+                            op: Op::INDEX,
                             category: Kind::OpenParen,
                         },
                         &token,
@@ -420,39 +568,33 @@ impl<'a> Parser<'a> {
                 }
                 Some(Kind::OpenParen) => {
                     let token = self.consume(Kind::OpenParen)?;
-                    let (arguments, _) = self.sequence(Kind::CloseParen, false, true)?;
+                    let children = self.children.len();
+                    self.items(Kind::CloseParen, false, true)?;
+                    let arguments = self.sequence_node(children);
                     self.consume(Kind::CloseParen)?;
                     left = self.at_token(Form::Call, &token, [left, arguments]);
                 }
                 Some(Kind::Dot) => {
                     let token = self.consume(Kind::Dot)?;
                     let name = self.consume(Kind::Identifier)?;
-                    if let Form::Literal(Literal::Bag(bag)) = &self.nodes[left].form {
-                        let key = crate::case::lower(&name.text(), crate::case::Culture::Invariant);
-                        let value = self
-                            .environment
-                            .members
-                            .get(bag)
-                            .and_then(|members| members.get(&key))
-                            .cloned()
-                            .ok_or_else(|| {
-                                self.span_error(
-                                    "error_invalid_const",
-                                    self.nodes[left].start,
-                                    self.nodes[left].end,
-                                )
-                            })?;
-                        left = self.node(
-                            Form::Literal(value),
-                            self.nodes[left].start,
-                            name.end() as i32,
-                            vec![],
-                        );
+                    if let Form::Literal(Literal::Bag(bag)) = self.program.nodes[left].form {
+                        let member = self.member(bag, &name).ok_or_else(|| {
+                            self.span_error(
+                                "error_invalid_const",
+                                self.program.nodes[left].start,
+                                self.program.nodes[left].end,
+                            )
+                        })?;
+                        // The bag itself is not part of the tree.
+                        let node = &mut self.program.nodes[left];
+                        node.form = Form::Literal(Literal::Resource { bag, name: member });
+                        node.end = name.end() as i32;
                     } else {
-                        let right = self.at_token(Form::Name(name.text()), &name, vec![]);
+                        let form = Form::Name(self.word(&name));
+                        let right = self.at_token(form, &name, Children::None);
                         left = self.at_token(
                             Form::Binary {
-                                op: Op::Borrowed("."),
+                                op: Op::DOT,
                                 category: Kind::Dot,
                             },
                             &token,
@@ -465,6 +607,30 @@ impl<'a> Parser<'a> {
         }
         Ok(left)
     }
+    /// The name of a member of a bag, which is in lower case, if it exists.
+    fn member(&mut self, bag: u8, token: &Token) -> Option<Word> {
+        let invariant = crate::case::Culture::Invariant;
+        let lower = |unit: &u16| match *unit {
+            unit @ 0..128 => u16::from((unit as u8).to_ascii_lowercase()),
+            unit => crate::case::lower_unit(unit, invariant),
+        };
+        self.lowered.clear();
+        self.lowered.extend(token.value.iter().map(lower));
+        let word = self.dictionary.word(&self.lowered);
+        let known = entry(&mut self.members, word);
+        if *known & 1 << bag == 0 {
+            if let Some(environment) = self.environment {
+                let name = &self.dictionary.words[word];
+                if !environment.members[usize::from(bag)].contains(name) {
+                    return None;
+                }
+            } else {
+                self.resources.push((bag, word));
+            }
+            *known |= 1 << bag;
+        }
+        Some(word)
+    }
     fn slice_index(&mut self, last: bool) -> Result<Id> {
         self.linebreaks();
         let id = if self.kind() == Some(Kind::Colon)
@@ -474,7 +640,7 @@ impl<'a> Parser<'a> {
                 Form::Literal(Literal::None),
                 self.start(),
                 self.start(),
-                vec![],
+                Children::None,
             )
         } else {
             let first = self.expression(0, true, Kind::NoToken, false)?;
@@ -490,45 +656,37 @@ impl<'a> Parser<'a> {
     fn atom(&mut self, annotated: bool) -> Result<Id> {
         match self.kind() {
             Some(Kind::OpenParen) => {
-                self.consume(Kind::OpenParen)?;
+                self.tokens.advance();
                 let value = self.tuple(true, Kind::CloseParen, None, false)?;
                 self.linebreaks();
                 self.consume(Kind::CloseParen)?;
                 Ok(self.node(
                     Form::Bracket,
-                    self.nodes[value].start,
-                    self.nodes[value].end,
+                    self.program.nodes[value].start,
+                    self.program.nodes[value].end,
                     [value],
                 ))
             }
             Some(Kind::OpenBracket | Kind::OpenBrace) => {
                 let token = self.take(None, None, false)?;
                 let brace = token.kind == Kind::OpenBrace;
-                let (sequence, pairs) = self.sequence(
-                    if brace {
-                        Kind::CloseBrace
-                    } else {
-                        Kind::CloseBracket
-                    },
-                    brace,
-                    true,
-                )?;
-                self.consume(if brace {
+                let end = if brace {
                     Kind::CloseBrace
                 } else {
                     Kind::CloseBracket
-                })?;
-                Ok(self.at_token(
-                    if !brace {
-                        Form::List
-                    } else if pairs {
-                        Form::Dict
-                    } else {
-                        Form::Set
-                    },
-                    &token,
-                    [sequence],
-                ))
+                };
+                let children = self.children.len();
+                let pairs = self.items(end, brace, true)?;
+                let sequence = self.sequence_node(children);
+                self.consume(end)?;
+                let form = if !brace {
+                    Form::List
+                } else if pairs {
+                    Form::Dict
+                } else {
+                    Form::Set
+                };
+                Ok(self.at_token(form, &token, [sequence]))
             }
             Some(Kind::Number) => {
                 let token = self.consume(Kind::Number)?;
@@ -540,190 +698,242 @@ impl<'a> Parser<'a> {
                         .iter()
                         .fold(0, |value: i64, unit| value * 10 + i64::from(unit - 48));
                     let form = Form::Literal(Literal::Number(value as f64));
-                    return Ok(self.at_token(form, &token, vec![]));
+                    return Ok(self.at_token(form, &token, Children::None));
                 }
                 let text = token.text();
-                if !text
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
-                {
-                    return Err(self.span_error(
-                        "error_invalid_number_format",
-                        token.start as i32,
-                        token.end() as i32,
-                    ));
-                }
-                let value = crate::decimal::parse_literal(&text).ok_or_else(|| {
-                    self.span_error(
-                        "error_invalid_number_format",
-                        token.start as i32,
-                        token.end() as i32,
-                    )
-                })?;
-                Ok(self.at_token(Form::Literal(Literal::Number(value)), &token, vec![]))
+                let digits = |byte: u8| byte.is_ascii_digit() || byte == b'.';
+                let value = Some(&text)
+                    .filter(|text| text.bytes().all(digits))
+                    .and_then(|text| crate::decimal::parse_literal(text))
+                    .ok_or_else(|| {
+                        self.span_error(
+                            "error_invalid_number_format",
+                            token.start as i32,
+                            token.end() as i32,
+                        )
+                    })?;
+                let form = Form::Literal(Literal::Number(value));
+                Ok(self.at_token(form, &token, Children::None))
             }
             Some(Kind::String) => {
                 let token = self.consume(Kind::String)?;
-                let value = token.value[1..token.value.len() - 1].to_vec();
-                Ok(self.at_token(Form::Literal(Literal::Text(value)), &token, vec![]))
+                let text = self.program.texts.len() as u32;
+                let value = &token.value[1..token.value.len() - 1];
+                self.program.texts.push(value.to_vec());
+                let form = Form::Literal(Literal::Text(text));
+                Ok(self.at_token(form, &token, Children::None))
             }
             Some(Kind::Identifier) => {
                 let token = self.consume(Kind::Identifier)?;
                 if annotated {
                     self.variable_annotation()?;
                 }
-                let name = token.text();
-                let form = ast::constant(&name).map_or_else(|| Form::Name(name), Form::Literal);
-                Ok(self.at_token(form, &token, vec![]))
+                let name = self.word(&token);
+                let form = name.constant().map_or(Form::Name(name), Form::Literal);
+                Ok(self.at_token(form, &token, Children::None))
             }
             _ => Err(self.error("error_invalid_expression")),
         }
     }
 }
 
-pub fn parse(code: &[u16], environment: &Environment) -> Result<Program> {
-    parse_registered(code, environment).0
+/// Between `or` and powers, by the kind of an operator, except unary ones.
+const PRECEDENCE: [u8; Kind::Unknown as usize + 1] = {
+    let mut levels = [u8::MAX; Kind::Unknown as usize + 1];
+    levels[Kind::Or as usize] = 0;
+    levels[Kind::And as usize] = 1;
+    levels[Kind::Compare as usize] = 3;
+    levels[Kind::In as usize] = 3;
+    levels[Kind::Add as usize] = 4;
+    levels[Kind::Multiply as usize] = 5;
+    levels[Kind::Exponent as usize] = 7;
+    levels
+};
+
+/// A name's value in a table by name.
+#[inline]
+fn entry<T: Clone + Default>(table: &mut Vec<T>, word: Word) -> &mut T {
+    if table.len() <= word.index() {
+        table.resize((word.index() + 1).next_power_of_two(), T::default());
+    }
+    &mut table[word.index()]
+}
+
+/// Parses code whose environment may not be known yet.
+fn parse_with(
+    code: &[u16],
+    environment: Option<&Environment>,
+) -> (std::result::Result<(), Error>, Program, Vec<(u8, Word)>) {
+    let code = lexer::normalize(code);
+    let mut parser = Parser {
+        tokens: Tokens::new(&code),
+        program: Program {
+            // More than most programs need; what is not used costs nothing.
+            nodes: Vec::with_capacity(code.len() / 4),
+            ..Program::default()
+        },
+        dictionary: Dictionary::new(),
+        children: vec![],
+        operators: vec![],
+        scope: Scope {
+            serial: 0,
+            assigned: 0,
+            replaced: 0,
+            function: None,
+        },
+        scopes: 0,
+        uses: vec![],
+        replaced: vec![],
+        assigned: vec![],
+        variables: vec![],
+        members: vec![],
+        resources: vec![],
+        apart: 0,
+        environment,
+        lowered: vec![],
+    };
+    let result = parser.module();
+    let Parser {
+        mut program,
+        dictionary,
+        resources,
+        apart,
+        assigned,
+        ..
+    } = parser;
+    program.words = dictionary.words;
+    program.globals = assigned;
+    // Every node but these is in the tree once.
+    program.tree_size = program.nodes.len() - apart;
+    let result = result.map(|root| program.root = root);
+    (result.map_err(|error| *error), program, resources)
+}
+
+pub fn parse(code: &[u16], environment: &Environment) -> std::result::Result<Program, Error> {
+    let (result, program, _) = parse_with(code, Some(environment));
+    result.map(|()| program)
 }
 
 /// Editor workspace registration survives a later syntax error in the same
 /// file. Name-error diagnostics consult it without executing/importing a module.
 pub fn registered_functions(code: &[u16], environment: &Environment) -> BTreeSet<String> {
-    parse_registered(code, environment).1
-}
-fn parse_registered(
-    code: &[u16],
-    environment: &Environment,
-) -> (Result<Program>, BTreeSet<String>) {
-    let code = lexer::normalize(code);
-    let mut parser = Parser {
-        tokens: Tokens::new(&code),
-        // More than most programs need; what is not used costs nothing.
-        nodes: Vec::with_capacity(code.len() / 5),
-        variables: FxHashSet::default(),
-        imports: BTreeSet::new(),
-        functions: BTreeMap::new(),
-        environment,
-    };
-    let mut bindings = Bindings {
-        root: true,
-        ..Bindings::default()
-    };
-    let root = match parser.block(-1, &mut bindings, true, true) {
-        Ok(root) => root,
-        Err(error) => return (Err(error), parser.functions.into_keys().collect()),
-    };
-    if parser.current().is_some() {
-        return (
-            Err(parser.error("error_code_after_block")),
-            parser.functions.into_keys().collect(),
-        );
-    }
-    let names = parser.functions.keys().cloned().collect();
-    let tree_size = tree_size(&parser.nodes, root);
-    (
-        Ok(Program {
-            tree_size,
-            nodes: parser.nodes,
-            root,
-            globals: bindings.vars.into_iter().collect(),
-            variables: parser.variables.into_iter().collect(),
-            wildcard_modules: parser.imports,
-            functions: parser.functions,
-        }),
-        names,
-    )
+    let (_, program, _) = parse_with(code, Some(environment));
+    let functions = program.functions.iter().filter(|function| function.global);
+    functions
+        .map(|function| program.words[function.name].to_owned())
+        .collect()
 }
 
-/// Nodes a walk of `children` from `root` visits, counting repeats.
-fn tree_size(nodes: &[Node], root: Id) -> usize {
-    let mut size = 0;
-    let mut pending = vec![root];
-    while let Some(id) = pending.pop() {
-        size += 1;
-        // ForNode's binding pattern is separate from the native Node.slots.
-        pending.extend_from_slice(&nodes[id].children);
+/// A program parsed before its environment is known.
+pub struct Early {
+    result: std::result::Result<Program, Error>,
+    /// The members of bags in it, up to the error if there is one.
+    resources: Vec<(u8, String)>,
+}
+impl Early {
+    pub fn parse(code: &[u16]) -> Self {
+        let (result, program, resources) = parse_with(code, None);
+        let name = |(bag, word)| (bag, program.words[word].to_owned());
+        Self {
+            resources: resources.into_iter().map(name).collect(),
+            result: result.map(|()| program),
+        }
     }
-    size
+    /// What `parse` gives for this code, the one that was parsed early.
+    pub fn finish(
+        self,
+        code: &[u16],
+        environment: &Environment,
+    ) -> std::result::Result<Program, Error> {
+        let known =
+            |(bag, name): &(u8, String)| environment.members[usize::from(*bag)].contains(name);
+        if self.resources.iter().all(known) {
+            self.result
+        } else {
+            // The first unknown member is an error of its own.
+            parse(code, environment)
+        }
+    }
+}
+
+/// What `validate` reports of this node on its own.
+fn flaw(program: &Program, id: Id) -> Option<Error> {
+    let node = &program.nodes[id];
+    let error = |key: &str, node: &Node| {
+        Some(Error {
+            key: key.into(),
+            start: node.start,
+            end: node.end,
+        })
+    };
+    let child = |index: usize| &program.nodes[node.children[index]];
+    let bag = |node: &Node| match node.form {
+        Form::Literal(Literal::Resource { bag, .. }) => Some(BAGS[usize::from(bag)]),
+        _ => None,
+    };
+    match node.form {
+        Form::Binary { op, .. } if op == "or" => {
+            if matches!(child(0).form, Form::Comparison(_))
+                && matches!(child(1).form, Form::Literal(_))
+            {
+                return error("error_nonsensical_or", node);
+            }
+        }
+        Form::If | Form::While => {
+            let condition = child(0);
+            let key = match bag(condition) {
+                Some("Items") => "error_item_condition",
+                Some("Entities") => "error_entity_condition",
+                Some("Grounds") => "error_ground_condition",
+                Some("Unlocks") => "error_unlock_condition",
+                _ => return None,
+            };
+            return error(key, condition);
+        }
+        Form::Comparison(operators) => {
+            // The original exits on every first-pair path. Later links in
+            // a chained comparison are deliberately not examined here.
+            let op = program.operators(operators).first()?;
+            let (left, right) = (child(0), child(1));
+            let farm =
+                |node| bag(node).filter(|bag| ["Items", "Entities", "Unlocks"].contains(bag));
+            let (bag, other) = farm(left)
+                .map(|bag| (bag, right))
+                .or_else(|| farm(right).map(|bag| (bag, left)))?;
+            if !matches!(&**op, "==" | "!=" | "in" | "not in")
+                || matches!(
+                    other.form,
+                    Form::Literal(Literal::Number(_) | Literal::Bool(_))
+                )
+            {
+                let key = match bag {
+                    "Items" => "error_compared_item_with_number",
+                    "Entities" => "error_compared_entity_with_number",
+                    _ => "error_compared_unlock_with_number",
+                };
+                return error(key, node);
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 /// Additional source checks performed by CodeWindow after Parser.Parse.
-pub fn validate(program: &Program) -> Result<()> {
+pub fn validate(program: &Program) -> std::result::Result<(), Error> {
+    if !program.flawed {
+        return Ok(());
+    }
+    // The first in the order the original visits the nodes. It never visits
+    // the pattern of a `for`.
     let mut pending = vec![(program.root, false)];
     while let Some((id, visited)) = pending.pop() {
-        let node = &program.nodes[id];
         if !visited {
             pending.push((id, true));
-            for child in node.children.iter().rev() {
-                pending.push((*child, false));
-            }
-            continue;
-        }
-        let error = |key: &str, start: i32, end: i32| {
-            Err(Error {
-                key: key.into(),
-                start,
-                end,
-            })
-        };
-        match &node.form {
-            Form::Binary { op, .. } if op == "or" => {
-                if matches!(program.nodes[node.children[0]].form, Form::Comparison(_))
-                    && matches!(program.nodes[node.children[1]].form, Form::Literal(_))
-                {
-                    return error("error_nonsensical_or", node.start, node.end);
-                }
-            }
-            Form::If | Form::While => {
-                let condition = &program.nodes[node.children[0]];
-                if let Form::Literal(Literal::Resource { bag, .. }) = &condition.form {
-                    let key = match bag.as_str() {
-                        "Items" => Some("error_item_condition"),
-                        "Entities" => Some("error_entity_condition"),
-                        "Grounds" => Some("error_ground_condition"),
-                        "Unlocks" => Some("error_unlock_condition"),
-                        _ => None,
-                    };
-                    if let Some(key) = key {
-                        return error(key, condition.start, condition.end);
-                    }
-                }
-            }
-            Form::Comparison(operators) => {
-                // The original exits on every first-pair path. Later links in
-                // a chained comparison are deliberately not examined here.
-                if let Some(op) = operators.first() {
-                    let left = &program.nodes[node.children[0]];
-                    let right = &program.nodes[node.children[1]];
-                    let farm = |node: &Node| match &node.form {
-                        Form::Literal(Literal::Resource { bag, .. })
-                            if matches!(bag.as_str(), "Items" | "Entities" | "Unlocks") =>
-                        {
-                            Some(bag.clone())
-                        }
-                        _ => None,
-                    };
-                    let pair = if let Some(bag) = farm(left) {
-                        Some((bag, right))
-                    } else {
-                        farm(right).map(|bag| (bag, left))
-                    };
-                    if let Some((bag, other)) = pair
-                        && (!matches!(&**op, "==" | "!=" | "in" | "not in")
-                            || matches!(
-                                other.form,
-                                Form::Literal(Literal::Number(_) | Literal::Bool(_))
-                            ))
-                    {
-                        let key = match bag.as_str() {
-                            "Items" => "error_compared_item_with_number",
-                            "Entities" => "error_compared_entity_with_number",
-                            _ => "error_compared_unlock_with_number",
-                        };
-                        return error(key, node.start, node.end);
-                    }
-                }
-            }
-            _ => (),
+            let children = &program.nodes[id].children;
+            pending.extend(children.iter().rev().map(|child| (*child, false)));
+        } else if let Some(error) = flaw(program, id) {
+            return Err(error);
         }
     }
     Ok(())
@@ -747,20 +957,19 @@ impl<'a> Parser<'a> {
         self.current()
             .map_or(self.tokens.last_index as i32, |t| t.end() as i32)
     }
-    fn error(&self, key: &str) -> Error {
-        Error {
-            key: key.into(),
-            start: self.start(),
-            end: self.end(),
-        }
+    #[cold]
+    fn error(&self, key: &str) -> Box<Error> {
+        self.span_error(key, self.start(), self.end())
     }
-    fn span_error(&self, key: &str, start: i32, end: i32) -> Error {
-        Error {
+    #[cold]
+    fn span_error(&self, key: &str, start: i32, end: i32) -> Box<Error> {
+        Box::new(Error {
             key: key.into(),
             start,
             end,
-        }
+        })
     }
+    /// Consumes a token of this kind, if one is expected.
     fn take(&mut self, expected: Option<Kind>, key: Option<&str>, back: bool) -> Result<Token<'a>> {
         let Some(token) = self.current() else {
             return Err(self.error(key.unwrap_or("error_unexpected_token")));
@@ -783,8 +992,8 @@ impl<'a> Parser<'a> {
         self.take(Some(kind), None, false)
     }
     fn node(&mut self, form: Form, start: i32, end: i32, children: impl Into<Children>) -> Id {
-        let id = self.nodes.len();
-        self.nodes.push(Node {
+        let id = self.program.nodes.len();
+        self.program.nodes.push(Node {
             form,
             start,
             end,
@@ -795,8 +1004,22 @@ impl<'a> Parser<'a> {
     fn at_token(&mut self, form: Form, token: &Token, children: impl Into<Children>) -> Id {
         self.node(form, token.start as i32, token.end() as i32, children)
     }
-    fn sequence_node(&mut self, children: Vec<Id>) -> Id {
+    /// The children being parsed from number `first` on.
+    fn children_from(&mut self, first: usize) -> Children {
+        let children = Children::from(&self.children[first..]);
+        self.children.truncate(first);
+        children
+    }
+    fn sequence_node(&mut self, first: usize) -> Id {
+        let children = self.children_from(first);
         self.node(Form::Sequence, 0, 0, children)
+    }
+    fn word(&mut self, token: &Token) -> Word {
+        self.dictionary.word(token.value)
+    }
+    /// Notes whether `validate` has something to report of a new node.
+    fn inspect(&mut self, id: Id) {
+        self.program.flawed = self.program.flawed || flaw(&self.program, id).is_some();
     }
     fn linebreaks(&mut self) {
         while self.kind() == Some(Kind::Newline) {
@@ -811,8 +1034,9 @@ impl<'a> Parser<'a> {
             self.tokens.advance();
         }
         let token = self.current().expect("newline exists");
-        let spaces = token.value.iter().filter(|unit| **unit == 32).count();
         let tabs = token.value.iter().filter(|unit| **unit == 9).count();
+        // Nothing else follows a line break in its token.
+        let spaces = token.value.len() - 1 - tabs;
         if spaces > 0 && tabs > 0 {
             return Err(self.span_error("error_mixed_indentation", self.start() + 1, self.end()));
         }
@@ -824,15 +1048,17 @@ impl<'a> Parser<'a> {
         }
         self.consume(Kind::Colon)
     }
-    fn block(
-        &mut self,
-        previous: i32,
-        bindings: &mut Bindings,
-        global: bool,
-        is_static: bool,
-    ) -> Result<Id> {
+    /// The whole code.
+    fn module(&mut self) -> Result<Id> {
+        let root = self.block(-1, true, true)?;
+        if self.current().is_some() {
+            return Err(self.error("error_code_after_block"));
+        }
+        Ok(root)
+    }
+    fn block(&mut self, previous: i32, global: bool, is_static: bool) -> Result<Id> {
         if global && self.current().is_none() {
-            return Ok(self.sequence_node(vec![]));
+            return Ok(self.sequence_node(self.children.len()));
         }
         if self.kind() != Some(Kind::Newline) {
             return Err(self.error("error_no_statements"));
@@ -843,11 +1069,12 @@ impl<'a> Parser<'a> {
         if indentation <= previous {
             return Err(self.span_error("error_not_enough_indentation", start, end));
         }
-        let mut children = vec![];
+        let children = self.children.len();
         let mut next_indent = indentation;
         while next_indent == indentation {
             self.consume(Kind::Newline)?;
-            children.push(self.statement(indentation, bindings, global, is_static)?);
+            let statement = self.statement(indentation, global, is_static)?;
+            self.children.push(statement);
             if self.kind() != Some(Kind::Newline) {
                 break;
             }
@@ -860,25 +1087,19 @@ impl<'a> Parser<'a> {
                 self.end(),
             ));
         }
-        if !global && children.is_empty() {
+        if !global && self.children.len() == children {
             return Err(self.span_error("error_no_statements", self.start() + 1, self.end()));
         }
         Ok(self.sequence_node(children))
     }
-    fn statement(
-        &mut self,
-        indentation: i32,
-        bindings: &mut Bindings,
-        global: bool,
-        is_static: bool,
-    ) -> Result<Id> {
+    fn statement(&mut self, indentation: i32, global: bool, is_static: bool) -> Result<Id> {
         match self.kind() {
             Some(Kind::Def) => {
                 let definition = self.function(indentation, global, is_static)?;
-                let Form::Definition { name, .. } = self.nodes[definition].form.clone() else {
+                let Form::Definition { name, .. } = self.program.nodes[definition].form else {
                     unreachable!()
                 };
-                self.bind(&name, bindings);
+                self.bind(name);
                 Ok(definition)
             }
             Some(Kind::Pass | Kind::Break | Kind::Continue | Kind::Return) => {
@@ -889,51 +1110,44 @@ impl<'a> Parser<'a> {
                     Kind::Continue => Form::Continue,
                     _ => Form::Return,
                 };
-                let mut children = vec![];
-                if token.kind == Kind::Return
-                    && self.current().is_some()
-                    && self.kind() != Some(Kind::Newline)
+                let children = if token.kind == Kind::Return
+                    && self.kind().is_some_and(|kind| kind != Kind::Newline)
                 {
-                    children.push(self.tuple(false, Kind::CloseParen, None, false)?);
-                }
+                    Children::One(self.tuple(false, Kind::CloseParen, None, false)?)
+                } else {
+                    Children::None
+                };
                 Ok(self.at_token(form, &token, children))
             }
             Some(Kind::Global) => {
-                self.consume(Kind::Global)?;
+                self.tokens.advance();
                 let token = self.consume(Kind::Identifier)?;
                 self.variable_annotation()?;
-                let name = token.text();
-                if bindings.vars.contains(&name) {
+                let name = self.word(&token);
+                if self.used(name) & ASSIGNED != 0 {
                     return Err(self.span_error(
                         "error_assign_before_global",
                         token.start as i32,
                         token.end() as i32,
                     ));
                 }
-                bindings.globals.insert(name.clone());
-                if bindings.root {
-                    bindings.vars.insert(name);
+                *self.usage(name) |= GLOBAL;
+                if self.scope.serial == 0 {
+                    self.assign(name);
                 }
-                Ok(self.at_token(Form::Global, &token, vec![]))
+                Ok(self.at_token(Form::Global, &token, Children::None))
             }
             Some(Kind::Import) => {
                 let token = self.consume(Kind::Import)?;
                 let modules = self.identifiers(Some("error_invalid_import"))?;
-                for name in &modules {
-                    self.bind(name, bindings);
-                }
-                Ok(self.node(
-                    Form::Import {
-                        modules,
-                        unpack: false,
-                        unpack_all: false,
-                        variables: vec![],
-                        is_static,
-                    },
-                    token.start as i32,
-                    self.start() - 1,
-                    vec![],
-                ))
+                Ok(self.import(&modules, &token, |modules| Import {
+                    modules,
+                    unpack: false,
+                    unpack_all: false,
+                    variables: vec![],
+                    is_static,
+                    bound: Box::default(),
+                }))
             }
             Some(Kind::From) => {
                 let token = self.consume(Kind::From)?;
@@ -946,86 +1160,128 @@ impl<'a> Parser<'a> {
                         return Err(self.error("error_wildcard_imports_not_allowed_in_function"));
                     }
                     self.consume(Kind::Multiply)?;
-                    self.imports.insert(module.clone());
-                    return Ok(self.node(
-                        Form::Import {
-                            modules: vec![module],
-                            unpack: true,
-                            unpack_all: true,
-                            variables: vec![],
-                            is_static,
-                        },
-                        token.start as i32,
-                        self.start(),
-                        vec![],
-                    ));
-                }
-                let variables = self.identifiers(None)?;
-                for name in &variables {
-                    self.bind(name, bindings);
-                }
-                Ok(self.node(
-                    Form::Import {
+                    self.program.wildcard_modules.insert(module.clone());
+                    return Ok(self.import(&[], &token, |variables| Import {
                         modules: vec![module],
                         unpack: true,
-                        unpack_all: false,
+                        unpack_all: true,
                         variables,
                         is_static,
-                    },
-                    token.start as i32,
-                    self.start(),
-                    vec![],
-                ))
+                        bound: Box::default(),
+                    }));
+                }
+                let variables = self.identifiers(None)?;
+                Ok(self.import(&variables, &token, |variables| Import {
+                    modules: vec![module],
+                    unpack: true,
+                    unpack_all: false,
+                    variables,
+                    is_static,
+                    bound: Box::default(),
+                }))
             }
-            Some(Kind::While | Kind::For | Kind::If) => self.flow(indentation, bindings, false),
+            Some(Kind::While | Kind::For | Kind::If) => self.flow(indentation, false),
             _ => {
                 let left = self.tuple(false, Kind::Assign, None, true)?;
                 if self.kind() == Some(Kind::Assign) {
                     let token = self.consume(Kind::Assign)?;
                     let right = self.tuple(false, Kind::CloseParen, None, false)?;
-                    self.pattern(left, bindings)?;
+                    self.pattern(left)?;
                     return Ok(self.at_token(Form::Assignment(token.op()), &token, [left, right]));
                 }
-                if let Form::Name(name) = &self.nodes[left].form
-                    && ast::BUILTINS.contains(&name.as_str())
+                let node = &self.program.nodes[left];
+                if let Form::Name(name) = node.form
+                    && name.builtin().is_some()
                 {
-                    let node = &self.nodes[left];
                     return Err(self.span_error("error_not_a_statement2", node.start, node.end));
                 }
                 Ok(left)
             }
         }
     }
-    fn bind(&mut self, name: &str, bindings: &mut Bindings) {
-        let add = |names: &mut FxHashSet<String>| {
-            if !names.contains(name) {
-                names.insert(name.into());
-            }
+    /// The node of an import statement that binds these names.
+    fn import(
+        &mut self,
+        bound: &[Word],
+        token: &Token,
+        import: impl FnOnce(Vec<String>) -> Import,
+    ) -> Id {
+        for name in bound {
+            self.bind(*name);
+        }
+        if let Some(function) = self.scope.function {
+            self.program.functions[function as usize].imports = true;
+        }
+        let names = bound.iter().map(|name| self.dictionary.words[*name].into());
+        let import = Import {
+            bound: bound.into(),
+            ..import(names.collect())
         };
-        if !bindings.globals.contains(name) {
-            add(&mut bindings.vars);
-            if bindings.root {
-                add(&mut bindings.globals);
+        // The position after `import` differs from that after `from`.
+        let end = self.start() - i32::from(!import.unpack);
+        self.program.imports.push(import);
+        self.node(
+            Form::Import(self.program.imports.len() as u32 - 1),
+            token.start as i32,
+            end,
+            Children::None,
+        )
+    }
+    /// What the current scope did with a name so far.
+    fn used(&self, name: Word) -> u32 {
+        match self.uses.get(name.index()) {
+            Some(uses) if uses / 4 == self.scope.serial => uses % 4,
+            _ => 0,
+        }
+    }
+    fn usage(&mut self, name: Word) -> &mut u32 {
+        let serial = self.scope.serial;
+        let uses = entry(&mut self.uses, name);
+        if *uses / 4 != serial {
+            self.replaced.push((name, *uses));
+            *uses = serial * 4;
+        }
+        uses
+    }
+    /// The current scope has a variable of this name.
+    fn assign(&mut self, name: Word) {
+        let uses = self.usage(name);
+        if *uses & ASSIGNED == 0 {
+            *uses |= ASSIGNED;
+            self.assigned.push(name);
+        }
+    }
+    fn variable(&mut self, name: Word) {
+        let known = entry(&mut self.variables, name);
+        if !*known {
+            *known = true;
+            self.program.variables.push(name);
+        }
+    }
+    fn bind(&mut self, name: Word) {
+        if self.used(name) & GLOBAL == 0 {
+            self.assign(name);
+            if self.scope.serial == 0 {
+                *self.usage(name) |= GLOBAL;
             }
         }
-        add(&mut self.variables);
+        self.variable(name);
     }
-    fn pattern(&mut self, id: Id, bindings: &mut Bindings) -> Result<()> {
-        let node = &self.nodes[id];
-        match &node.form {
-            Form::Name(name) => {
-                let name = name.clone();
-                self.bind(&name, bindings);
-            }
+    fn pattern(&mut self, id: Id) -> Result<()> {
+        let nodes = &self.program.nodes;
+        let node = &nodes[id];
+        match node.form {
+            Form::Name(name) => self.bind(name),
             Form::Tuple | Form::List => {
-                for child in self.nodes[node.children[0]].children.clone().iter() {
-                    self.pattern(*child, bindings)?;
+                let targets = node.children[0];
+                for index in 0..nodes[targets].children.len() {
+                    self.pattern(self.program.nodes[targets].children[index])?;
                 }
             }
-            Form::Bracket => self.pattern(node.children[0], bindings)?,
+            Form::Bracket => self.pattern(node.children[0])?,
             Form::Binary { op, .. }
-                if op == "."
-                    || (op == "[]" && self.nodes[node.children[1]].children.len() == 1) => {}
+                if op == Op::DOT
+                    || (op == Op::INDEX && nodes[node.children[1]].children.len() == 1) => {}
             _ => return Err(self.span_error("error_invalid_assign_expr", node.start, node.end)),
         }
         Ok(())

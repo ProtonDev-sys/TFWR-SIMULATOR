@@ -1,11 +1,14 @@
 use crate::{
-    ast::{Environment, Program},
+    ast::{Environment, Program, Word},
     ast_trace::{self, Record},
     parse::{self, Error},
     verify::Verification,
     verify_lexer::{number, units},
 };
-use std::{collections::BTreeMap, io::BufRead};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::BufRead,
+};
 
 pub fn verify(reader: impl BufRead) -> Result<Verification, String> {
     let mut lines = reader.lines();
@@ -60,18 +63,21 @@ pub fn verify(reader: impl BufRead) -> Result<Verification, String> {
                         .ok_or("program outside case")?
                         .as_ref()
                         .map_err(|e| format!("unexpected parse error {e:?}"))?;
+                    let sorted = |names: &[Word]| -> BTreeSet<String> {
+                        let names = names.iter().map(|name| program.words[*name].to_owned());
+                        names.collect()
+                    };
+                    let defined = program.functions.iter().filter(|function| function.global);
+                    let defined: Vec<_> = defined.map(|function| function.name).collect();
                     for (actual, expected) in [
-                        (
-                            program.globals.iter().cloned().collect::<Vec<_>>(),
-                            *globals,
-                        ),
-                        (program.variables.iter().cloned().collect(), *variables),
-                        (program.wildcard_modules.iter().cloned().collect(), *imports),
-                        (program.functions.keys().cloned().collect(), *functions),
+                        (sorted(&program.globals), *globals),
+                        (sorted(&program.variables), *variables),
+                        (program.wildcard_modules.clone(), *imports),
+                        (sorted(&defined), *functions),
                     ] {
-                        if actual.join("\u{1f}").encode_utf16().collect::<Vec<_>>()
-                            != units(expected)?
-                        {
+                        let actual: Vec<_> = actual.into_iter().collect();
+                        let text = actual.join("\u{1f}");
+                        if text.encode_utf16().collect::<Vec<_>>() != units(expected)? {
                             return Err(format!("binding metadata mismatch: got {actual:?}"));
                         }
                     }

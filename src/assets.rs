@@ -772,26 +772,11 @@ impl Catalogue {
         name.ok_or_else(|| AssetError(format!("unknown resource category={category}, id={id}")))
     }
     pub fn parser_environment(&self) -> crate::ast::Environment {
-        use crate::ast::{Environment, Literal};
+        use crate::ast::{BAGS, Environment};
         let mut environment = Environment::default();
-        for bag in [
-            "Items",
-            "Entities",
-            "Grounds",
-            "Unlocks",
-            "Leaderboards",
-            "Hats",
-        ] {
-            environment.members.insert(bag.into(), BTreeMap::new());
-        }
         let mut add = |bag: &str, name: &str| {
-            environment.members.get_mut(bag).unwrap().insert(
-                name.into(),
-                Literal::Resource {
-                    bag: bag.into(),
-                    name: name.into(),
-                },
-            );
+            let bag = BAGS.iter().position(|known| *known == bag).unwrap();
+            environment.members[bag].insert(name.into());
         };
         for item in &self.items {
             if item.enabled {

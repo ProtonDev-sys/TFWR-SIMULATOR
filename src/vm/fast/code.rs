@@ -20,9 +20,9 @@ use super::super::compile::Operator;
 use super::super::memory::Use;
 use super::super::*;
 use super::fuse;
-use crate::ast::{Form, Id, Literal};
+use crate::ast::{Form, Id, Literal, Word};
 use crate::fxhash::FxHashMap;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
@@ -531,18 +531,12 @@ struct Versions {
     lean: OnceCell<Rc<Unit>>,
     checked: OnceCell<Rc<Unit>>,
 }
-pub(super) struct FunctionCode {
-    pub node: Id,
-    parent: Option<u32>,
-    captures: bool,
-    versions: Versions,
-}
 /// Lowered code of one parsed program, shared by every run that uses it.
 pub(in crate::vm) struct ProgramCode {
-    pub(super) functions: Vec<FunctionCode>,
-    /// Function number by syntax node.
-    numbers: FxHashMap<Id, u32>,
+    /// By function number.
+    functions: Vec<Versions>,
     root: Versions,
+    scratch: RefCell<Scratch>,
     /// Text and bag literals numbered so far.
     lazies: Cell<u32>,
     uses: OnceCell<ModuleUses>,
@@ -558,33 +552,14 @@ pub(super) struct ModuleUses {
 
 impl ProgramCode {
     pub(in crate::vm) fn new(program: &Program) -> Self {
-        let mut functions: Vec<FunctionCode> = vec![];
-        let mut numbers = FxHashMap::default();
-        let mut pending = vec![(program.root, None)];
-        while let Some((id, parent)) = pending.pop() {
-            let node = &program.nodes[id];
-            let mut inner = parent;
-            if let Form::Function { .. } = node.form {
-                let number = functions.len() as u32;
-                if let Some(parent) = parent {
-                    let parent: &mut FunctionCode = &mut functions[parent as usize];
-                    parent.captures = true;
-                }
-                functions.push(FunctionCode {
-                    node: id,
-                    parent,
-                    captures: false,
-                    versions: Versions::default(),
-                });
-                numbers.insert(id, number);
-                inner = Some(number);
-            }
-            pending.extend(node.children.iter().map(|child| (*child, inner)));
-        }
         Self {
-            functions,
-            numbers,
+            functions: program
+                .functions
+                .iter()
+                .map(|_| Versions::default())
+                .collect(),
             root: Versions::default(),
+            scratch: RefCell::default(),
             lazies: Cell::new(0),
             uses: OnceCell::new(),
         }
@@ -593,41 +568,49 @@ impl ProgramCode {
         self.uses.get_or_init(|| {
             let mut functions = vec![BTreeSet::new(); self.functions.len()];
             let mut members = BTreeSet::new();
+            let mut scratch = self.scratch.borrow_mut();
             let mut order = vec![];
             let mut pending = vec![(program.root, None)];
             while let Some((id, function)) = pending.pop() {
                 let node = &program.nodes[id];
                 let mut inner = function;
-                let mut read = |name: &str| {
-                    let mut next = function;
-                    while let Some(number) = next {
-                        let code: &FunctionCode = &self.functions[number as usize];
-                        if local_names(program, code.node).contains(name) {
-                            return;
-                        }
-                        next = code.parent;
-                    }
-                    let symbol = heap.symbol(name);
-                    let mut next = function;
-                    while let Some(number) = next {
+                // The functions around the node, the innermost first.
+                let around = || {
+                    let outer = |number: &u32| program.functions[*number as usize].parent;
+                    std::iter::successors(function, outer)
+                };
+                let mut read = |symbol: u32| {
+                    for number in around() {
                         if functions[number as usize].insert(symbol) {
                             order.push(symbol);
                         }
-                        next = self.functions[number as usize].parent;
                     }
                 };
-                match &node.form {
-                    Form::Name(name) => read(name),
-                    Form::Import {
-                        modules, variables, ..
-                    } => modules.iter().chain(variables).for_each(|name| read(name)),
-                    Form::Function { .. } => inner = self.numbers.get(&id).copied(),
-                    Form::For { pattern } => pending.push((*pattern, function)),
-                    Form::Binary { op, .. } if op == "." => {
+                match node.form {
+                    Form::Name(name) => {
+                        if around().all(|number| program.local(number, name).is_none()) {
+                            read(scratch.symbol(program, name, heap));
+                        }
+                    }
+                    Form::Import(import) => {
+                        let import = &program.imports[import as usize];
+                        for name in import.modules.iter().chain(&import.variables) {
+                            let local = |number| {
+                                let locals = &program.functions[number as usize].locals;
+                                locals.iter().any(|local| program.words[*local] == **name)
+                            };
+                            if !around().any(local) {
+                                read(heap.symbol(name));
+                            }
+                        }
+                    }
+                    Form::Function(number) => inner = Some(number),
+                    Form::For { pattern } => pending.push((pattern, function)),
+                    Form::Binary { op, .. } if op == ast::Op::DOT => {
                         if let Some(Form::Name(name)) =
-                            node.children.get(1).map(|id| &program.nodes[*id].form)
+                            node.children.get(1).map(|id| program.nodes[*id].form)
                         {
-                            members.insert(heap.symbol(name));
+                            members.insert(scratch.symbol(program, name, heap));
                         }
                     }
                     _ => {}
@@ -664,8 +647,10 @@ impl ProgramCode {
         let (versions, number) = match node {
             None => (&self.root, None),
             Some(node) => {
-                let number = *self.numbers.get(&node)?;
-                (&self.functions[number as usize].versions, Some(number))
+                let Form::Function(number) = program.nodes[node].form else {
+                    return None;
+                };
+                (&self.functions[number as usize], Some(number))
             }
         };
         let lean = versions
@@ -718,6 +703,44 @@ struct Loop {
     iterates: bool,
 }
 
+/// What lowering a unit knows of a name, unless an earlier one left it.
+#[derive(Clone, Copy, Default)]
+struct Known {
+    /// The unit it is a local of, that has its value in a register.
+    local: u32,
+    register: u16,
+    flag: Option<u16>,
+    /// The unit whose `names` have it, and where.
+    global: u32,
+    name: u16,
+    /// Its symbol plus one.
+    symbol: u32,
+}
+/// Memory for lowering one unit after the other.
+#[derive(Default)]
+struct Scratch {
+    /// By number of the name.
+    words: Vec<Known>,
+    /// Units lowered so far.
+    units: u32,
+    ops: Vec<Op>,
+    zeros: Vec<u8>,
+    labels: Vec<u32>,
+    constant_numbers: FxHashMap<u64, u16>,
+}
+impl Scratch {
+    fn symbol(&mut self, program: &Program, name: Word, heap: &mut Heap) -> u32 {
+        if self.words.is_empty() {
+            self.words.resize(program.words.count(), Known::default());
+        }
+        let known = &mut self.words[name.index()].symbol;
+        if *known == 0 {
+            *known = heap.symbol(&program.words[name]) + 1;
+        }
+        *known - 1
+    }
+}
+
 struct Lower<'a, H> {
     code: &'a ProgramCode,
     program: &'a Program,
@@ -729,13 +752,11 @@ struct Lower<'a, H> {
     ops: Vec<Op>,
     zeros: Vec<u8>,
     constants: Vec<Value>,
-    constant_numbers: FxHashMap<u64, u16>,
     names: Vec<GlobalName>,
-    name_numbers: FxHashMap<u32, u16>,
+    scratch: Scratch,
     operators: Vec<Operator>,
     templates: Vec<Box<[Value]>>,
     imports: Vec<ImportSite>,
-    registers: FxHashMap<&'a str, (u16, Option<u16>)>,
     /// The first register that is not a local.
     locals: u16,
     cleared: BTreeSet<u16>,
@@ -754,9 +775,9 @@ struct Lower<'a, H> {
     depth: u32,
 }
 
-fn feature_of(form: &Form) -> u8 {
+fn feature_of(program: &Program, form: &Form) -> u8 {
     match form {
-        Form::Binary { op, .. } if op != "." => 1,
+        Form::Binary { op, .. } if *op != ast::Op::DOT => 1,
         Form::Unary(_) | Form::Comparison(_) => 1,
         Form::List => 2,
         Form::Dict => 3,
@@ -766,20 +787,9 @@ fn feature_of(form: &Form) -> u8 {
         Form::If => 7,
         Form::While => 8,
         Form::Definition { .. } => 9,
-        Form::Import { modules, .. } if modules.len() != 1 || modules[0] != "__builtins__" => 10,
+        Form::Import(import) if program.imports[*import as usize].modules != ["__builtins__"] => 10,
         _ => 0,
     }
-}
-
-/// The locals of a function in the order its scope stores them.
-fn local_names(program: &Program, node: Id) -> &BTreeSet<String> {
-    let Form::Function { locals, .. } = &program.nodes[node].form else {
-        unreachable!()
-    };
-    locals
-}
-fn is_builtin(name: &str) -> bool {
-    ast::BUILTINS.contains(&name)
 }
 
 impl<'a, H: Host> Lower<'a, H> {
@@ -791,7 +801,14 @@ impl<'a, H: Host> Lower<'a, H> {
         heap: &'a mut Heap,
         host: &'a H,
     ) -> Unit {
-        let captures = function.is_some_and(|number| code.functions[number as usize].captures);
+        let captures = function.is_some_and(|number| program.functions[number as usize].nests);
+        let mut scratch = code.scratch.take();
+        if scratch.words.is_empty() {
+            let count = program.words.count();
+            scratch.words.resize(count, Known::default());
+        }
+        scratch.units += 1;
+        scratch.constant_numbers.clear();
         let mut lower = Self {
             code,
             program,
@@ -800,23 +817,21 @@ impl<'a, H: Host> Lower<'a, H> {
             function,
             captures,
             checked,
-            ops: vec![],
-            zeros: vec![],
+            ops: std::mem::take(&mut scratch.ops),
+            zeros: std::mem::take(&mut scratch.zeros),
+            labels: std::mem::take(&mut scratch.labels),
+            scratch,
             constants: vec![],
-            constant_numbers: FxHashMap::default(),
             names: vec![],
-            name_numbers: FxHashMap::default(),
             operators: vec![],
             templates: vec![],
             imports: vec![],
-            registers: FxHashMap::default(),
             locals: 0,
             cleared: BTreeSet::new(),
             assigned: vec![],
             dead: false,
             next: 0,
             size: 0,
-            labels: vec![],
             joined: false,
             loops: vec![],
             features: 0,
@@ -843,6 +858,12 @@ impl<'a, H: Host> Lower<'a, H> {
         });
         unit.checked = checked;
         unit.number = function.map_or(0, |number| number + 1);
+        let mut scratch = lower.scratch;
+        (scratch.ops, scratch.zeros, scratch.labels) = (lower.ops, lower.zeros, lower.labels);
+        scratch.ops.clear();
+        scratch.zeros.clear();
+        scratch.labels.clear();
+        code.scratch.replace(scratch);
         unit
     }
     fn body(&mut self) -> Lowered<Unit> {
@@ -854,43 +875,37 @@ impl<'a, H: Host> Lower<'a, H> {
         let mut hops = 0;
         let mut yields = 0;
         if let Some(number) = self.function {
-            let function = &self.code.functions[number as usize];
+            let function = &program.functions[number as usize];
             let node = &program.nodes[function.node];
-            let Form::Function {
-                parameters: names,
-                locals,
-                ..
-            } = &node.form
-            else {
-                unreachable!()
-            };
+            let (names, locals) = (&function.parameters, &function.locals);
             // The scope a frame resolves outer names in is its own when nested
             // functions can keep it, and its parent's otherwise.
             hops = u16::from(self.captures);
             let mut parent = function.parent;
             while let Some(number) = parent {
                 hops += 1;
-                parent = self.code.functions[number as usize].parent;
+                parent = program.functions[number as usize].parent;
             }
             parameters = u16::try_from(names.len()).map_err(|_| Unsupported)?;
-            if names.iter().collect::<BTreeSet<_>>().len() != names.len()
-                || locals.len() > usize::from(REGISTERS) / 2
-            {
+            let mut distinct = names.to_vec();
+            distinct.sort_unstable_by_key(|name| name.index());
+            distinct.dedup();
+            if distinct.len() != names.len() || locals.len() > usize::from(REGISTERS) / 2 {
                 return Err(Unsupported);
             }
             if self.captures {
                 slots = locals.len() as u16;
                 for name in names {
-                    let slot = locals.iter().position(|local| local == name);
+                    let slot = program.local(number, *name);
                     parameter_slots.push(slot.ok_or(Unsupported)? as u16);
                 }
                 self.next = parameters;
             } else {
-                let mut imported = BTreeSet::new();
-                self.imported_names(node.children[0], &mut imported);
+                let units = self.scratch.units;
                 for name in names.iter().chain(locals) {
-                    if !self.registers.contains_key(name.as_str()) {
-                        self.registers.insert(name, (self.next, None));
+                    let known = &mut self.scratch.words[name.index()];
+                    if known.local != units {
+                        (known.local, known.register, known.flag) = (units, self.next, None);
                         self.next += 1;
                     }
                 }
@@ -898,11 +913,14 @@ impl<'a, H: Host> Lower<'a, H> {
                 for register in 0..parameters {
                     self.assign(register);
                 }
-                for name in imported {
+                let mut imported = BTreeSet::new();
+                if function.imports {
+                    self.imported_names(number, node.children[0], &mut imported);
+                }
+                for position in imported {
                     let flag = self.next;
                     self.next += 1;
-                    let entry = self.registers.get_mut(name).ok_or(Unsupported)?;
-                    entry.1 = Some(flag);
+                    self.scratch.words[locals[position].index()].flag = Some(flag);
                     self.cleared.insert(flag);
                 }
             }
@@ -940,10 +958,10 @@ impl<'a, H: Host> Lower<'a, H> {
             captures: self.captures,
             checked: false,
             root: self.function.is_none(),
-            ops: std::mem::take(&mut self.ops).into(),
+            ops: self.ops[..].into(),
             constants: std::mem::take(&mut self.constants).into(),
             names: std::mem::take(&mut self.names).into(),
-            zeros: std::mem::take(&mut self.zeros).into(),
+            zeros: self.zeros[..].into(),
             cleared: self.cleared.iter().copied().collect(),
             rare: Box::new(Rare {
                 operators: std::mem::take(&mut self.operators).into(),
@@ -969,13 +987,13 @@ impl<'a, H: Host> Lower<'a, H> {
         let node = &self.program.nodes[id];
         match &node.form {
             Form::Literal(literal) => self.plain(literal),
-            Form::Unary(op) if op == "-" => {
+            Form::Unary(op) if *op == *"-" => {
                 let Form::Literal(Literal::Number(number)) =
                     self.program.nodes[node.children[0]].form
                 else {
                     return None;
                 };
-                self.features |= 1 << feature_of(&node.form);
+                self.features |= 1 << feature_of(self.program, &node.form);
                 Some(Value::Number(-number))
             }
             _ => None,
@@ -989,37 +1007,33 @@ impl<'a, H: Host> Lower<'a, H> {
             Literal::None => Value::None,
             Literal::Direction(direction) => Value::Direction(*direction),
             Literal::Resource { bag, name } => {
+                let bag = ast::BAGS[usize::from(*bag)];
+                let name = &self.program.words[*name];
                 self.host.resource_value(bag, name, self.heap).ok()?
             }
             Literal::Text(_) | Literal::Bag(_) => return None,
         })
     }
-    /// Locals bound by import statements of this body.
-    fn imported_names(&self, id: Id, names: &mut BTreeSet<&'a str>) {
+    /// Where locals bound by import statements of this body are among all.
+    fn imported_names(&self, function: u32, id: Id, names: &mut BTreeSet<usize>) {
         let node = &self.program.nodes[id];
         match &node.form {
-            Form::Import {
-                modules,
-                unpack,
-                variables,
-                ..
-            } => {
-                let bound = if *unpack { variables } else { modules };
-                let local = |name: &&String| self.is_local(name);
-                names.extend(bound.iter().filter(local).map(String::as_str));
+            Form::Import(import) => {
+                let bound = &self.program.imports[*import as usize].bound;
+                let local = |name: &Word| self.program.local(function, *name);
+                names.extend(bound.iter().filter_map(local));
             }
             Form::Sequence | Form::If | Form::While | Form::For { .. } => {
                 for child in &node.children {
-                    self.imported_names(*child, names);
+                    self.imported_names(function, *child, names);
                 }
             }
             _ => {}
         }
     }
-    fn is_local(&self, name: &str) -> bool {
-        self.function.is_some_and(|number| {
-            local_names(self.program, self.code.functions[number as usize].node).contains(name)
-        })
+    fn is_local(&self, name: Word) -> bool {
+        self.function
+            .is_some_and(|number| self.program.local(number, name).is_some())
     }
 
     fn emit(&mut self, op: Op) {
@@ -1073,7 +1087,7 @@ impl<'a, H: Host> Lower<'a, H> {
         fuse::join(&mut self.ops, self.locals);
     }
     fn require(&mut self, form: &Form) {
-        let feature = feature_of(form);
+        let feature = feature_of(self.program, form);
         if feature == 0 {
             return;
         }
@@ -1106,7 +1120,8 @@ impl<'a, H: Host> Lower<'a, H> {
         }
         let key = value.word();
         let next = self.constants.len() as u16;
-        let number = *self.constant_numbers.entry(key).or_insert(next);
+        let numbers = &mut self.scratch.constant_numbers;
+        let number = *numbers.entry(key).or_insert(next);
         if number == next {
             if next >= CONSTANT - 8 {
                 return Err(Unsupported);
@@ -1115,42 +1130,41 @@ impl<'a, H: Host> Lower<'a, H> {
         }
         Ok(CONSTANT | number)
     }
-    fn name(&mut self, text: &str) -> Lowered<u16> {
-        let symbol = self.heap.symbol(text);
-        let next = self.names.len() as u16;
-        let number = *self.name_numbers.entry(symbol).or_insert(next);
-        if number == next {
+    fn name(&mut self, name: Word) -> Lowered<u16> {
+        let units = self.scratch.units;
+        let known = &mut self.scratch.words[name.index()];
+        if known.global != units {
+            let next = self.names.len() as u16;
             if next >= SHADOWED - 8 {
                 return Err(Unsupported);
             }
+            (known.global, known.name) = (units, next);
             self.names.push(GlobalName {
-                symbol,
+                symbol: self.scratch.symbol(self.program, name, self.heap),
                 hint: Cell::new(0),
             });
         }
-        Ok(number)
+        Ok(self.scratch.words[name.index()].name)
     }
-    fn place(&mut self, name: &str) -> Lowered<Place> {
+    fn place(&mut self, name: Word) -> Lowered<Place> {
         let mut hops = 0;
         let mut function = self.function;
         if let Some(number) = function
             && !self.captures
         {
-            if let Some(&(register, flag)) = self.registers.get(name) {
-                return Ok(Place::Register(register, flag));
+            let known = &self.scratch.words[name.index()];
+            if known.local == self.scratch.units {
+                return Ok(Place::Register(known.register, known.flag));
             }
-            function = self.code.functions[number as usize].parent;
+            function = self.program.functions[number as usize].parent;
         }
         while let Some(number) = function {
-            let entry = &self.code.functions[number as usize];
-            let locals = local_names(self.program, entry.node);
-            if locals.contains(name) {
-                let slot = locals.iter().position(|local| local == name).unwrap();
+            if let Some(slot) = self.program.local(number, name) {
                 let slot = u16::try_from(slot).map_err(|_| Unsupported)?;
                 return Ok(Place::Scope(hops, slot));
             }
             hops += 1;
-            function = entry.parent;
+            function = self.program.functions[number as usize].parent;
         }
         Ok(Place::Global(self.name(name)?))
     }
@@ -1265,23 +1279,15 @@ impl<'a, H: Host> Lower<'a, H> {
             }
             Form::Definition { name, is_static } => {
                 self.require(form);
-                self.definition(name, *is_static, node.children[0])
+                self.definition(*name, *is_static, node.children[0])
             }
-            Form::Import {
-                modules,
-                unpack,
-                unpack_all,
-                variables,
-                ..
-            } => {
+            Form::Import(import) => {
                 self.require(form);
                 self.zero()?;
-                let bound = if *unpack { variables } else { modules };
+                let bound = &program.imports[*import as usize].bound;
                 let mut targets = vec![];
-                if !unpack_all {
-                    for name in bound {
-                        targets.push(self.import_target(name)?);
-                    }
+                for name in bound {
+                    targets.push(self.import_target(*name)?);
                 }
                 let site = u16::try_from(self.imports.len()).map_err(|_| Unsupported)?;
                 self.imports.push(ImportSite {
@@ -1294,14 +1300,15 @@ impl<'a, H: Host> Lower<'a, H> {
                 self.emit(Op::Import { site, index });
                 self.called();
                 for name in bound {
-                    if let Some(&(register, _)) = self.registers.get(name.as_str()) {
-                        self.assign(register);
+                    let known = self.scratch.words[name.index()];
+                    if known.local == self.scratch.units {
+                        self.assign(known.register);
                     }
                 }
                 Ok(())
             }
             Form::Literal(Literal::Text(_)) => Ok(()),
-            Form::Sequence | Form::Function { .. } => Err(Unsupported),
+            Form::Sequence | Form::Function(_) => Err(Unsupported),
             _ => {
                 let to = self.temporary()?;
                 self.into(id, to)
@@ -1395,8 +1402,8 @@ impl<'a, H: Host> Lower<'a, H> {
                 return Err(Unsupported);
             };
             let arguments = &program.nodes[arguments].children;
-            if let Form::Name(name) = &program.nodes[callee].form
-                && name == "range"
+            if let Form::Name(name) = program.nodes[callee].form
+                && name.builtin() == Some(ast::builtin::RANGE)
                 && (1..=3).contains(&arguments.len())
                 && let Place::Global(name) = self.place(name)?
             {
@@ -1426,7 +1433,7 @@ impl<'a, H: Host> Lower<'a, H> {
             iterates: true,
         });
         let (mut single, mut pair) = (None, None);
-        match &program.nodes[pattern].form {
+        match program.nodes[pattern].form {
             Form::Name(name) => {
                 if let Place::Register(register, None) = self.place(name)? {
                     single = Some(register);
@@ -1469,7 +1476,7 @@ impl<'a, H: Host> Lower<'a, H> {
         self.bind(end);
         Ok(())
     }
-    fn import_target(&mut self, name: &str) -> Lowered<Target> {
+    fn import_target(&mut self, name: Word) -> Lowered<Target> {
         self.rebind(name);
         if self.function.is_none() {
             return Ok(Target::Global);
@@ -1487,8 +1494,10 @@ impl<'a, H: Host> Lower<'a, H> {
             Place::Global(_) => Target::Missing,
         })
     }
-    fn definition(&mut self, name: &str, stable: bool, function: Id) -> Lowered<()> {
-        let function = *self.code.numbers.get(&function).ok_or(Unsupported)?;
+    fn definition(&mut self, name: Word, stable: bool, function: Id) -> Lowered<()> {
+        let Form::Function(function) = self.program.nodes[function].form else {
+            return Err(Unsupported);
+        };
         let text = self.name(name)?;
         match self.place(name)? {
             Place::Global(name_number) => {
@@ -1526,7 +1535,7 @@ impl<'a, H: Host> Lower<'a, H> {
             let from = self.operand(value)?;
             return self.update(target, op, from);
         }
-        match &node.form {
+        match node.form {
             Form::Name(name) => {
                 match self.place(name)? {
                     Place::Register(register, flag) => {
@@ -1538,7 +1547,7 @@ impl<'a, H: Host> Lower<'a, H> {
                         self.emit(Op::StoreScope { hops, slot, from });
                     }
                     Place::Global(to) => {
-                        let source = match &program.nodes[self.bare(value)].form {
+                        let source = match program.nodes[self.bare(value)].form {
                             Form::Name(name) => match self.place(name)? {
                                 Place::Global(from) => Some(from),
                                 _ => None,
@@ -1546,7 +1555,7 @@ impl<'a, H: Host> Lower<'a, H> {
                             _ => None,
                         };
                         if let Some(from) = source
-                            && !is_builtin(name)
+                            && name.builtin().is_none()
                         {
                             self.emit(Op::MoveGlobal { to, from });
                         } else {
@@ -1584,8 +1593,8 @@ impl<'a, H: Host> Lower<'a, H> {
         }
     }
     /// The binding that follows may replace a builtin.
-    fn rebind(&mut self, name: &str) {
-        if let Some(code) = ast::BUILTINS.iter().position(|builtin| *builtin == name) {
+    fn rebind(&mut self, name: Word) {
+        if let Some(code) = name.builtin() {
             self.emit(Op::Rebind { code: code as u8 });
         }
     }
@@ -1604,7 +1613,7 @@ impl<'a, H: Host> Lower<'a, H> {
         };
         let mut registers = [0; 2];
         for (register, id) in registers.iter_mut().zip([*first, *second]) {
-            let Form::Name(name) = &self.program.nodes[id].form else {
+            let Form::Name(name) = self.program.nodes[id].form else {
                 return Ok(None);
             };
             let Place::Register(number, None) = self.place(name)? else {
@@ -1641,7 +1650,7 @@ impl<'a, H: Host> Lower<'a, H> {
     fn store(&mut self, target: Id, from: u16) -> Lowered<()> {
         let program = self.program;
         let node = &program.nodes[target];
-        match &node.form {
+        match node.form {
             Form::Name(name) => {
                 match self.place(name)? {
                     Place::Register(register, flag) => {
@@ -1662,7 +1671,7 @@ impl<'a, H: Host> Lower<'a, H> {
             Form::Tuple | Form::List => {
                 self.unpack(&program.nodes[node.children[0]].children, from)
             }
-            Form::Binary { op, .. } if op == "[]" => {
+            Form::Binary { op, .. } if op == ast::Op::INDEX => {
                 let object = self.operand(node.children[0])?;
                 let [key] = program.nodes[node.children[1]].children[..] else {
                     return Err(Unsupported);
@@ -1671,7 +1680,7 @@ impl<'a, H: Host> Lower<'a, H> {
                 self.emit(Op::SetIndex { object, key, from });
                 Ok(())
             }
-            Form::Binary { op, .. } if op == "." => {
+            Form::Binary { op, .. } if op == ast::Op::DOT => {
                 let (object, flag) = self.flagged_operand(node.children[0])?;
                 let member = self.member(node.children[1])?;
                 self.emit(Op::SetAttribute {
@@ -1687,7 +1696,7 @@ impl<'a, H: Host> Lower<'a, H> {
     }
     /// The member an attribute assignment writes.
     fn member(&mut self, id: Id) -> Lowered<u16> {
-        let Form::Name(name) = &self.program.nodes[id].form else {
+        let Form::Name(name) = self.program.nodes[id].form else {
             return Err(Unsupported);
         };
         self.rebind(name);
@@ -1705,7 +1714,7 @@ impl<'a, H: Host> Lower<'a, H> {
             "%=" => Operator::Mod,
             _ => return Err(Unsupported),
         };
-        match &node.form {
+        match node.form {
             Form::Name(name) => match self.place(name)? {
                 Place::Register(register, flag) => {
                     self.read(register);
@@ -1748,7 +1757,7 @@ impl<'a, H: Host> Lower<'a, H> {
                     });
                 }
             },
-            Form::Binary { op: access, .. } if access == "[]" => {
+            Form::Binary { op: access, .. } if access == ast::Op::INDEX => {
                 let object = self.operand(node.children[0])?;
                 let [key] = program.nodes[node.children[1]].children[..] else {
                     return Err(Unsupported);
@@ -1761,7 +1770,7 @@ impl<'a, H: Host> Lower<'a, H> {
                     from: right,
                 });
             }
-            Form::Binary { op: access, .. } if access == "." => {
+            Form::Binary { op: access, .. } if access == ast::Op::DOT => {
                 let (object, flag) = self.flagged_operand(node.children[0])?;
                 let member = self.member(node.children[1])?;
                 self.emit(Op::UpdateAttribute {
@@ -1782,8 +1791,8 @@ impl<'a, H: Host> Lower<'a, H> {
         let node = &self.program.nodes[id];
         if matches!(node.form, Form::Call) {
             let callee = &self.program.nodes[self.bare(node.children[0])];
-            let builtin = matches!(&callee.form, Form::Name(name)
-                if is_builtin(name) && !self.is_local(name));
+            let builtin = matches!(callee.form, Form::Name(name)
+                if name.builtin().is_some() && !self.is_local(name));
             if !builtin {
                 return true;
             }
@@ -1797,7 +1806,7 @@ impl<'a, H: Host> Lower<'a, H> {
         match &node.form {
             Form::Bracket => return self.operand(node.children[0]),
             Form::Name(name) => {
-                if let Place::Register(register, _) = self.place(name)? {
+                if let Place::Register(register, _) = self.place(*name)? {
                     self.read(register);
                     return Ok(register);
                 }
@@ -1848,7 +1857,7 @@ impl<'a, H: Host> Lower<'a, H> {
                 }
             }
             Form::Bracket => return self.into(node.children[0], to),
-            Form::Name(name) => match self.place(name)? {
+            Form::Name(name) => match self.place(*name)? {
                 Place::Register(from, _) => {
                     self.read(from);
                     self.emit(Op::Move { to, from });
@@ -1876,8 +1885,9 @@ impl<'a, H: Host> Lower<'a, H> {
                 });
             }
             Form::Comparison(operators) => {
+                let operators = program.operators(*operators);
                 self.require(form);
-                if let [op] = &operators[..] {
+                if let [op] = operators {
                     let left = self.operand(node.children[0])?;
                     let right = self.operand(node.children[1])?;
                     self.emit(Op::Compare {
@@ -1911,7 +1921,7 @@ impl<'a, H: Host> Lower<'a, H> {
                     let end = self.label();
                     let from = self.operand(node.children[0])?;
                     self.emit(Op::Decide {
-                        and: op == "and",
+                        and: *op == *"and",
                         to: result,
                         from,
                         end: end.0,
@@ -1995,7 +2005,7 @@ impl<'a, H: Host> Lower<'a, H> {
             if let Some(values) = values {
                 if self.features != features {
                     // Negative numbers use the operators feature.
-                    self.require(&Form::Unary("-".into()));
+                    self.require(&Form::Unary(ast::Op::MINUS));
                 }
                 self.emit(Op::BuildConstant {
                     tuple: kind == Collect::Tuple,
@@ -2058,7 +2068,7 @@ impl<'a, H: Host> Lower<'a, H> {
     /// The name after a dot. On anything but a module or a resource bag it
     /// is an ordinary name; one that is not global is left to the reference.
     fn attribute_name(&mut self, id: Id) -> Lowered<u16> {
-        let Form::Name(name) = &self.program.nodes[id].form else {
+        let Form::Name(name) = self.program.nodes[id].form else {
             return Err(Unsupported);
         };
         match self.place(name)? {
@@ -2070,7 +2080,7 @@ impl<'a, H: Host> Lower<'a, H> {
     fn flagged_operand(&mut self, id: Id) -> Lowered<(u16, u16)> {
         let program = self.program;
         let node = &program.nodes[id];
-        match &node.form {
+        match node.form {
             Form::Bracket => self.flagged_operand(node.children[0]),
             Form::Name(name) => match self.place(name)? {
                 Place::Register(register, flag) => {
@@ -2088,7 +2098,7 @@ impl<'a, H: Host> Lower<'a, H> {
                     Ok((to, to + 1))
                 }
             },
-            Form::Binary { op, .. } if op == "." => {
+            Form::Binary { op, .. } if op == ast::Op::DOT => {
                 let to = self.temporaries(2)?;
                 let (object, flag) = self.flagged_operand(node.children[0])?;
                 self.attribute(to, object, flag, node.children[1], true)?;
@@ -2121,10 +2131,10 @@ impl<'a, H: Host> Lower<'a, H> {
             Form::Call => {
                 // Calling a builtin leaves the flag of its last argument, or
                 // its own. A script function leaves whatever it ends with.
-                let Form::Name(name) = &program.nodes[self.bare(node.children[0])].form else {
+                let Form::Name(name) = program.nodes[self.bare(node.children[0])].form else {
                     return Ok(UNKNOWN);
                 };
-                let Some(code) = ast::BUILTINS.iter().position(|builtin| builtin == name) else {
+                let Some(code) = name.builtin() else {
                     return Ok(UNKNOWN);
                 };
                 let Place::Global(name) = self.place(name)? else {
@@ -2152,10 +2162,10 @@ impl<'a, H: Host> Lower<'a, H> {
             return Err(Unsupported);
         }
         let late = arguments.iter().any(|argument| self.calls(*argument));
-        if let Form::Name(name) = &program.nodes[callee].form
+        if let Form::Name(name) = program.nodes[callee].form
             && let Place::Global(global) = self.place(name)?
         {
-            if let Some(code) = ast::BUILTINS.iter().position(|builtin| builtin == name) {
+            if let Some(code) = name.builtin() {
                 let code = code as u8;
                 if arguments.len() <= 2 {
                     let mut operands = [0; 2];
@@ -2199,8 +2209,8 @@ impl<'a, H: Host> Lower<'a, H> {
         }
         // Function, flag and receiver, then the arguments.
         let base = self.temporaries(3)?;
-        if let Form::Binary { op, .. } = &program.nodes[callee].form
-            && op == "."
+        if let Form::Binary { op, .. } = program.nodes[callee].form
+            && op == ast::Op::DOT
         {
             let children = &program.nodes[callee].children;
             let (object, flag) = self.flagged_operand(children[0])?;
@@ -2252,18 +2262,18 @@ impl<'a, H: Host> Lower<'a, H> {
         let form = &node.form;
         match form {
             Form::Bracket => return self.condition(node.children[0], then, otherwise),
-            Form::Unary(op) if op == "not" => {
+            Form::Unary(op) if *op == *"not" => {
                 self.require(form);
                 return self.condition(node.children[0], otherwise, then);
             }
-            Form::Binary { op, .. } if op == "and" || op == "or" => {
+            Form::Binary { op, .. } if *op == *"and" || *op == *"or" => {
                 self.require(form);
                 let right = self.label();
                 let enter = Exit {
                     label: right,
                     charges: 0,
                 };
-                if op == "and" {
+                if *op == *"and" {
                     self.condition(node.children[0], enter, otherwise.more()?)?;
                 } else {
                     self.condition(node.children[0], then.more()?, enter)?;
@@ -2271,14 +2281,14 @@ impl<'a, H: Host> Lower<'a, H> {
                 self.bind(right);
                 return self.condition(node.children[1], then.more()?, otherwise.more()?);
             }
-            Form::Comparison(operators) if operators.len() == 1 => {
+            Form::Comparison(operators) if operators.count == 1 => {
                 self.require(form);
                 let top = self.next;
                 let left = self.operand(node.children[0])?;
                 let right = self.operand(node.children[1])?;
                 self.next = top;
                 self.emit(Op::CompareJump {
-                    op: Operator::of(&operators[0]),
+                    op: Operator::of(&program.operators(*operators)[0]),
                     then_charges: then.charges,
                     else_charges: otherwise.charges,
                     left,

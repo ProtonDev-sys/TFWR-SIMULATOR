@@ -7,7 +7,7 @@
 //! The compiled binary is cached on disk by the SHA-256 of its generated
 //! source so repeated runs skip compilation. Any runtime edge case falls back
 //! cleanly to the interpreter.
-use crate::ast::{Form, Id, Literal, Program};
+use crate::ast::{Form, Id, Literal, Program, Word};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -560,7 +560,9 @@ fn emit_program(program: &Program, current_game_rules: bool) -> Option<String> {
     // Quick eligibility check across the entire AST.
     for node in &program.nodes {
         match &node.form {
-            Form::Import { modules, .. } if modules.len() != 1 || modules[0] != "__builtins__" => {
+            Form::Import(import)
+                if program.imports[*import as usize].modules != ["__builtins__"] =>
+            {
                 return None;
             }
             Form::Global | Form::Set => return None,
@@ -584,11 +586,12 @@ fn emit_program(program: &Program, current_game_rules: bool) -> Option<String> {
         match &child.form {
             Form::Definition { name, .. } => {
                 let fn_node = child.children[0];
-                if !matches!(program.nodes[fn_node].form, Form::Function { .. }) {
+                if !matches!(program.nodes[fn_node].form, Form::Function(_)) {
                     return None;
                 }
-                emitter.funcs.insert(name.clone(), fn_node);
-                emitter.globals.insert(name.clone());
+                let name = &program.words[*name];
+                emitter.funcs.insert(name.to_owned(), fn_node);
+                emitter.globals.insert(name.to_owned());
                 init_stmts.push(child_id);
             }
             _ => {
@@ -609,9 +612,10 @@ fn emit_program(program: &Program, current_game_rules: bool) -> Option<String> {
     let func_names: Vec<String> = emitter.funcs.keys().cloned().collect();
     for name in &func_names {
         let fn_id = emitter.funcs[name];
-        let Form::Function { parameters, .. } = &program.nodes[fn_id].form else {
+        let Form::Function(function) = program.nodes[fn_id].form else {
             return None;
         };
+        let parameters = &program.functions[function as usize].parameters;
         emitter
             .fn_sigs
             .insert(name.clone(), vec![Ty::Num; parameters.len()]);
@@ -674,17 +678,19 @@ fn collect_top_level_names(
 ) {
     let node = &program.nodes[id];
     match &node.form {
-        Form::Definition { .. } | Form::Function { .. } => {}
+        Form::Definition { .. } | Form::Function(_) => {}
         Form::Assignment(_) => {
-            if let Form::Name(name) = &program.nodes[node.children[0]].form {
-                globals.insert(name.clone());
-                global_decls.entry(name.clone()).or_insert(Ty::Val);
+            if let Form::Name(name) = program.nodes[node.children[0]].form {
+                let name = &program.words[name];
+                globals.insert(name.to_owned());
+                global_decls.entry(name.to_owned()).or_insert(Ty::Val);
             }
         }
         Form::For { pattern } => {
-            if let Form::Name(name) = &program.nodes[*pattern].form {
-                globals.insert(name.clone());
-                global_decls.entry(name.clone()).or_insert(Ty::Val);
+            if let Form::Name(name) = program.nodes[*pattern].form {
+                let name = &program.words[name];
+                globals.insert(name.to_owned());
+                global_decls.entry(name.to_owned()).or_insert(Ty::Val);
             }
             for &c in &node.children {
                 collect_top_level_names(program, c, globals, global_decls);
@@ -717,12 +723,16 @@ impl Emitter<'_> {
     }
 
     fn emit_function(&mut self, name: &str, fn_id: Id) -> bool {
-        let Form::Function {
-            parameters, locals, ..
-        } = &self.program.nodes[fn_id].form
-        else {
+        let Form::Function(function) = self.program.nodes[fn_id].form else {
             return false;
         };
+        let function = &self.program.functions[function as usize];
+        let texts = |names: &[Word]| -> Vec<String> {
+            let texts = names.iter().map(|name| self.program.words[*name].into());
+            texts.collect()
+        };
+        let parameters = &texts(&function.parameters);
+        let locals = &texts(&function.locals);
         let body = self.program.nodes[fn_id].children[0];
         let body_node = &self.program.nodes[body];
         if !matches!(body_node.form, Form::Sequence) {
@@ -766,8 +776,8 @@ impl Emitter<'_> {
     fn emit_stmt(&mut self, id: Id, indent: &str, in_fn: bool) -> bool {
         let node = &self.program.nodes[id];
         match &node.form {
-            Form::Import { modules, .. } if modules.len() == 1 && modules[0] == "__builtins__" => {
-                true
+            Form::Import(import) => {
+                self.program.imports[*import as usize].modules == ["__builtins__"]
             }
             Form::Pass => {
                 self.add_ops(1);
@@ -823,6 +833,7 @@ impl Emitter<'_> {
                 let lhs_node = &self.program.nodes[lhs];
                 match &lhs_node.form {
                     Form::Name(name) => {
+                        let name = &self.program.words[*name];
                         let Some((re, rt)) = self.emit_expr(rhs, indent) else {
                             return false;
                         };
@@ -977,9 +988,10 @@ impl Emitter<'_> {
             Form::For { pattern } => {
                 let iter_id = node.children[0];
                 let body = node.children[1];
-                let Form::Name(var) = &self.program.nodes[*pattern].form else {
+                let Form::Name(var) = self.program.nodes[*pattern].form else {
                     return false;
                 };
+                let var = &self.program.words[var];
                 let is_global =
                     !self.locals.contains_key(var) && self.global_decls.contains_key(var);
                 let is_local_num = self.locals.get(var) == Some(&Ty::Num);
@@ -995,7 +1007,7 @@ impl Emitter<'_> {
                 // Fast path for `for x in range(...)`.
                 let iter_node = &self.program.nodes[iter_id];
                 if matches!(iter_node.form, Form::Call)
-                    && matches!(&self.program.nodes[iter_node.children[0]].form, Form::Name(n) if n == "range")
+                    && matches!(self.program.nodes[iter_node.children[0]].form, Form::Name(n) if self.program.words[n] == *"range")
                 {
                     let args = &self.program.nodes[iter_node.children[1]].children;
                     let (start, end, step) = match &args[..] {
@@ -1138,6 +1150,7 @@ impl Emitter<'_> {
             Form::Literal(Literal::Bool(b)) => Some((format!("{b}"), Ty::Bool)),
             Form::Literal(Literal::None) => Some(("Val::None".into(), Ty::Val)),
             Form::Name(name) => {
+                let name = &self.program.words[*name];
                 if let Some(&ty) = self.locals.get(name) {
                     Some((format!("l_{name}"), ty))
                 } else if self.global_decls.contains_key(name) {
@@ -1192,7 +1205,8 @@ impl Emitter<'_> {
                 }
                 Some((expr, Ty::Num))
             }
-            Form::Comparison(ops) => {
+            Form::Comparison(operators) => {
+                let ops = self.program.operators(*operators);
                 if ops.len() != 1 {
                     return None;
                 }
@@ -1274,9 +1288,10 @@ impl Emitter<'_> {
                 // Method call: obj.method(args)
                 if let Form::Binary { op, .. } = &callee.form
                     && op == "."
-                    && let Form::Name(method) = &self.program.nodes[callee.children[1]].form
+                    && let Form::Name(method) = self.program.nodes[callee.children[1]].form
                 {
-                    if !PURE_METHODS.contains(&method.as_str()) || args.len() != 1 {
+                    let method = &self.program.words[method];
+                    if !PURE_METHODS.contains(&method) || args.len() != 1 {
                         return None;
                     }
                     let (oe, ot) = self.emit_expr(callee.children[0], indent)?;
@@ -1285,7 +1300,7 @@ impl Emitter<'_> {
                     }
                     let (ae, at) = self.emit_expr(args[0], indent)?;
                     self.add_ops(1);
-                    match method.as_str() {
+                    match method {
                         "append" => {
                             let av = Self::box_val(&ae, at);
                             let _ = writeln!(self.out, "{indent}rt.list_append({oe}, {av});");
@@ -1299,11 +1314,12 @@ impl Emitter<'_> {
                         _ => return None,
                     }
                 }
-                let Form::Name(name) = &callee.form else {
+                let Form::Name(name) = callee.form else {
                     return None;
                 };
-                if PURE_BUILTINS.contains(&name.as_str()) {
-                    match name.as_str() {
+                let name = &self.program.words[name];
+                if PURE_BUILTINS.contains(&name) {
+                    match name {
                         "len" if args.len() == 1 => {
                             let (ae, at) = self.emit_expr(args[0], indent)?;
                             if at != Ty::Val {

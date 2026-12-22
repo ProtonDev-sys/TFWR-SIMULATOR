@@ -2,6 +2,7 @@
 //! most one original continuation yield, so suspension points, operation charges,
 //! node entry, and accumulator contents match the original coroutine exactly.
 use super::*;
+use crate::ast::Word;
 use crate::fxhash::FxHashMap;
 use std::rc::Rc;
 
@@ -487,7 +488,7 @@ pub(super) fn compile(
     let mut literal_slots = vec![u32::MAX; program.nodes.len()];
     let (mut cache, mut literals) = (0, 0);
     for (id, node) in program.nodes.iter().enumerate() {
-        if matches!(node.form, Form::Sequence | Form::Function { .. }) {
+        if matches!(node.form, Form::Sequence | Form::Function(_)) {
             sequence_slots[id] = cache;
             cache += 1;
         }
@@ -530,8 +531,10 @@ fn collect_functions(
     heap: &mut Heap,
     defer_functions: bool,
 ) {
-    if let Form::Function { locals, .. } = &program.nodes[node].form {
-        scopes.push(locals.iter().cloned().collect());
+    if let Form::Function(function) = program.nodes[node].form {
+        let locals = &program.functions[function as usize].locals;
+        let texts = locals.iter().map(|name| program.words[*name].to_owned());
+        scopes.push(texts.collect());
         let entry = FunctionEntry {
             scopes: scopes.as_slice().into(),
             unit: Default::default(),
@@ -594,9 +597,10 @@ fn function_unit(
     compiled: &Compiled,
     heap: &mut Heap,
 ) -> Unit {
-    let Form::Function { parameters, .. } = &program.nodes[node].form else {
+    let Form::Function(function) = program.nodes[node].form else {
         unreachable!()
     };
+    let function = &program.functions[function as usize];
     let mut builder = Builder {
         heap,
         program,
@@ -610,10 +614,9 @@ fn function_unit(
         function: true,
     };
     builder.unit.locals = entry.locals().clone();
-    builder.unit.parameters = parameters
-        .iter()
-        .map(|name| entry.locals().binary_search(name).unwrap() as u32)
-        .collect();
+    let slot = |name| function.locals.iter().position(|local| local == name);
+    let slots = function.parameters.iter().map(slot);
+    builder.unit.parameters = slots.map(|slot| slot.unwrap() as u32).collect();
     let children = &program.nodes[node].children;
     if compiled.observed {
         builder.emit(Op::FunctionCheck { node: node as u32 });
@@ -796,7 +799,8 @@ impl<'a> Builder<'a> {
             _ => unreachable!(),
         }
     }
-    fn text(&mut self, text: &str) -> u32 {
+    fn text(&mut self, word: Word) -> u32 {
+        let text = &self.program.words[word];
         let symbol = self.heap.symbol(text);
         let next = self.unit.texts.len() as u32;
         let index = *self.text_indices.entry(symbol).or_insert(next);
@@ -807,7 +811,8 @@ impl<'a> Builder<'a> {
         }
         index
     }
-    fn resolve(&mut self, name: &str) -> Name {
+    fn resolve(&mut self, word: Word) -> Name {
+        let name = &self.program.words[word];
         for (hops, locals) in self.scopes.iter().rev().enumerate() {
             if let Ok(slot) = locals.binary_search_by(|local| local.as_str().cmp(name)) {
                 return if hops == 0 {
@@ -817,7 +822,7 @@ impl<'a> Builder<'a> {
                 };
             }
         }
-        Name::Global(self.scopes.len() as u16, self.text(name))
+        Name::Global(self.scopes.len() as u16, self.text(word))
     }
     fn node(&self, id: Id) -> &'a ast::Node {
         &self.program.nodes[id]
@@ -834,7 +839,9 @@ impl<'a> Builder<'a> {
             Form::If => 7,
             Form::While => 8,
             Form::Definition { .. } => 9,
-            Form::Import { modules, .. } if modules.len() != 1 || modules[0] != "__builtins__" => {
+            Form::Import(import)
+                if self.program.imports[*import as usize].modules != ["__builtins__"] =>
+            {
                 10
             }
             _ => 0,
@@ -871,7 +878,7 @@ impl<'a> Builder<'a> {
             }
             Form::Name(name) => {
                 self.blink(id);
-                let name = self.resolve(name);
+                let name = self.resolve(*name);
                 self.emit(Op::Load {
                     node: node_id,
                     name,
@@ -912,12 +919,13 @@ impl<'a> Builder<'a> {
             Form::Unary(op) => {
                 self.enter(id);
                 self.expression(children[0], depth + 1);
-                let op = if let Some(index) = self.unit.unary.iter().position(|known| known == op) {
-                    index
-                } else {
-                    self.unit.unary.push(op.to_string());
-                    self.unit.unary.len() - 1
-                };
+                let op =
+                    if let Some(index) = self.unit.unary.iter().position(|known| *known == **op) {
+                        index
+                    } else {
+                        self.unit.unary.push(op.to_string());
+                        self.unit.unary.len() - 1
+                    };
                 self.emit(Op::Unary {
                     node: node_id,
                     op: op as u8,
@@ -954,7 +962,7 @@ impl<'a> Builder<'a> {
                         let jump = self.emit(Op::Jump { target: u32::MAX });
                         let namespace = self.pc();
                         self.patch(at, namespace);
-                        let member = match &self.node(children[1]).form {
+                        let member = match self.node(children[1]).form {
                             Form::Name(name) => self.text(name),
                             _ => NO_MEMBER,
                         };
@@ -979,6 +987,7 @@ impl<'a> Builder<'a> {
                 }
             }
             Form::Comparison(operators) => {
+                let operators = self.program.operators(*operators);
                 self.enter(id);
                 for child in children {
                     self.expression(*child, depth + 1);
@@ -1022,8 +1031,8 @@ impl<'a> Builder<'a> {
                 self.values -= 2;
             }
             Form::Definition { name, is_static } => {
-                let target = self.resolve(name);
-                let text = self.text(name);
+                let target = self.resolve(*name);
+                let text = self.text(*name);
                 self.blink(id);
                 self.emit(Op::Define {
                     node: node_id,
@@ -1192,13 +1201,13 @@ impl<'a> Builder<'a> {
                     });
                 }
             }
-            Form::Function { .. } => {
+            Form::Function(_) => {
                 self.enter(id);
                 self.emit(Op::Fail {
                     key: "unsupported_direct_function_entry",
                 });
             }
-            Form::Import { .. } => {
+            Form::Import(_) => {
                 let dependency = self.dependency(id) != 0;
                 self.blink(id);
                 self.emit(Op::Import {
@@ -1297,7 +1306,7 @@ impl<'a> Builder<'a> {
         let children = &self.node(id).children;
         match &self.node(id).form {
             Form::Name(name) => {
-                let name = self.resolve(name);
+                let name = self.resolve(*name);
                 self.emit(Op::Store {
                     node: id as u32,
                     name,
@@ -1321,7 +1330,7 @@ impl<'a> Builder<'a> {
                 self.expression(children[0], depth + 1);
                 match &**target {
                     "." => {
-                        let member = match &self.node(children[1]).form {
+                        let member = match self.node(children[1]).form {
                             Form::Name(name) => self.text(name),
                             _ => NO_MEMBER,
                         };

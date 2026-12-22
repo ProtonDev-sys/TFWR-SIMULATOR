@@ -1,36 +1,196 @@
 use crate::lexer::Kind;
 use std::{
-    borrow::Cow,
-    collections::{BTreeMap, BTreeSet},
-    ops::Deref,
+    collections::BTreeSet,
+    fmt,
+    ops::{Deref, Index},
+    sync::RwLock,
 };
 
 pub type Id = usize;
-/// An operator as the source spells it: `not in` may have more white space.
-pub type Op = Cow<'static, str>;
 
-#[derive(Clone, Debug, PartialEq)]
+/// A name in a program, as its number in the program's `Words`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Word(u32);
+impl Word {
+    pub(crate) fn new(number: u32) -> Self {
+        Self(number)
+    }
+    #[inline]
+    pub fn index(self) -> usize {
+        self.0 as usize
+    }
+    /// The builtin function of this name, as its place in `BUILTINS`.
+    #[inline]
+    pub fn builtin(self) -> Option<u16> {
+        (self.index() < BUILTINS.len()).then_some(self.0 as u16)
+    }
+    /// The value of a name that always has the same one.
+    #[inline]
+    pub fn constant(self) -> Option<Literal> {
+        let index = self.index().checked_sub(BUILTINS.len())?;
+        Some(match index {
+            0 => Literal::Bool(true),
+            1 => Literal::Bool(false),
+            2 => Literal::None,
+            3..=6 => Literal::Direction(index as u8 - 3),
+            7..=12 => Literal::Bag(index as u8 - 7),
+            _ => return None,
+        })
+    }
+}
+/// The names with a value of their own, before those of `BAGS`.
+const CONSTANTS: &[&str] = &["True", "False", "None", "North", "East", "South", "West"];
+
+/// The names of a program, each once. Every program has the builtin functions
+/// and the constants, and they come first.
+#[derive(Clone, Debug)]
+pub struct Words {
+    text: String,
+    /// Where each name ends.
+    ends: Vec<u32>,
+}
+impl Default for Words {
+    fn default() -> Self {
+        let mut words = Self {
+            text: String::with_capacity(1 << 12),
+            ends: Vec::with_capacity(1 << 8),
+        };
+        for name in Self::known() {
+            words.text.push_str(name);
+            words.end();
+        }
+        words
+    }
+}
+impl Words {
+    /// The names every program has.
+    pub fn known() -> impl Iterator<Item = &'static str> {
+        [BUILTINS, CONSTANTS, BAGS].into_iter().flatten().copied()
+    }
+    /// Adds a name in UTF-16 that is not among them yet.
+    pub fn add(&mut self, name: &[u16]) -> Word {
+        if name.iter().all(|unit| *unit < 128) {
+            let ascii = name.iter().map(|unit| char::from(*unit as u8));
+            self.text.extend(ascii);
+        } else {
+            self.text.push_str(&String::from_utf16_lossy(name));
+        }
+        self.end()
+    }
+    fn end(&mut self) -> Word {
+        self.ends.push(self.text.len() as u32);
+        Word(self.ends.len() as u32 - 1)
+    }
+    /// How many there are.
+    pub fn count(&self) -> usize {
+        self.ends.len()
+    }
+}
+impl Index<Word> for Words {
+    type Output = str;
+    #[inline]
+    fn index(&self, word: Word) -> &str {
+        let start = match word.index() {
+            0 => 0,
+            index => self.ends[index - 1] as usize,
+        };
+        &self.text[start..self.ends[word.index()] as usize]
+    }
+}
+
+/// An operator as the source spells it: `not in` may have more white space.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Op(u16);
+const OPERATORS: &[&str] = &[
+    "[]", ".", "=", "==", "+", "-", "+=", "-=", "and", "or", "not", "<", ">", "<=", ">=", "!=",
+    "in", "not in", "*", "/", "//", "%", "**", "*=", "/=", "//=", "%=",
+];
+/// Other spellings, in the order they were first seen.
+static SPELLINGS: RwLock<Vec<&str>> = RwLock::new(Vec::new());
+impl Op {
+    pub const INDEX: Self = Self(0);
+    pub const DOT: Self = Self(1);
+    pub const MINUS: Self = Self(5);
+
+    pub fn new(text: &[u16]) -> Self {
+        let same = |name: &&str| {
+            name.len() == text.len() && name.bytes().map(u16::from).eq(text.iter().copied())
+        };
+        if let Some(index) = OPERATORS.iter().position(same) {
+            return Self(index as u16);
+        }
+        let text = String::from_utf16_lossy(text);
+        let mut spellings = SPELLINGS.write().expect("operators");
+        let known = spellings.iter().position(|name| **name == text);
+        let index = known.unwrap_or_else(|| {
+            assert!(OPERATORS.len() + spellings.len() < usize::from(u16::MAX));
+            spellings.push(Box::leak(text.into()));
+            spellings.len() - 1
+        });
+        Self((OPERATORS.len() + index) as u16)
+    }
+}
+impl Deref for Op {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        let index = usize::from(self.0);
+        match OPERATORS.get(index) {
+            Some(text) => text,
+            None => SPELLINGS.read().expect("operators")[index - OPERATORS.len()],
+        }
+    }
+}
+impl PartialEq<str> for Op {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        **self == *other
+    }
+}
+impl PartialEq<&str> for Op {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        **self == **other
+    }
+}
+impl fmt::Debug for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        (**self).fmt(f)
+    }
+}
+impl fmt::Display for Op {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Literal {
     Number(f64),
-    Text(Vec<u16>),
+    /// One of the program's `texts`.
+    Text(u32),
     Bool(bool),
     None,
     Direction(u8),
-    Bag(String),
-    Resource { bag: String, name: String },
+    /// One of `BAGS`.
+    Bag(u8),
+    Resource {
+        bag: u8,
+        name: Word,
+    },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub enum Form {
     Sequence,
     Literal(Literal),
-    Name(String),
+    Name(Word),
     Binary {
         op: Op,
         category: Kind,
     },
     Unary(Op),
-    Comparison(Vec<Op>),
+    Comparison(Operators),
     Bracket,
     List,
     Tuple,
@@ -43,21 +203,13 @@ pub enum Form {
         pattern: Id,
     },
     Definition {
-        name: String,
+        name: Word,
         is_static: bool,
     },
-    Function {
-        name: String,
-        parameters: Vec<String>,
-        locals: BTreeSet<String>,
-    },
-    Import {
-        modules: Vec<String>,
-        unpack: bool,
-        unpack_all: bool,
-        variables: Vec<String>,
-        is_static: bool,
-    },
+    /// One of the program's `functions`.
+    Function(u32),
+    /// One of the program's `imports`.
+    Import(u32),
     Global,
     Pass,
     Break,
@@ -66,13 +218,48 @@ pub enum Form {
     Call,
 }
 
+/// The operators of a comparison, among the program's `operators`.
+#[derive(Clone, Copy, Debug)]
+pub struct Operators {
+    pub first: u32,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub node: Id,
+    pub name: Word,
+    pub parameters: Box<[Word]>,
+    /// Sorted by their text.
+    pub locals: Box<[Word]>,
+    /// The function it is defined in.
+    pub parent: Option<u32>,
+    /// Whether it defines functions itself.
+    pub nests: bool,
+    /// Whether its own statements import something.
+    pub imports: bool,
+    /// Whether it is defined at the top level of the module.
+    pub global: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Import {
+    pub modules: Vec<String>,
+    pub unpack: bool,
+    pub unpack_all: bool,
+    pub variables: Vec<String>,
+    pub is_static: bool,
+    /// The names it binds, unless it binds all that the module has.
+    pub bound: Box<[Word]>,
+}
+
 /// The children of a node. Most have at most two, which need no memory.
 #[derive(Clone)]
 pub enum Children {
     None,
     One(Id),
     Two([Id; 2]),
-    Many(Vec<Id>),
+    Many(Box<[Id]>),
 }
 impl Deref for Children {
     type Target = [Id];
@@ -86,13 +273,14 @@ impl Deref for Children {
         }
     }
 }
-impl From<Vec<Id>> for Children {
-    fn from(ids: Vec<Id>) -> Self {
-        match ids[..] {
+impl From<&[Id]> for Children {
+    #[inline]
+    fn from(ids: &[Id]) -> Self {
+        match *ids {
             [] => Self::None,
             [id] => Self::One(id),
             [first, second] => Self::Two([first, second]),
-            _ => Self::Many(ids),
+            _ => Self::Many(ids.into()),
         }
     }
 }
@@ -127,22 +315,59 @@ pub struct Node {
     pub children: Children,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Program {
     pub nodes: Vec<Node>,
     pub root: Id,
-    pub globals: BTreeSet<String>,
-    pub variables: BTreeSet<String>,
+    pub words: Words,
+    pub texts: Vec<Vec<u16>>,
+    pub operators: Vec<Op>,
+    /// In the order of the source.
+    pub functions: Vec<Function>,
+    pub imports: Vec<Import>,
+    pub globals: Vec<Word>,
+    pub variables: Vec<Word>,
     pub wildcard_modules: BTreeSet<String>,
-    pub functions: BTreeMap<String, Id>,
     /// Nodes visited by a walk of `children` from the root, counted once per
     /// visit: the size a leaderboard charges against its code budget.
     pub tree_size: usize,
+    /// Whether some node has a flaw that `parse::validate` reports.
+    pub flawed: bool,
+}
+impl Program {
+    pub fn operators(&self, operators: Operators) -> &[Op] {
+        let first = operators.first as usize;
+        &self.operators[first..first + operators.count as usize]
+    }
+    /// The name of the function whose node this is.
+    pub fn function_name(&self, node: Id) -> &str {
+        match self.nodes[node].form {
+            Form::Function(number) => &self.words[self.functions[number as usize].name],
+            _ => "",
+        }
+    }
+    /// Where a name is among the locals of a function.
+    pub fn local(&self, function: u32, name: Word) -> Option<usize> {
+        let locals = &self.functions[function as usize].locals;
+        if locals.len() <= 32 {
+            return locals.iter().position(|local| *local == name);
+        }
+        let text = &self.words[name];
+        locals
+            .binary_search_by(|local| self.words[*local].cmp(text))
+            .ok()
+    }
+    /// The last function of this name defined at the top level.
+    pub fn function(&self, name: &str) -> Option<&Function> {
+        let named = |function: &&Function| function.global && self.words[function.name] == *name;
+        self.functions.iter().rev().find(named)
+    }
 }
 
+/// The members each of `BAGS` has.
 #[derive(Default)]
 pub struct Environment {
-    pub members: BTreeMap<String, BTreeMap<String, Literal>>,
+    pub members: [BTreeSet<String>; BAGS.len()],
 }
 
 pub const BAGS: &[&str] = &[
@@ -291,18 +516,4 @@ pub mod builtin {
     /// Scheduler requests that are not script builtins.
     pub const TERMINATED: u16 = 1000;
     pub const ERROR: u16 = 1001;
-}
-
-pub fn constant(name: &str) -> Option<Literal> {
-    Some(match name {
-        "True" => Literal::Bool(true),
-        "False" => Literal::Bool(false),
-        "None" => Literal::None,
-        "North" => Literal::Direction(0),
-        "East" => Literal::Direction(1),
-        "South" => Literal::Direction(2),
-        "West" => Literal::Direction(3),
-        bag if BAGS.contains(&bag) => Literal::Bag(bag.into()),
-        _ => return None,
-    })
 }

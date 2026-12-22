@@ -1155,10 +1155,7 @@ fn failure(execution: &Execution) -> Json {
         .filter_map(|scope| vm.scopes[*scope as usize].function)
         .map(|location| {
             let code = &vm.codes[location.module as usize];
-            let name = match &code.program.nodes[location.node].form {
-                crate::ast::Form::Function { name, .. } => name,
-                _ => "",
-            };
+            let name = code.program.function_name(location.node);
             json!({"module": &*code.name, "function": name})
         })
         .collect();

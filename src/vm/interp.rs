@@ -876,16 +876,15 @@ impl Vm {
                     let arguments = check!(
                         self.sequence_len(code.cached(node as usize).expect("function arguments"))
                     );
-                    let Form::Function {
-                        name, parameters, ..
-                    } = &code.program.nodes[node as usize].form
-                    else {
+                    let Form::Function(number) = code.program.nodes[node as usize].form else {
                         unreachable!()
                     };
-                    let parameters = parameters.len();
+                    let function = &code.program.functions[number as usize];
+                    let parameters = function.parameters.len();
                     let defaults = unit.defaults.len() - 1;
                     if arguments > parameters || parameters - arguments > defaults {
                         if self.observe_nodes {
+                            let name = &code.program.words[function.name];
                             let name = name.encode_utf16().collect();
                             let values = check!(self.sequence(code.cached(node as usize).unwrap()));
                             let name = self.heap.text(name);
@@ -1053,11 +1052,11 @@ impl Vm {
                         Some(Is::Number(index)) => index as usize,
                         _ => unreachable!(),
                     };
-                    let Form::Import { modules, .. } =
-                        &self.codes[module as usize].program.nodes[node as usize].form
-                    else {
+                    let program = &self.codes[module as usize].program;
+                    let Form::Import(import) = program.nodes[node as usize].form else {
                         unreachable!()
                     };
+                    let modules = &program.imports[import as usize].modules;
                     let Some(name) = modules.get(index).cloned() else {
                         thread.stack.pop();
                         continue;
@@ -1243,18 +1242,17 @@ impl Vm {
         location: Location,
         module: Value,
     ) -> Result<()> {
-        let Form::Import {
+        let program = &self.codes[location.module as usize].program;
+        let Form::Import(import) = program.nodes[location.node].form else {
+            unreachable!()
+        };
+        let ast::Import {
             unpack,
             unpack_all,
             variables,
             is_static,
             ..
-        } = self.codes[location.module as usize].program.nodes[location.node]
-            .form
-            .clone()
-        else {
-            unreachable!()
-        };
+        } = program.imports[import as usize].clone();
         let Some(Object::Module(metadata)) = self.heap.get(module) else {
             unreachable!()
         };

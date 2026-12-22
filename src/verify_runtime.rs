@@ -41,8 +41,10 @@ pub fn snapshot(execution: &Execution) -> Result<Json, String> {
             );
         }
         let current = state.active.current.map(|location| {
-            let node = &execution.vm.codes[location.module as usize].program.nodes[location.node];
-            json!([ast_trace::details(&node.form).0, node.start, node.end])
+            let program = &execution.vm.codes[location.module as usize].program;
+            let node = &program.nodes[location.node];
+            let (kind, _) = ast_trace::details(program, &node.form);
+            json!([kind, node.start, node.end])
         });
         states.push(json!({"id":state.drone_id,"ops":bits(state.op_count),"start":bits(state.start_ops),"last_consumed":bits(state.last_consumed),
             "awaited":state.awaited.map_or(-1,|id|id as i32),"value":execution.vm.heap.graph_shape(state.active.value).map_err(|error|format!("snapshot return: {error:?}"))?,

@@ -1201,23 +1201,22 @@ impl Vm {
         if known != Value::Null {
             return Ok(known);
         }
-        let Form::Literal(literal) = &self.codes[origin].program.nodes[node as usize].form else {
+        let program = &self.codes[origin].program;
+        let Form::Literal(literal) = program.nodes[node as usize].form else {
             unreachable!()
         };
         let value = match literal {
-            Literal::Number(x) => Value::Number(*x),
-            Literal::Bool(x) => Value::Bool(*x),
+            Literal::Number(x) => Value::Number(x),
+            Literal::Bool(x) => Value::Bool(x),
             Literal::None => Value::None,
-            Literal::Direction(x) => Value::Direction(*x),
-            Literal::Text(units) => {
-                let units = units.clone();
-                self.heap.text(units)
-            }
-            Literal::Bag(name) => {
-                let name = name.clone();
-                host.constant_bag(&name, &mut self.heap)?
-            }
-            Literal::Resource { bag, name } => host.resource_value(bag, name, &mut self.heap)?,
+            Literal::Direction(x) => Value::Direction(x),
+            Literal::Text(text) => self.heap.text(program.texts[text as usize].clone()),
+            Literal::Bag(bag) => host.constant_bag(ast::BAGS[usize::from(bag)], &mut self.heap)?,
+            Literal::Resource { bag, name } => host.resource_value(
+                ast::BAGS[usize::from(bag)],
+                &program.words[name],
+                &mut self.heap,
+            )?,
         };
         self.codes[origin].literals[slot] = value;
         Ok(value)
@@ -1563,8 +1562,16 @@ for i in range(3):
             vm.defer_functions = defer;
             let mut thread = vm.start("entry", MonoRandom::new(1), 0.0, 0).unwrap();
             let module = vm.loaded["entry"];
-            let unused = vm.codes[module as usize].program.functions["unused"];
-            let outer = vm.codes[module as usize].program.functions["outer"];
+            let unused = vm.codes[module as usize]
+                .program
+                .function("unused")
+                .unwrap()
+                .node;
+            let outer = vm.codes[module as usize]
+                .program
+                .function("outer")
+                .unwrap()
+                .node;
             assert_eq!(
                 vm.function_locals_v1(Location {
                     module,

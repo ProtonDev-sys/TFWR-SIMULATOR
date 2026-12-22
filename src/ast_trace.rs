@@ -1,5 +1,5 @@
 //! Canonical, development-only AST records for original-parser comparisons.
-use crate::ast::{Form, Id, Literal, Program};
+use crate::ast::{BAGS, Form, Id, Literal, Program, Word};
 
 #[derive(Debug)]
 pub struct Record {
@@ -18,7 +18,12 @@ pub fn text_units(value: &[u16]) -> String {
     }
 }
 
-pub(crate) fn details(form: &Form) -> (&'static str, String) {
+pub(crate) fn details(program: &Program, form: &Form) -> (&'static str, String) {
+    let words = &program.words;
+    let text = |names: &[Word]| {
+        let names: Vec<&str> = names.iter().map(|name| &words[*name]).collect();
+        names.join("\u{1f}")
+    };
     match form {
         Form::Sequence => ("SequenceNode", String::new()),
         Form::Literal(value) => (
@@ -27,51 +32,60 @@ pub(crate) fn details(form: &Form) -> (&'static str, String) {
                 Literal::Number(number) => format!("number:{:016X}", number.to_bits()),
                 Literal::Bool(value) => format!("bool:{}", u8::from(*value)),
                 Literal::None => "none".into(),
-                Literal::Text(text) => format!("text:{}", text_units(text)),
+                Literal::Text(text) => {
+                    format!("text:{}", text_units(&program.texts[*text as usize]))
+                }
                 Literal::Direction(direction) => format!("direction:{direction}"),
-                Literal::Bag(name) => format!("bag:{name}"),
-                Literal::Resource { bag, name } => format!("resource:{bag}.{name}"),
+                Literal::Bag(bag) => format!("bag:{}", BAGS[usize::from(*bag)]),
+                Literal::Resource { bag, name } => {
+                    format!("resource:{}.{}", BAGS[usize::from(*bag)], &words[*name])
+                }
             },
         ),
-        Form::Name(name) => ("ValueNode", name.clone()),
+        Form::Name(name) => ("ValueNode", words[*name].into()),
         Form::Binary { op, category } => {
             ("BinaryExprNode", format!("{op}\u{1f}{}", *category as u8))
         }
         Form::Unary(op) => ("UnaryExprNode", op.to_string()),
-        Form::Comparison(ops) => ("ComparisonNode", ops.join("\u{1f}")),
-        Form::Assignment(op) => ("AssignmentNode", op.to_string()),
-        Form::Definition { name, is_static } => {
-            ("DefNode", format!("{name}\u{1f}{}", u8::from(*is_static)))
+        Form::Comparison(operators) => {
+            let operators: Vec<&str> = program
+                .operators(*operators)
+                .iter()
+                .map(|op| &**op)
+                .collect();
+            ("ComparisonNode", operators.join("\u{1f}"))
         }
-        Form::Function {
-            name,
-            parameters,
-            locals,
-        } => (
-            "FunctionNode",
-            format!(
-                "{name}\u{1e}{}\u{1e}{}",
-                parameters.join("\u{1f}"),
-                locals.iter().cloned().collect::<Vec<_>>().join("\u{1f}")
-            ),
+        Form::Assignment(op) => ("AssignmentNode", op.to_string()),
+        Form::Definition { name, is_static } => (
+            "DefNode",
+            format!("{}\u{1f}{}", &words[*name], u8::from(*is_static)),
         ),
-        Form::Import {
-            modules,
-            unpack,
-            unpack_all,
-            variables,
-            is_static,
-        } => (
-            "ImportNode",
-            format!(
-                "{}\u{1e}{}\u{1e}{}\u{1e}{}\u{1e}{}",
-                modules.join("\u{1f}"),
-                u8::from(*unpack),
-                u8::from(*unpack_all),
-                variables.join("\u{1f}"),
-                u8::from(*is_static)
-            ),
-        ),
+        Form::Function(function) => {
+            let function = &program.functions[*function as usize];
+            (
+                "FunctionNode",
+                format!(
+                    "{}\u{1e}{}\u{1e}{}",
+                    &words[function.name],
+                    text(&function.parameters),
+                    text(&function.locals)
+                ),
+            )
+        }
+        Form::Import(import) => {
+            let import = &program.imports[*import as usize];
+            (
+                "ImportNode",
+                format!(
+                    "{}\u{1e}{}\u{1e}{}\u{1e}{}\u{1e}{}",
+                    import.modules.join("\u{1f}"),
+                    u8::from(import.unpack),
+                    u8::from(import.unpack_all),
+                    import.variables.join("\u{1f}"),
+                    u8::from(import.is_static)
+                ),
+            )
+        }
         Form::If => ("BranchNode", "if".into()),
         Form::While => ("BranchNode", "while".into()),
         Form::For { .. } => ("ForNode", String::new()),
@@ -94,7 +108,7 @@ pub fn records(program: &Program) -> Vec<Record> {
     let mut stack: Vec<(Id, String)> = vec![(program.root, "r".into())];
     while let Some((id, path)) = stack.pop() {
         let node = &program.nodes[id];
-        let (kind, payload) = details(&node.form);
+        let (kind, payload) = details(program, &node.form);
         records.push(Record {
             path: path.clone(),
             kind,

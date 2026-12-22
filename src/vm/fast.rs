@@ -537,7 +537,7 @@ impl Engine {
         let id = self.modules.len() as u32;
         let first = self.functions.len() as u32;
         self.functions
-            .extend(code.functions.iter().map(|function| Function_ {
+            .extend(program.functions.iter().map(|function| Function_ {
                 module: id,
                 node: function.node,
                 unit: None,
@@ -733,16 +733,17 @@ impl Engine {
         let unit = Rc::clone(&drone.frame.unit);
         let site = &unit.rare.imports[site];
         let program = Arc::clone(&self.modules[drone.frame.module as usize].program);
-        let Form::Import {
+        let Form::Import(import) = program.nodes[site.node as usize].form else {
+            return abort("not an import");
+        };
+        let ast::Import {
             modules,
             unpack,
             unpack_all,
             variables,
             is_static,
-        } = &program.nodes[site.node as usize].form
-        else {
-            return abort("not an import");
-        };
+            ..
+        } = &program.imports[import as usize];
         loop {
             let position = match window[index].plain_number() {
                 Some(position) => position as usize,
@@ -868,12 +869,18 @@ impl Engine {
         if module.literals.len() <= slot {
             module.literals.resize(slot + 1, Value::Null);
         }
-        let Form::Literal(literal) = &module.program.nodes[node].form else {
+        let Form::Literal(literal) = module.program.nodes[node].form else {
             return abort("not a literal");
         };
         let value = match literal {
-            Literal::Text(units) => self.vm.heap.text(units.clone()),
-            Literal::Bag(name) => self.host.constant_bag(name, &mut self.vm.heap)?,
+            Literal::Text(text) => {
+                let text = &module.program.texts[text as usize];
+                self.vm.heap.text(text.clone())
+            }
+            Literal::Bag(bag) => {
+                let name = ast::BAGS[usize::from(bag)];
+                self.host.constant_bag(name, &mut self.vm.heap)?
+            }
             _ => return abort("plain literal"),
         };
         module.literals[slot] = value;
