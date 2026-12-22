@@ -542,8 +542,6 @@ struct FreeCells {
     /// Otherwise the whole farm is one level, and the search is repeated only
     /// up to the cell that was drawn.
     level: Option<LevelSearch>,
-    walk: Vec<u16>,
-    seen: Vec<bool>,
 }
 #[derive(Clone, Copy, Debug)]
 struct LevelSearch {
@@ -553,8 +551,111 @@ struct LevelSearch {
     /// `World::snake_cells` when the search was made.
     occupied: [u64; LevelSearch::WORDS],
 }
+/// Cells of a row the search went through one after another.
+#[derive(Clone, Copy, Default)]
+struct Walk {
+    row: u8,
+    west: u8,
+    east: u8,
+    eastward: bool,
+}
 impl LevelSearch {
     const WORDS: usize = 16;
+
+    fn covers(size: Size) -> bool {
+        size.width < 64 && size.height <= 64 && size.width * size.height <= 64 * Self::WORDS as i32
+    }
+    /// The cells of a row that are taken, the westmost lowest.
+    #[inline]
+    fn taken(&self, row: usize) -> u64 {
+        let first = row * self.size.width as usize;
+        let after = self.occupied.get(first / 64 + 1).copied().unwrap_or(0);
+        let words = u128::from(self.occupied[first / 64]) | u128::from(after) << 64;
+        (words >> (first % 64)) as u64
+    }
+    /// The free cell the game's search finds after `remaining` others.
+    ///
+    /// The game puts the cells north, east, south and west of one it finds on
+    /// a stack and drops those it has seen when they come off. So it goes west
+    /// as long as it can, and east as long as there is nothing to the south.
+    /// Both are done here in one step. The other cells beside such a walk are
+    /// looked at when the search comes back to it.
+    fn find(&self, mut remaining: usize) -> Position {
+        let height = self.size.height as usize;
+        // Row `y` is at `y + 1`. What is not on the farm counts as seen.
+        let mut seen = [u64::MAX; 66];
+        seen[1..=height].fill(u64::MAX << self.size.width);
+        // Every walk goes through at least one cell.
+        let mut walks = [Walk::default(); 64 * Self::WORDS];
+        let mut count = 0;
+        let (mut x, mut y) = (self.origin.x as usize, self.origin.y as usize);
+        let mut eastward = false;
+        // The search does not find the cell it starts from.
+        let mut found = !(1_u64 << x);
+        loop {
+            let up_to = |x: usize| (2_u64 << x) - 1;
+            let (west, east) = if eastward {
+                let unseen = (seen[y + 1] >> x).trailing_zeros();
+                let south = (!seen[y] >> x).trailing_zeros();
+                (x, x + unseen.min(south + 1) as usize - 1)
+            } else {
+                let before = seen[y + 1] & (up_to(x) >> 1);
+                (64 - before.leading_zeros() as usize, x)
+            };
+            let cells = up_to(east) & (u64::MAX << west);
+            seen[y + 1] |= cells;
+            found &= cells & !self.taken(y);
+            let more = found.count_ones() as usize;
+            if remaining < more {
+                if !eastward {
+                    remaining = more - 1 - remaining;
+                }
+                for _ in 0..remaining {
+                    found &= found - 1;
+                }
+                return Position::new(found.trailing_zeros() as i32, y as i32);
+            }
+            remaining -= more;
+            found = u64::MAX;
+            walks[count] = Walk {
+                row: y as u8,
+                west: west as u8,
+                east: east as u8,
+                eastward,
+            };
+            count += 1;
+            loop {
+                let walk = &mut walks[count - 1];
+                y = usize::from(walk.row);
+                let cells = up_to(usize::from(walk.east)) & (u64::MAX << walk.west);
+                let south = cells & !seen[y];
+                let beside = cells & !(seen[y + 1] >> 1);
+                let open = south | beside | cells & !seen[y + 2];
+                if open == 0 {
+                    count -= 1;
+                    continue;
+                }
+                // The search comes back to the cell it saw last first.
+                if walk.eastward {
+                    x = open.ilog2() as usize;
+                    walk.east = x as u8;
+                } else {
+                    x = open.trailing_zeros() as usize;
+                    walk.west = x as u8;
+                }
+                eastward = false;
+                if south >> x & 1 != 0 {
+                    y -= 1;
+                } else if beside >> x & 1 != 0 {
+                    x += 1;
+                    eastward = true;
+                } else {
+                    y += 1;
+                }
+                break;
+            }
+        }
+    }
 }
 impl FreeCells {
     fn len(&self) -> usize {
@@ -562,53 +663,10 @@ impl FreeCells {
             .as_ref()
             .map_or(self.listed.len(), |level| level.count)
     }
-    fn get(&mut self, index: usize) -> Position {
-        let Some(level) = &self.level else {
-            return self.listed[index];
-        };
-        // The grid with a border that counts as already seen.
-        let width = level.size.width as usize;
-        let row = width + 2;
-        let cells = row * (level.size.height as usize + 2);
-        self.seen.clear();
-        self.seen.resize(cells, false);
-        self.seen[..row].fill(true);
-        self.seen[cells - row..].fill(true);
-        for edge in (row..cells - row).step_by(row) {
-            self.seen[edge] = true;
-            self.seen[edge + row - 1] = true;
-        }
-        let bordered =
-            |position: Position| row * (position.y as usize + 1) + position.x as usize + 1;
-        let mut remaining = index;
-        let mut at = bordered(level.origin);
-        self.seen[at] = true;
-        self.walk.clear();
-        loop {
-            // The game puts north, east, south and west on its stack, so west
-            // comes off first. Cells already seen would be dropped then.
-            let mut next = 0;
-            for neighbour in [at + row, at + 1, at - row, at - 1] {
-                if !self.seen[neighbour] {
-                    if next != 0 {
-                        self.walk.push(next as u16);
-                    }
-                    next = neighbour;
-                }
-            }
-            while next == 0 || self.seen[next] {
-                next = self.walk.pop().expect("the drawn cell is on the farm") as usize;
-            }
-            at = next;
-            self.seen[at] = true;
-            let (x, y) = (at % row - 1, at / row - 1);
-            let cell = y * width + x;
-            if level.occupied[cell / 64] & (1 << (cell % 64)) == 0 {
-                if remaining == 0 {
-                    return Position::new(x as i32, y as i32);
-                }
-                remaining -= 1;
-            }
+    fn get(&self, index: usize) -> Position {
+        match &self.level {
+            Some(level) => level.find(index),
+            None => self.listed[index],
         }
     }
 }
@@ -1746,8 +1804,7 @@ impl World {
                 .stock
                 .contains_scaled(&self.def(apple_id).cost.amounts, multiplier);
             if can_pay
-                && let Some(next) =
-                    self.choose_snake_target(&mut snake.free_cells, Some(position))?
+                && let Some(next) = self.choose_snake_target(&snake.free_cells, Some(position))?
             {
                 let base = &self.catalogue.entity_defs[apple_id as usize].cost.amounts;
                 self.stock.remove_scaled_partially(base, multiplier);
@@ -1833,7 +1890,7 @@ impl World {
     }
     fn choose_snake_target(
         &mut self,
-        free: &mut FreeCells,
+        free: &FreeCells,
         current: Option<Position>,
     ) -> Result<Option<Position>> {
         let count = free.len();
@@ -1872,7 +1929,7 @@ impl World {
             || self.cells.iter().all(|cell| cell.depth == depth);
         let (same_surface, has_free_cell) = if snake.surface_size == self.size
             && all_same_depth
-            && (!needs_target_order || self.snake_cells.len() <= LevelSearch::WORDS)
+            && (!needs_target_order || LevelSearch::covers(self.size))
         {
             debug_assert!(self.cells.iter().enumerate().all(|(index, cell)| {
                 self.snake_cell_is_free(cell)
@@ -1921,7 +1978,7 @@ impl World {
                 .and_then(|id| self.entity(id))
                 .is_none_or(|entity| self.entity_def(entity).can_be_overplanted);
             let next = if overplantable && can_pay {
-                self.choose_snake_target(&mut snake.free_cells, Some(apple.next))?
+                self.choose_snake_target(&snake.free_cells, Some(apple.next))?
             } else {
                 None
             };
@@ -1991,7 +2048,7 @@ impl World {
             .target
             .as_ref()
             .is_some_and(|target| target.next == position)
-            && let Some(next) = self.choose_snake_target(&mut snake.free_cells, None)?
+            && let Some(next) = self.choose_snake_target(&snake.free_cells, None)?
         {
             let target = snake.target.as_mut().unwrap();
             target.next = next;
@@ -4348,7 +4405,7 @@ impl World {
 
 #[cfg(test)]
 mod free_cells_tests {
-    use super::{Direction, FreeCells, LevelSearch, Position, Size};
+    use super::{Direction, LevelSearch, Position, Size};
 
     /// The game's search: every free cell in the order it is found.
     fn search(origin: Position, size: Size, occupied: &[u64; LevelSearch::WORDS]) -> Vec<Position> {
@@ -4374,9 +4431,10 @@ mod free_cells_tests {
     #[test]
     fn repeated_searches_find_the_same_cells() {
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut free = FreeCells::default();
-        for (width, height) in [(1, 3), (3, 3), (4, 7), (8, 8), (32, 32)] {
+        let sizes = [(1, 3), (3, 3), (4, 7), (8, 8), (32, 32)];
+        for (width, height) in sizes.into_iter().chain([(63, 16), (16, 64), (31, 33)]) {
             let size = Size { width, height };
+            assert!(LevelSearch::covers(size));
             for _ in 0..20 {
                 let mut draw = |limit: i32| {
                     state ^= state << 13;
@@ -4391,15 +4449,15 @@ mod free_cells_tests {
                     occupied[cell / 64] |= 1 << (cell % 64);
                 }
                 let expected = search(origin, size, &occupied);
-                free.level = Some(LevelSearch {
+                let level = LevelSearch {
                     origin,
                     size,
                     count: expected.len(),
                     occupied,
-                });
+                };
                 for _ in 0..expected.len().min(20) {
                     let index = draw(expected.len() as i32) as usize;
-                    assert_eq!(free.get(index), expected[index]);
+                    assert_eq!(level.find(index), expected[index]);
                 }
             }
         }
