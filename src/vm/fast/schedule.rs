@@ -461,6 +461,11 @@ impl Engine {
                 let ops = world.till_below(id)?;
                 return Ok(Some((Value::None, ops)));
             }
+            (builtin::GET_COMPANION, [], _) => {
+                let companion = world.companion_below(id)?;
+                let value = world.world_value(&mut self.vm.heap, companion)?;
+                return Ok(Some((value, world.operation_ops)));
+            }
             (builtin::PLANT, [entity], _)
                 if let Is::Resource { category: 1, index } = entity.kind()
                     && (index as usize) < world.catalogue.entity_defs.len() =>

@@ -777,19 +777,7 @@ impl World {
                 Value::Bool(success)
             }
             Action::NumUnlocked(name) => Value::Number(self.num_unlocked(&name) as f64),
-            Action::Companion => self
-                .at(position)
-                .entity
-                .and_then(|id| {
-                    if Self::is_field(id) {
-                        self.field_companion(id, position)
-                    } else {
-                        self.entity(id)?.companion()
-                    }
-                })
-                .map_or(Value::None, |(def_id, p)| {
-                    Value::Companion(def_id as usize, p)
-                }),
+            Action::Companion => self.companion_below(drone_id)?,
             Action::Measure(direction) => {
                 self.measure(drone_id, self.sense_position(position, direction))?
             }
@@ -928,6 +916,20 @@ impl World {
         };
         debug_assert_eq!(ripe, cell.entity.is_some_and(|id| self.harvestable(id)));
         ripe
+    }
+    /// The companion that what is below a drone wants.
+    pub(crate) fn companion_below(&self, drone_id: usize) -> Result<Value> {
+        let position = self.over(drone_id)?;
+        let companion = self.at(position).entity.and_then(|id| {
+            if Self::is_field(id) {
+                self.field_companion(id, position)
+            } else {
+                self.entity(id)?.companion()
+            }
+        });
+        Ok(companion.map_or(Value::None, |(def_id, target)| {
+            Value::Companion(def_id as usize, target)
+        }))
     }
     pub(crate) fn ground_value(&self, position: Position) -> Value {
         let cell = self.at(position);
