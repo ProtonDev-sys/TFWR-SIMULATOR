@@ -48,9 +48,6 @@ pub(super) struct Fields {
     pub enabled: bool,
     live: usize,
     all: Vec<Field>,
-    /// Kinds of the draws buffered by `poly`, for the refill `known`.
-    kinds: Vec<u8>,
-    known: Option<u64>,
 }
 impl Fields {
     pub fn is_empty(&self) -> bool {
@@ -78,50 +75,6 @@ impl Grass {
         }
         .duration(self.mean, 1.0)
     }
-}
-
-// Companions. Each cell draws offsets of -3 to 3 on both axes until one is
-// at most three steps away, then plants until one is not grass. A draw's kind
-// holds what it means as an offset in bits 0..=2 and as a plant in bits 3..=4.
-
-/// Offsets that are accepted, by `x + 3 | y + 3 << 3`.
-const NEAR: u64 = {
-    let mut near = 0;
-    let mut index = 0;
-    while index < 64 {
-        let (x, y) = ((index & 7) - 3, (index >> 3) - 3);
-        let steps = (if x < 0 { -x } else { x }) + (if y < 0 { -y } else { y });
-        if x < 4 && y < 4 && steps != 0 && steps <= 3 {
-            near |= 1 << index;
-        }
-        index += 1;
-    }
-    near
-};
-/// Padding after the last kind that matches nothing.
-const PADDING: usize = 16;
-
-/// The kind of a draw: `between(-3, 4) + 3 | below(4) << 3`. The products of
-/// a draw below 2^31 - 1 with 7 and 4 over 2^31 - 1 are never close enough
-/// to an integer for the original's floating point to round differently.
-#[inline(always)]
-fn kind_of(word: u32) -> u8 {
-    const LEAST: [i32; 6] = {
-        let mut least = [0; 6];
-        let mut index = 0;
-        while index < 6 {
-            least[index] = ((index as u64 + 1) * 0x7fff_ffff).div_ceil(7) as i32;
-            index += 1;
-        }
-        least
-    };
-    let draw = (word & 0x7fff_ffff) as i32;
-    let draw = draw - i32::from(draw == i32::MAX);
-    let mut offset = 0;
-    for least in LEAST {
-        offset += i32::from(draw >= least);
-    }
-    (offset | draw >> 29 << 3) as u8
 }
 
 impl World {
@@ -179,19 +132,6 @@ impl World {
         }
         let cell = (position.x - field.corner.x) * field.size + position.y - field.corner.y;
         Some(self.companion(position, field.companions[cell as usize]))
-    }
-    fn companion(&self, position: Position, code: u16) -> (u16, Position) {
-        let target = Position::new(
-            position.x + i32::from(code & 7) - 3,
-            position.y + i32::from(code >> 3 & 7) - 3,
-        );
-        let plant = match code >> 6 {
-            0 => self.ids.grass,
-            1 => self.ids.bush,
-            2 => self.ids.carrot,
-            _ => self.ids.tree,
-        };
-        (plant, self.size.wrap(target))
     }
     /// Takes the grass at a cell out of its field.
     pub(super) fn leave_field(&mut self, id: EntityId, position: Position) {
@@ -291,8 +231,7 @@ impl World {
             self.settle_fields()?;
             return self.remove_maze(corner, size);
         };
-        let fields = &mut self.fields;
-        let field = &mut fields.all[index];
+        let field = &mut self.fields.all[index];
         field.state = State::Grass;
         field.planted = self.clock.now;
         field.left.clear();
@@ -304,7 +243,11 @@ impl World {
             field.companions.reserve(cells);
             field.draws.reserve(cells * draws * 4);
         }
-        let choices = &mut (&mut fields.kinds, &mut fields.known);
+        let mut choose = |poly: &mut BufferedCrypto, count, companions: &mut Vec<u16>| {
+            // Grass is the first plant.
+            let each = |code| companions.push(code);
+            self.companions.choose(poly, 0, count, each)
+        };
         let mut done = 0;
         while done < cells {
             // Whole cells whose draws from `various` are buffered. Until
@@ -314,14 +257,14 @@ impl World {
                 let bytes = run * draws * 4;
                 field.draws.extend_from_slice(&various.buffered()[..bytes]);
                 various.consume(bytes);
-                choose_companions(poly, choices.0, choices.1, run, &mut field.companions)?;
+                choose(poly, run, &mut field.companions)?;
                 done += run;
             } else {
                 for _ in 1..draws {
                     let word = various.next_word().map_err(stream_error)?;
                     field.draws.extend_from_slice(&word.to_le_bytes());
                 }
-                choose_companions(poly, choices.0, choices.1, 1, &mut field.companions)?;
+                choose(poly, 1, &mut field.companions)?;
                 let word = various.next_word().map_err(stream_error)?;
                 field.draws.extend_from_slice(&word.to_le_bytes());
                 done += 1;
@@ -590,152 +533,6 @@ impl Field {
             },
             removed: false,
             pending_timers: 0,
-        }
-    }
-}
-
-/// Draws the companions of `count` cells of grass.
-fn choose_companions(
-    poly: &mut BufferedCrypto,
-    kinds: &mut Vec<u8>,
-    known: &mut Option<u64>,
-    count: usize,
-    companions: &mut Vec<u16>,
-) -> Result<()> {
-    let mut left = count;
-    while left > 0 {
-        if *known != Some(poly.refill_id()) {
-            *known = Some(poly.refill_id());
-            let words = poly.buffer().as_chunks::<4>().0;
-            kinds.clear();
-            kinds.extend(words.iter().map(|word| kind_of(u32::from_le_bytes(*word))));
-            // Offset 7 is never near, and plant 0 is grass.
-            kinds.resize(words.len() + PADDING, 7);
-        }
-        let mut at = (poly.buffer().len() - poly.buffered().len()) / 4;
-        let end = kinds.len() - PADDING;
-        'cells: while left > 0 {
-            let mut next = at;
-            let code = loop {
-                let Some(eight) = kinds.get(next..next + 8) else {
-                    break 'cells;
-                };
-                let eight = u64::from_le_bytes(eight.try_into().unwrap());
-                // Four pairs as indices of `NEAR` in 16 bits each.
-                let pairs = (eight & 0x0007_0007_0007_0007) | (eight >> 5 & 0x0038_0038_0038_0038);
-                let near = |pair: u32| NEAR >> (pairs >> (16 * pair) & 63) & 1;
-                let accepted = near(0) | near(1) << 1 | near(2) << 2 | near(3) << 3;
-                if accepted != 0 {
-                    let pair = accepted.trailing_zeros();
-                    next += 2 * pair as usize + 2;
-                    break (pairs >> (16 * pair) & 63) as u16;
-                }
-                next += 8;
-            };
-            let plant = loop {
-                let Some(four) = kinds.get(next..next + 4) else {
-                    break 'cells;
-                };
-                let four = u32::from_le_bytes(four.try_into().unwrap()) & 0x1818_1818;
-                if four != 0 {
-                    let skipped = four.trailing_zeros() / 8;
-                    next += skipped as usize + 1;
-                    break (four >> (8 * skipped + 3) & 3) as u16;
-                }
-                next += 4;
-            };
-            if next > end {
-                break;
-            }
-            companions.push(code | plant << 6);
-            at = next;
-            left -= 1;
-        }
-        let position = poly.buffer().len() - poly.buffered().len();
-        poly.consume(4 * at - position);
-        if left == 0 {
-            break;
-        }
-        // This cell's draws reach past the buffer: one at a time.
-        let code = loop {
-            let mut axis = || poly.between(-3, 4).map_err(stream_error);
-            let (x, y) = (axis()?, axis()?);
-            let code = (x + 3) | (y + 3) << 3;
-            if NEAR >> code & 1 != 0 {
-                break code as u16;
-            }
-        };
-        let plant = loop {
-            let plant = poly.below(4).map_err(stream_error)?;
-            if plant != 0 {
-                break plant as u16;
-            }
-        };
-        companions.push(code | plant << 6);
-        left -= 1;
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::streams::Entropy;
-
-    #[test]
-    fn kinds_match_the_original_draws() {
-        let meaning = |word: u32| {
-            let double = BufferedCrypto::double_of(word);
-            let offset = crate::numeric::mono_i32(double * 7.0);
-            let plant = crate::numeric::mono_i32(double * 4.0);
-            (offset | plant << 3) as u8
-        };
-        let check = |word: u32| assert_eq!(kind_of(word), meaning(word), "{word}");
-        for parts in [4_u64, 7] {
-            for part in 0..=parts {
-                let edge = part * 0x7fff_ffff / parts;
-                for word in edge.saturating_sub(3)..=(edge + 3).min(0x7fff_ffff) {
-                    check(word as u32);
-                    check(word as u32 | 1 << 31);
-                }
-            }
-        }
-        let mut word = 1_u32;
-        for _ in 0..100_000 {
-            word = word.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            check(word);
-        }
-    }
-    #[test]
-    fn companions_match_one_draw_at_a_time() {
-        for buffer in [8, 40, 200, 4096] {
-            let stream = || BufferedCrypto::new(3, buffer, 1, Entropy::seeded(9)).unwrap();
-            let (mut fast, mut slow) = (stream(), stream());
-            let (mut kinds, mut known) = (vec![], None);
-            for count in [1, 3, 341, 7, 1024, 2, 900] {
-                let mut actual = vec![];
-                choose_companions(&mut fast, &mut kinds, &mut known, count, &mut actual).unwrap();
-                let expected: Vec<u16> = (0..count)
-                    .map(|_| {
-                        let (x, y) = loop {
-                            let x = slow.between(-3, 4).unwrap();
-                            let y = slow.between(-3, 4).unwrap();
-                            if (x, y) != (0, 0) && x.abs() + y.abs() <= 3 {
-                                break (x, y);
-                            }
-                        };
-                        let plant = loop {
-                            let plant = slow.below(4).unwrap();
-                            if plant != 0 {
-                                break plant;
-                            }
-                        };
-                        ((x + 3) | (y + 3) << 3 | plant << 6) as u16
-                    })
-                    .collect();
-                assert_eq!(actual, expected, "buffer {buffer} count {count}");
-                assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
-            }
         }
     }
 }

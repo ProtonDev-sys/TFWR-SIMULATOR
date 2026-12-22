@@ -1,8 +1,8 @@
-//! The random streams' two loops, with the widest vectors the processor has.
+//! Loops over random draws, with the widest vectors the processor has.
 //!
 //! This is the crate's only unsafe code: loads and stores through references
 //! to arrays of the vector's size, and calls behind a test for the features
-//! they need. Both loops also exist without vectors, and must give the same.
+//! they need. Every loop also exists without vectors, and must give the same.
 #![allow(unsafe_code)]
 
 /// Fills `output` with the low bytes of draws that each subtract the draws 34
@@ -40,7 +40,7 @@ pub fn lagged_draws(last: &mut [i32; 55], output: &mut [u8]) {
     } else {
         output
     };
-    const BLOCK: usize = 4096;
+    const BLOCK: usize = 256;
     let mut history = [0_i32; 55 + BLOCK + 32];
     for chunk in output.chunks_mut(BLOCK) {
         let count = chunk.len();
@@ -108,9 +108,129 @@ pub fn mix_words(state: &mut u64, words: &mut [[u8; 8]]) {
     }
 }
 
+/// How four draws compare: whether, in this order, the second is less than
+/// the first, the third than the first, the fourth than the first, the third
+/// than the second, the fourth than the second and the fourth than the third.
+#[inline(always)]
+pub fn ranks(draws: [i32; 4]) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::*;
+        // SAFETY: every such processor has these instructions, and the array
+        // has the vector's size.
+        unsafe {
+            let draws = _mm_loadu_si128(draws.as_ptr().cast());
+            let earlier = _mm_shuffle_epi32::<0b01_00_00_00>(draws);
+            let later = _mm_shuffle_epi32::<0b10_11_10_01>(draws);
+            let first = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(earlier, later)));
+            let earlier = _mm_shuffle_epi32::<0b10_01_10_01>(draws);
+            let later = _mm_shuffle_epi32::<0b11_11_11_11>(draws);
+            let second = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpgt_epi32(earlier, later)));
+            (first | (second & 3) << 4) as usize
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    plain_ranks(draws)
+}
+#[cfg(any(test, not(target_arch = "x86_64")))]
+fn plain_ranks([a, b, c, d]: [i32; 4]) -> usize {
+    let less = |later: i32, earlier: i32| usize::from(later < earlier);
+    less(b, a)
+        | less(c, a) << 1
+        | less(d, a) << 2
+        | less(c, b) << 3
+        | less(d, b) << 4
+        | less(d, c) << 5
+}
+
+/// The least draw of each offset of -3 to 3 from the second on.
+const LEAST: [i32; 6] = {
+    let mut least = [0; 6];
+    let mut index = 0;
+    while index < 6 {
+        least[index] = ((index as u64 + 1) * 0x7fff_ffff).div_ceil(7) as i32;
+        index += 1;
+    }
+    least
+};
+/// Sixteen draws as part of the choice of a companion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Meanings {
+    /// `between(-3, 4) + 3 | below(4) << 3` of each draw.
+    pub kinds: [u8; 16],
+    /// Draws that, with the next one, make an offset of one to three steps.
+    pub near: u16,
+    /// Draws of another plant than each.
+    pub others: [u16; 4],
+}
+/// What draws mean. The products of a draw below 2^31 - 1 with 7 and 4 over
+/// 2^31 - 1 are never close enough to an integer for the original's floating
+/// point to round differently.
+pub fn meanings(words: &[[u8; 4]], output: &mut Vec<Meanings>) {
+    output.clear();
+    let (blocks, rest) = words.as_chunks::<16>();
+    #[cfg(target_arch = "x86_64")]
+    if rest.is_empty() && is_x86_feature_detected!("avx512f") {
+        // SAFETY: the processor has the feature.
+        unsafe { wide::meanings_512(blocks, output) }
+        return;
+    }
+    plain_meanings(blocks, rest, output);
+}
+fn plain_meanings(blocks: &[[[u8; 4]; 16]], rest: &[[u8; 4]], output: &mut Vec<Meanings>) {
+    let kind_of = |word: [u8; 4]| {
+        let draw = (u32::from_le_bytes(word) & 0x7fff_ffff) as i32;
+        let draw = draw - i32::from(draw == i32::MAX);
+        let mut offset = 0;
+        for least in LEAST {
+            offset += i32::from(draw >= least);
+        }
+        (offset | draw >> 29 << 3) as u8
+    };
+    output.extend(blocks.iter().map(|block| Meanings {
+        kinds: block.map(kind_of),
+        ..Meanings::default()
+    }));
+    if !rest.is_empty() {
+        // Offset 7 is never near.
+        let mut kinds = [7; 16];
+        for (kind, word) in kinds.iter_mut().zip(rest) {
+            *kind = kind_of(*word);
+        }
+        output.push(Meanings {
+            kinds,
+            ..Meanings::default()
+        });
+    }
+    let all = |byte: u64| byte * 0x0101_0101_0101_0101;
+    // Eight bytes that are zero or one, as bits.
+    let pack = |flags: u64| (flags.wrapping_mul(0x0102_0408_1020_4080) >> 56) as u16;
+    // Bytes of up to eight that are not zero, and those of at least four.
+    let any = |bytes: u64| (bytes + all(0x7f)) >> 7 & all(1);
+    let four = |bytes: u64| (bytes + all(0x7c)) >> 7 & all(1);
+    let mut next = 4;
+    for meaning in output.iter_mut().rev() {
+        let halves = *meaning.kinds.as_chunks::<8>().0.as_array::<2>().unwrap();
+        for half in [1, 0] {
+            let kinds = u64::from_le_bytes(halves[half]);
+            let offsets = kinds & all(7);
+            // The distance from 3.
+            let far = offsets >> 2 & all(1);
+            let steps = (offsets ^ all(3) ^ (far * 7)) + far;
+            let sums = steps + (steps >> 8 | next << 56);
+            next = steps & 0xff;
+            meaning.near |= pack(any(sums) & !four(sums)) << (8 * half);
+            let plants = kinds >> 3 & all(3);
+            for (own, others) in meaning.others.iter_mut().enumerate() {
+                *others |= pack(any(plants ^ all(own as u64))) << (8 * half);
+            }
+        }
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod wide {
-    use super::{FIRST, SECOND, STEP};
+    use super::{FIRST, LEAST, Meanings, SECOND, STEP};
     use std::arch::x86_64::*;
 
     /// In each block, draw `n` needs the draws 55 and 34 before it. Taking
@@ -183,6 +303,39 @@ mod wide {
         for (numbers, vector) in vectors.iter_mut().zip(v) {
             // SAFETY: the array has the vector's size.
             unsafe { _mm256_storeu_si256(numbers.as_mut_ptr().cast(), vector) }
+        }
+    }
+
+    #[target_feature(enable = "avx512f")]
+    pub fn meanings_512(blocks: &[[[u8; 4]; 16]], output: &mut Vec<Meanings>) {
+        let every = |number: i32| _mm512_set1_epi32(number);
+        let maximum = every(i32::MAX);
+        // An eighth of the draws' range holds the least of at most one offset.
+        let [a, b, c, d, e, f] = LEAST;
+        let least = _mm512_setr_epi32(0, a, b, c, d, e, f, i32::MAX, 0, 0, 0, 0, 0, 0, 0, 0);
+        let mut after = every(4);
+        output.resize(blocks.len(), Meanings::default());
+        for (meaning, block) in output.iter_mut().zip(blocks).rev() {
+            // SAFETY: a block has the vector's size.
+            let words = unsafe { _mm512_loadu_si512(block.as_ptr().cast()) };
+            let draws = _mm512_min_epu32(_mm512_and_si512(words, maximum), every(i32::MAX - 1));
+            let eighths = _mm512_srli_epi32::<28>(draws);
+            let below = _mm512_cmplt_epi32_mask(draws, _mm512_permutexvar_epi32(eighths, least));
+            let offsets = _mm512_mask_sub_epi32(eighths, below, eighths, every(1));
+            let plants = _mm512_srli_epi32::<29>(draws);
+            let kinds = _mm512_or_si512(offsets, _mm512_slli_epi32::<3>(plants));
+            // SAFETY: the kinds take 16 bytes.
+            unsafe {
+                let place = meaning.kinds.as_mut_ptr().cast();
+                _mm_storeu_si128(place, _mm512_cvtepi32_epi8(kinds));
+            }
+            let steps = _mm512_abs_epi32(_mm512_sub_epi32(offsets, every(3)));
+            let sums = _mm512_add_epi32(steps, _mm512_alignr_epi32::<1>(after, steps));
+            meaning.near = _mm512_cmplt_epu32_mask(_mm512_sub_epi32(sums, every(1)), every(3));
+            after = steps;
+            for (own, others) in meaning.others.iter_mut().enumerate() {
+                *others = _mm512_cmpneq_epi32_mask(plants, every(own as i32));
+            }
         }
     }
 
@@ -286,6 +439,57 @@ mod tests {
                     // SAFETY: the processor has the feature.
                     unsafe { wide::draws_256(&mut line, &mut output) }
                     assert_eq!(output.as_flattened(), &expected[9..9 + output.len() * 32]);
+                }
+            }
+        }
+    }
+    #[test]
+    fn vectors_rank_draws_alike() {
+        let mut state = 3;
+        for _ in 0..50_000 {
+            let draws = std::array::from_fn(|_| (mix(&mut state) % 5) as i32 * 0x1fff_ffff);
+            assert_eq!(ranks(draws), plain_ranks(draws), "{draws:?}");
+        }
+    }
+    #[test]
+    fn draws_mean_what_the_original_makes_of_them() {
+        let mut words: Vec<u32> = vec![];
+        for parts in [4_u64, 7] {
+            for part in 0..=parts {
+                let edge = part * 0x7fff_ffff / parts;
+                let around = edge.saturating_sub(4)..=(edge + 3).min(0x7fff_ffff);
+                words.extend(around.flat_map(|word| [word as u32, word as u32 | 1 << 31]));
+            }
+        }
+        let mut state = 1;
+        words.resize_with(65536, || mix(&mut state) as u32);
+        let kinds: Vec<_> = words
+            .iter()
+            .map(|word| {
+                let double = crate::streams::BufferedCrypto::double_of(*word);
+                let offset = crate::numeric::mono_i32(double * 7.0);
+                (offset, crate::numeric::mono_i32(double * 4.0))
+            })
+            .collect();
+        let bytes: Vec<_> = words.iter().map(|word| word.to_le_bytes()).collect();
+        for count in [bytes.len(), 1024, 40, 39, 1] {
+            let mut output = vec![];
+            meanings(&bytes[..count], &mut output);
+            let mut plain = vec![];
+            let (blocks, rest) = bytes[..count].as_chunks::<16>();
+            plain_meanings(blocks, rest, &mut plain);
+            assert_eq!(output, plain);
+            for (index, &(offset, plant)) in kinds[..count].iter().enumerate() {
+                let (meaning, bit) = (&output[index / 16], index % 16);
+                assert_eq!(meaning.kinds[bit], (offset | plant << 3) as u8);
+                let near = kinds[..count].get(index + 1).is_some_and(|next| {
+                    let steps = (offset - 3).abs() + (next.0 - 3).abs();
+                    (1..=3).contains(&steps)
+                });
+                assert_eq!(meaning.near >> bit & 1 != 0, near);
+                for own in 0..4 {
+                    let other = meaning.others[own as usize] >> bit & 1 != 0;
+                    assert_eq!(other, plant != own);
                 }
             }
         }

@@ -17,6 +17,8 @@ use std::{
     sync::Arc,
 };
 
+mod carve;
+mod companion;
 mod field;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -280,7 +282,8 @@ pub struct World {
     sunflower_count: usize,
     /// Where the treasure of the maze at each corner was seen last.
     treasure_seen: Vec<Position>,
-    maze_scratch: MazeScratch,
+    carver: carve::Carver,
+    companions: companion::Companions,
     fields: field::Fields,
     pub(crate) ids: CachedIds,
     /// The ground maze cells and regrowth set most often.
@@ -314,87 +317,6 @@ pub(crate) struct CachedIds {
     polyculture_unlock: Option<usize>,
     watering_unlock: Option<usize>,
     fertilizer_unlock: Option<usize>,
-}
-
-#[derive(Clone, Debug, Default)]
-struct MazeScratch {
-    /// Bits 0..=3 of each cell: walls to the north, east, south and west.
-    walls: Vec<u8>,
-    /// The same with a border around the square, and all ones where the
-    /// maze cannot go any more.
-    bordered: Vec<u8>,
-    taken: Vec<u32>,
-    /// The path to the current cell, without it, and its dead ends.
-    path: Vec<u32>,
-    dead_ends: Vec<u32>,
-}
-impl MazeScratch {
-    /// Where the search goes next. The original sorts the four directions by
-    /// a draw each (a stable sort) and takes the first free neighbor in that
-    /// order: the free one with the least draw, and the first of those.
-    #[inline(always)]
-    fn way(draws: [i32; 4], taken: [u32; 4]) -> Option<usize> {
-        let key = |side: usize| (draws[side] as u32 | taken[side], side);
-        let better = |a: (u32, usize), b: (u32, usize)| if b.0 < a.0 { b } else { a };
-        let (least, side) = better(better(key(0), key(1)), better(key(2), key(3)));
-        (least != u32::MAX).then_some(side)
-    }
-    /// Carves a maze by depth-first search and picks the treasure's cell.
-    fn carve(&mut self, random: &mut streams::RandomStream, size: i32) -> Result<usize> {
-        const ALL: u8 = 0b1111;
-        let start = random.below(size * size).map_err(stream_error)? as usize;
-        let side = size as usize;
-        let row = side + 2;
-        self.bordered.clear();
-        self.bordered.resize(row * row, ALL);
-        self.taken.clear();
-        self.taken.resize(row * row, u32::MAX);
-        for y in 1..=side {
-            self.taken[y * row + 1..][..side].fill(0);
-        }
-        self.path.clear();
-        self.path.resize(side * side + 1, 0);
-        self.dead_ends.clear();
-        let mut at = (start / side + 1) * row + start % side + 1;
-        self.taken[at] = u32::MAX;
-        let mut depth = 0;
-        let mut dead = false;
-        loop {
-            let draws = random.next_i32_x4().map_err(stream_error)?;
-            let near = &self.taken[at - row..][..2 * row + 1];
-            let around = [near[2 * row], near[row + 1], near[0], near[row - 1]];
-            if let Some(direction) = Self::way(draws, around) {
-                let next = [at + row, at + 1, at - row, at - 1][direction];
-                self.taken[next] = u32::MAX;
-                self.bordered[at] &= !(1 << direction);
-                self.bordered[next] = ALL & !(1 << (direction ^ 2));
-                self.path[depth] = at as u32;
-                depth += 1;
-                at = next;
-                dead = false;
-            } else {
-                if !dead {
-                    self.dead_ends.push(at as u32);
-                    dead = true;
-                }
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-                at = self.path[depth] as usize;
-            }
-        }
-        self.walls.clear();
-        for y in 1..=side {
-            let line = &self.bordered[y * row + 1..][..side];
-            self.walls.extend_from_slice(line);
-        }
-        let index = random
-            .below(self.dead_ends.len() as i32 - 1)
-            .map_err(stream_error)?;
-        let end = self.dead_ends[index as usize] as usize;
-        Ok((end / row - 1) * side + end % row - 1)
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2332,7 +2254,8 @@ impl World {
             let goo = self.random.various.below(maximum).map_err(stream_error)?;
             self.allocated_mut(id).growth.as_mut().unwrap().goo_index = goo;
             if can_have_companion {
-                self.choose_companion(id)?;
+                let companion = self.draw_companion(position, def_id)?;
+                self.allocated_mut(id).companion = Some(companion);
             }
             let sample = self.random.various.next_double().map_err(stream_error)?;
             let factor = self.factor(id)?;
@@ -2444,48 +2367,6 @@ impl World {
             }
         }
         (max, self.sunflower_count)
-    }
-    fn choose_companion(&mut self, id: EntityId) -> Result<()> {
-        let entity = self
-            .entity(id)
-            .ok_or_else(|| Error("stale_entity".into()))?;
-        let position = entity.position;
-        let entity_type = entity.def_id;
-        let offset = loop {
-            let offset = Position::new(
-                self.random.poly.between(-3, 4).map_err(stream_error)?,
-                self.random.poly.between(-3, 4).map_err(stream_error)?,
-            );
-            let target = self
-                .size
-                .wrap(Position::new(position.x + offset.x, position.y + offset.y));
-            if self.size.height == 1 || (target != position && offset.x.abs() + offset.y.abs() <= 3)
-            {
-                break offset;
-            }
-        };
-        let target = self
-            .size
-            .wrap(Position::new(position.x + offset.x, position.y + offset.y));
-        let choices = [
-            self.ids.grass,
-            self.ids.bush,
-            self.ids.carrot,
-            self.ids.tree,
-        ];
-        let companion = loop {
-            let pick = match self.random.poly.below(4).map_err(stream_error)? {
-                0 => choices[0],
-                1 => choices[1],
-                2 => choices[2],
-                _ => choices[3],
-            };
-            if pick != entity_type {
-                break pick;
-            }
-        };
-        self.entity_mut(id).unwrap().companion = Some((companion, target));
-        Ok(())
     }
     #[inline]
     fn free_at(&mut self, id: EntityId, position: Position) -> Result<()> {
@@ -3005,36 +2886,7 @@ impl World {
             .wrapping_sub(1);
         let goo_index = self.random.various.below(maximum).map_err(stream_error)?;
         let companion = if can_have_companion {
-            let offset = loop {
-                let offset = Position::new(
-                    self.random.poly.between(-3, 4).map_err(stream_error)?,
-                    self.random.poly.between(-3, 4).map_err(stream_error)?,
-                );
-                let target = self
-                    .size
-                    .wrap(Position::new(position.x + offset.x, position.y + offset.y));
-                if self.size.height == 1
-                    || (target != position && offset.x.abs() + offset.y.abs() <= 3)
-                {
-                    break offset;
-                }
-            };
-            let target = self
-                .size
-                .wrap(Position::new(position.x + offset.x, position.y + offset.y));
-            let choices = [
-                self.ids.grass,
-                self.ids.bush,
-                self.ids.carrot,
-                self.ids.tree,
-            ];
-            let pick = loop {
-                let p = choices[self.random.poly.below(4).map_err(stream_error)? as usize];
-                if p != grass_id {
-                    break p;
-                }
-            };
-            Some((pick, target))
+            Some(self.draw_companion(position, grass_id)?)
         } else {
             None
         };
@@ -3084,12 +2936,6 @@ impl World {
         let maximum = i32::try_from(goo_mesh_count)
             .map_err(stream_error)?
             .wrapping_sub(1);
-        let choices = [
-            self.ids.grass,
-            self.ids.bush,
-            self.ids.carrot,
-            self.ids.tree,
-        ];
         let w = self.size.width;
         for x in 0..size {
             let px = x + corner.x;
@@ -3128,89 +2974,19 @@ impl World {
                             slot: id.slot,
                             generation: new_gen,
                         };
-                        let (orientation, goo_index, companion, sample) = if let (
-                            crate::streams::RandomStream::Crypto(various),
-                            crate::streams::RandomStream::Crypto(poly),
-                        ) =
-                            (&mut self.random.various, &mut self.random.poly)
-                        {
-                            let orientation = if random_rotation {
-                                Direction::ALL[various.below(4).map_err(stream_error)? as usize]
-                            } else {
-                                Direction::South
-                            };
-                            let goo_index = various.below(maximum).map_err(stream_error)?;
-                            let companion = if can_have_companion {
-                                let offset = loop {
-                                    let offset = Position::new(
-                                        poly.between(-3, 4).map_err(stream_error)?,
-                                        poly.between(-3, 4).map_err(stream_error)?,
-                                    );
-                                    let target = self
-                                        .size
-                                        .wrap(Position::new(p.x + offset.x, p.y + offset.y));
-                                    if self.size.height == 1
-                                        || (target != p && offset.x.abs() + offset.y.abs() <= 3)
-                                    {
-                                        break offset;
-                                    }
-                                };
-                                let target = self
-                                    .size
-                                    .wrap(Position::new(p.x + offset.x, p.y + offset.y));
-                                let pick = loop {
-                                    let q = choices[poly.below(4).map_err(stream_error)? as usize];
-                                    if q != grass_id {
-                                        break q;
-                                    }
-                                };
-                                Some((pick, target))
-                            } else {
-                                None
-                            };
-                            let sample = various.next_double().map_err(stream_error)?;
-                            (orientation, goo_index, companion, sample)
+                        let orientation = if random_rotation {
+                            Direction::ALL
+                                [self.random.various.below(4).map_err(stream_error)? as usize]
                         } else {
-                            let orientation = if random_rotation {
-                                Direction::ALL
-                                    [self.random.various.below(4).map_err(stream_error)? as usize]
-                            } else {
-                                Direction::South
-                            };
-                            let goo_index =
-                                self.random.various.below(maximum).map_err(stream_error)?;
-                            let companion = if can_have_companion {
-                                let offset = loop {
-                                    let offset = Position::new(
-                                        self.random.poly.between(-3, 4).map_err(stream_error)?,
-                                        self.random.poly.between(-3, 4).map_err(stream_error)?,
-                                    );
-                                    let target = self
-                                        .size
-                                        .wrap(Position::new(p.x + offset.x, p.y + offset.y));
-                                    if self.size.height == 1
-                                        || (target != p && offset.x.abs() + offset.y.abs() <= 3)
-                                    {
-                                        break offset;
-                                    }
-                                };
-                                let target = self
-                                    .size
-                                    .wrap(Position::new(p.x + offset.x, p.y + offset.y));
-                                let pick = loop {
-                                    let q = choices
-                                        [self.random.poly.below(4).map_err(stream_error)? as usize];
-                                    if q != grass_id {
-                                        break q;
-                                    }
-                                };
-                                Some((pick, target))
-                            } else {
-                                None
-                            };
-                            let sample = self.random.various.next_double().map_err(stream_error)?;
-                            (orientation, goo_index, companion, sample)
+                            Direction::South
                         };
+                        let goo_index = self.random.various.below(maximum).map_err(stream_error)?;
+                        let companion = if can_have_companion {
+                            Some(self.draw_companion(p, grass_id)?)
+                        } else {
+                            None
+                        };
+                        let sample = self.random.various.next_double().map_err(stream_error)?;
                         let factor = 1.0 / (1.0 + self.cells[cell_idx].water * 4.0);
                         let mut growth = crate::crops::Growth {
                             goo_index,
@@ -3521,7 +3297,7 @@ impl World {
                 break;
             }
         }
-        let mut scratch = std::mem::take(&mut self.maze_scratch);
+        let mut scratch = std::mem::take(&mut self.carver);
         let treasure = scratch.carve(&mut self.random.maze, size)?;
         if self.field_maze(corner, size, &scratch.walls, treasure)?
             || (!self.fields.is_empty() && {
@@ -3529,7 +3305,7 @@ impl World {
                 self.field_maze(corner, size, &scratch.walls, treasure)?
             })
         {
-            self.maze_scratch = scratch;
+            self.carver = scratch;
             #[cfg(feature = "ordinary-farm")]
             self.controller_events.achievement("SPAWN_MAZE");
             return Ok(());
@@ -3661,7 +3437,7 @@ impl World {
                 }
             }
         }
-        self.maze_scratch = scratch;
+        self.carver = scratch;
         #[cfg(feature = "ordinary-farm")]
         self.controller_events.achievement("SPAWN_MAZE");
         Ok(())
@@ -4204,7 +3980,8 @@ impl World {
             sunflower_overflow: BTreeMap::new(),
             sunflower_count: 0,
             treasure_seen: vec![],
-            maze_scratch: MazeScratch::default(),
+            carver: carve::Carver::default(),
+            companions: companion::Companions::default(),
             fields: Default::default(),
             ids,
             grassland,
@@ -5040,96 +4817,6 @@ mod pumpkin_tests {
                         grid.set_group(q, qid, fast_sel);
                     }
                 }
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod maze_tests {
-    use super::*;
-    use crate::streams::{BufferedCrypto, Entropy, RandomStream};
-
-    /// The original's order: a stable sort of the directions by their draws.
-    fn sorted(draws: [i32; 4]) -> [usize; 4] {
-        let mut order = [0, 1, 2, 3];
-        order.sort_by_key(|direction: &usize| draws[*direction]);
-        order
-    }
-    #[test]
-    fn the_first_free_direction_is_that_of_the_stable_sort() {
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        for round in 0..200_000 {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            // Narrow ranges force ties.
-            let spread = [2, 3, 1000, i32::MAX as u64][round % 4];
-            let draws = std::array::from_fn(|lane| ((state >> (lane * 13)) % spread) as i32);
-            let taken = std::array::from_fn(|lane| {
-                if state >> (60 + lane) & 1 == 0 {
-                    0
-                } else {
-                    u32::MAX
-                }
-            });
-            let expected = sorted(draws)
-                .into_iter()
-                .find(|direction| taken[*direction] == 0);
-            assert_eq!(MazeScratch::way(draws, taken), expected, "{draws:?}");
-        }
-    }
-    #[test]
-    fn carving_matches_the_original_search() {
-        let mut scratch = MazeScratch::default();
-        let streams = || {
-            [
-                RandomStream::Seeded(crate::random::MonoRandom::new(5)),
-                RandomStream::Crypto(BufferedCrypto::new(1, 4096, 1, Entropy::seeded(2)).unwrap()),
-            ]
-        };
-        for (mut fast, mut slow) in streams().into_iter().zip(streams()) {
-            for size in [1, 2, 3, 7, 32, 2, 5, 32, 16] {
-                let mut walls = vec![[true; 4]; (size * size) as usize];
-                let mut visited = vec![false; walls.len()];
-                let mut ends = vec![];
-                let mut dead = false;
-                let mut path = vec![slow.below(size * size).unwrap()];
-                visited[path[0] as usize] = true;
-                while let Some(&cell) = path.last() {
-                    let draws = std::array::from_fn(|_| slow.next_i32().unwrap());
-                    let mut found = false;
-                    for index in sorted(draws) {
-                        let direction = Direction::ALL[index];
-                        let next = Position::new(cell % size, cell / size).offset(direction);
-                        let inside = (0..size).contains(&next.x) && (0..size).contains(&next.y);
-                        let next = next.x + next.y * size;
-                        if inside && !visited[next as usize] {
-                            visited[next as usize] = true;
-                            walls[cell as usize][index] = false;
-                            walls[next as usize][direction.reverse() as usize] = false;
-                            path.push(next);
-                            (found, dead) = (true, false);
-                            break;
-                        }
-                    }
-                    if !found {
-                        path.pop();
-                        if !dead {
-                            ends.push(cell);
-                            dead = true;
-                        }
-                    }
-                }
-                let end = ends[slow.below(ends.len() as i32 - 1).unwrap() as usize];
-                assert_eq!(scratch.carve(&mut fast, size).unwrap(), end as usize);
-                let carved: Vec<[bool; 4]> = scratch
-                    .walls
-                    .iter()
-                    .map(|bits| std::array::from_fn(|side| bits >> side & 1 != 0))
-                    .collect();
-                assert_eq!(carved, walls, "size {size}");
-                assert_eq!(fast.next_i32().unwrap(), slow.next_i32().unwrap());
             }
         }
     }
