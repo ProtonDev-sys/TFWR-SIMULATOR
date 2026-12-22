@@ -2254,30 +2254,38 @@ impl World {
             Direction::South
         };
         let id = self.next_id();
-        let mut entity = Entity {
-            orientation,
-            ..Entity::new(id, def_id, position, self.at(position).depth, kind)
-        };
+        let (mut growth, mut companion, mut immediate) = (None, None, false);
         let mut crop = Self::grown_crop(&kind);
-        let mut immediate = false;
         if growable {
             let goo_index = self.random.various.below(maximum).map_err(stream_error)?;
             if can_have_companion {
-                let companion = self.draw_companion(position, def_id)?;
-                entity.set_companion(Some(companion));
+                companion = Some(self.draw_companion(position, def_id)?);
             }
             let sample = self.random.various.next_double().map_err(stream_error)?;
             let factor = self.factor_at(position, class);
-            let growth = entity.growth.insert(Growth {
-                goo_index,
-                ..Growth::default()
-            });
             let grow = Event::Grow(id);
-            immediate = growth.restart(sample, dev, mean, factor, &mut self.clock, grow);
-            entity.pending_timers = u32::from(!immediate);
+            let plant = Growth::start(sample, dev, mean, factor, &mut self.clock, grow);
+            immediate = plant.grown;
+            growth = Some(Growth { goo_index, ..plant });
             crop = Crop::Growing;
         }
-        self.entities[id.slot()] = entity;
+        let (companion, companion_at) =
+            companion.unwrap_or((Occupant::NOTHING, Position::default()));
+        // Made where it stays: a copy would have to wait for all its parts.
+        self.entities[id.slot()] = Entity {
+            id,
+            growth,
+            kind,
+            position,
+            companion_at,
+            companion,
+            def_id,
+            depth: self.at(position).depth,
+            pending_timers: u32::from(growable && !immediate),
+            orientation,
+            removed: false,
+            live: true,
+        };
         self.at_mut(position)
             .occupy(Occupant::new(id, def_id, crop));
         if immediate {

@@ -62,9 +62,14 @@ impl Growth {
             clock.stop(timer);
         }
     }
+    #[inline]
+    fn time(mean: f32, factor: f64, random_factor: f32) -> Duration {
+        Duration::from_seconds(factor * mean as f64 * random_factor as f64)
+    }
+    #[inline]
     pub fn duration(&mut self, mean: f32, factor: f64) -> Duration {
         self.previous_factor = factor;
-        Duration::from_seconds(self.previous_factor * mean as f64 * self.random_factor as f64)
+        Self::time(mean, factor, self.random_factor)
     }
     /// Returns true when the original method invokes Grow synchronously.
     pub fn schedule<E>(&mut self, mean: f32, factor: f64, clock: &mut Clock<E>, event: E) -> bool {
@@ -81,6 +86,31 @@ impl Growth {
         }
         self.timer = Some(clock.schedule_deferred(event, remaining));
         false
+    }
+    /// Growth from the beginning. It is grown at once if it takes no time.
+    #[inline(always)]
+    pub fn start<E>(
+        sample: f64,
+        deviation: f32,
+        mean: f32,
+        factor: f64,
+        clock: &mut Clock<E>,
+        event: E,
+    ) -> Self {
+        let random_factor = growth_factor(sample, deviation);
+        let time = Self::time(mean, factor, random_factor);
+        let grown = time.0 == 0;
+        Self {
+            grown,
+            grow_time: time,
+            previous_factor: factor,
+            grow_start: clock.now,
+            grown_percent: 0.0,
+            random_factor,
+            timer: (!grown).then(|| clock.schedule_deferred(event, time)),
+            weird: false,
+            goo_index: 0,
+        }
     }
     pub fn restart<E>(
         &mut self,
@@ -171,6 +201,22 @@ pub fn yield_factor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn starting_is_restarting_what_never_grew() {
+        for (sample, mean, factor) in [(0.0, 5.0, 1.0), (0.7, 0.5, 0.2), (0.3, 1e-10, 1.0)] {
+            let (mut first, mut second) = (Clock::new(), Clock::new());
+            for clock in [&mut first, &mut second] {
+                clock.set_defer_enabled(true);
+                clock.now = Duration(77);
+            }
+            let started = Growth::start(sample, 0.2, mean, factor, &mut first, 1);
+            let mut restarted = Growth::default();
+            let grown = restarted.restart(sample, 0.2, mean, factor, &mut second, 1);
+            assert_eq!(started.grown, grown);
+            assert_eq!(format!("{started:?}"), format!("{restarted:?}"));
+            assert_eq!(first.next_timer_time(), second.next_timer_time());
+        }
+    }
     #[test]
     fn changing_water_keeps_elapsed_progress_and_truncation() {
         let mut clock = Clock::new();
