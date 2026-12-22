@@ -235,7 +235,7 @@ impl<'a, H: Host> Decoder<'a, '_, H> {
                     .map(|item| self.build(item, depth + 1))
                     .collect::<Result<Vec<_>>>()?;
                 match self.heap.get_mut(value).unwrap() {
-                    Object::List(elements) => *elements = values,
+                    Object::List(elements) => *elements = values.into(),
                     Object::Tuple(elements) => *elements = values.into(),
                     _ => unreachable!(),
                 }

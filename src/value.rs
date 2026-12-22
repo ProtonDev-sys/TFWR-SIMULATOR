@@ -9,14 +9,17 @@ use std::collections::HashMap;
 mod collections;
 mod copy;
 mod display;
+mod elements;
 mod gc;
 mod names;
 mod namespace;
+mod places;
 #[cfg(test)]
 mod tests;
 pub mod verify;
 pub use copy::{CloneMap, ScopeCloner};
 pub use display::ValueFormatter;
+pub use elements::{Elements, Items};
 pub use gc::{Collection, ScopeRoots};
 pub(crate) use namespace::Flags;
 pub use namespace::{Binding, Namespace};
@@ -330,6 +333,9 @@ pub struct Table {
     #[allow(clippy::box_collection)]
     free: Option<Box<Vec<usize>>>,
     pub version: u32,
+    /// `HASHED`, or what says which bucket is a key's own (see `places`).
+    first: u16,
+    width: u8,
     is_set: bool,
 }
 
@@ -365,13 +371,21 @@ impl Heap {
         self.stores.get(id.0 as usize).is_some_and(Option::is_some)
     }
     pub fn is_live_value(&self, value: Value) -> bool {
-        value
-            .object()
-            .is_none_or(|id| self.objects.get(id.0 as usize).is_some_and(Option::is_some))
+        value.object().is_none_or(|id| {
+            let slot = self.slots.get(id.0 as usize);
+            slot.is_some_and(|slot| *slot != Room::Free)
+        })
     }
     pub fn table_snapshot_v1(&self, value: Value) -> Result<TableSnapshotV1> {
         let Some(Object::Dict(table) | Object::Set(table)) = self.get(value) else {
             return Err(ValueError::new("invalid_table_snapshot"));
+        };
+        let hashed;
+        let table = if table.is_hashed() {
+            table
+        } else {
+            hashed = table.hashed();
+            &hashed
         };
         Ok(TableSnapshotV1 {
             format_version: 1,
@@ -472,6 +486,8 @@ impl Heap {
                 .collect(),
             free: (!state.free.is_empty()).then(|| Box::new(state.free)),
             version: state.version,
+            first: places::HASHED,
+            width: 0,
             is_set: state.is_set,
         };
         Ok(())
@@ -513,46 +529,10 @@ impl Heap {
     }
 }
 
-/// The elements of a tuple. Most tuples are pairs, and always `Pair`, which
-/// needs no memory of its own.
-#[derive(Clone, Debug)]
-pub enum Elements {
-    Pair([Value; 2]),
-    Other(Vec<Value>),
-}
-impl From<Vec<Value>> for Elements {
-    #[inline]
-    fn from(elements: Vec<Value>) -> Self {
-        match elements[..] {
-            [first, second] => Self::Pair([first, second]),
-            _ => Self::Other(elements),
-        }
-    }
-}
-impl std::ops::Deref for Elements {
-    type Target = [Value];
-    #[inline(always)]
-    fn deref(&self) -> &[Value] {
-        match self {
-            Self::Pair(elements) => elements,
-            Self::Other(elements) => elements,
-        }
-    }
-}
-impl std::ops::DerefMut for Elements {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut [Value] {
-        match self {
-            Self::Pair(elements) => elements,
-            Self::Other(elements) => elements,
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub enum Object {
     Text(Vec<u16>),
-    List(Vec<Value>),
+    List(Items),
     Tuple(Elements),
     Sequence(Vec<Value>),
     Range(ScriptRange),
@@ -572,7 +552,8 @@ impl Object {
     #[inline]
     pub fn elements(&self) -> Option<&[Value]> {
         match self {
-            Self::List(elements) | Self::Sequence(elements) => Some(elements),
+            Self::List(elements) => Some(elements),
+            Self::Sequence(elements) => Some(elements),
             Self::Tuple(elements) => Some(elements),
             _ => None,
         }
@@ -739,7 +720,7 @@ mod native_hash_tests {
 #[derive(Debug)]
 enum HeapObject {
     Owned(Object),
-    // Only scalar leaves can be shared. They have no outgoing GC edges.
+    /// Shared by copies that are leaves (see `Heap::is_leaf`).
     Shared(std::rc::Rc<Object>),
     /// Shared by handle (see `Sharing`), and written to since.
     Split(Box<Split>),
@@ -777,9 +758,19 @@ impl Split {
 const _: () = assert!(size_of::<Option<HeapObject>>() == 64);
 const _: () = assert!(size_of::<Option<Entry>>() == 24);
 
+/// Whether a slot holds an object, and whether that has memory of its own. A
+/// dead object that has none stays where it is until the slot is used again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Room {
+    Free,
+    Plain,
+    Owner,
+}
+
 #[derive(Default, Debug)]
 pub struct Heap {
     objects: Vec<Option<HeapObject>>,
+    slots: Vec<Room>,
     stores: Vec<Option<Namespace>>,
     object_generations: Vec<u32>,
     store_generations: Vec<u32>,
@@ -867,12 +858,17 @@ const RESULT: u32 = 32;
 const CONSTANT: u32 = 64;
 /// Not written to since a group of copies had a real one of it.
 const QUIET: u32 = 128;
+/// Holds nothing but values that copies return unchanged, and is laid out as
+/// a copy would be. Nobody has to look into it to copy or share it.
+const LEAF: u32 = 512;
+/// A leaf without any object in it.
+const BARE: u32 = 1024;
 /// So many of these groups that an object is unlikely to be written to again,
 /// nor its copies: more than there are drones that begin together.
 const ENOUGH_GROUPS: u8 = 40;
 /// A real copy of an object that was `PRIVATE`, and not written to yet.
 const COPY: u32 = 256;
-const SITE_SHIFT: u32 = 9;
+const SITE_SHIFT: u32 = 11;
 
 impl Sharing {
     pub fn new(banned: crate::fxhash::FxHashSet<u32>) -> Self {
@@ -882,25 +878,32 @@ impl Sharing {
         }
     }
     /// Records `site` (any number; 0 is "unknown") for the objects that are
-    /// allocated next. Sites are kept to 23 bits, which only merges sites.
+    /// allocated next. Sites are kept to 21 bits, which only merges sites.
     #[inline]
     pub fn set_site(&mut self, site: u32) {
         self.site = site << SITE_SHIFT;
     }
     #[inline]
     fn born(&mut self, index: usize) {
-        if index >= self.marks.len() {
+        // Only containers built from literals are shared. Others, such as a
+        // builtin's result, are often written right after they are made.
+        let mark = if self.site == 0 { PRIVATE } else { self.site };
+        if let Some(known) = self.marks.get_mut(index) {
+            *known = mark;
+        } else {
             let len = (index + 1).max(self.marks.len() * 2);
             self.marks.resize(len, PRIVATE);
             self.holders.resize(len, [NOBODY; 2]);
+            self.marks[index] = mark;
         }
-        if self.marks[index] & HELD != 0 {
-            self.more.remove(&ObjId(index as u32));
+    }
+    /// Marks an object as `FROZEN`. Nothing holds it if it was not before.
+    fn freeze(&mut self, object: ObjId) {
+        let mark = &mut self.marks[object.0 as usize];
+        if *mark & FROZEN == 0 {
+            *mark = (*mark & !HELD) | FROZEN;
+            self.holders[object.0 as usize] = [NOBODY; 2];
         }
-        self.holders[index] = [NOBODY; 2];
-        // Only containers built from literals are shared. Others, such as a
-        // builtin's result, are often written right after they are made.
-        self.marks[index] = if self.site == 0 { PRIVATE } else { self.site };
     }
     /// Notes that frozen `container` holds frozen `object`.
     fn hold(&mut self, object: ObjId, container: ObjId) {
@@ -910,8 +913,12 @@ impl Sharing {
             if let Some(free) = holders.iter_mut().find(|holder| **holder == NOBODY) {
                 *free = container;
             } else {
-                self.marks[index] |= HELD;
                 let more = self.more.entry(object).or_default();
+                if self.marks[index] & HELD == 0 {
+                    // They held what was in this slot before.
+                    more.clear();
+                    self.marks[index] |= HELD;
+                }
                 if more.last() != Some(&container) {
                     more.push(container);
                 }
@@ -950,7 +957,7 @@ impl Sharing {
                 self.violation.get_or_insert(*mark >> SITE_SHIFT);
             }
             let copy = *mark & COPY != 0;
-            *mark = (*mark & !(FROZEN | QUIET | COPY)) | PRIVATE;
+            *mark = (*mark & !(FROZEN | QUIET | COPY | LEAF | BARE)) | PRIVATE;
             if copy {
                 self.ban(index);
             }
@@ -1046,15 +1053,23 @@ impl Heap {
     }
     fn alloc_slot(&mut self, object: HeapObject) -> Value {
         self.allocations_since_collection += 1;
+        let slot = match &object {
+            HeapObject::Owned(
+                Object::List(Items::Few(_))
+                | Object::Tuple(Elements::Pair(_) | Elements::Few(_))
+                | Object::Range(_)
+                | Object::Drone(_),
+            ) => Room::Plain,
+            _ => Room::Owner,
+        };
         let id = if let Some(id) = self.free_objects.pop() {
-            self.object_generations[id.0 as usize] = self.object_generations[id.0 as usize]
-                .checked_add(1)
-                .expect("object identity exhausted");
             self.objects[id.0 as usize] = Some(object);
+            self.slots[id.0 as usize] = slot;
             id
         } else {
             let id = ObjId(self.objects.len() as u32);
             self.objects.push(Some(object));
+            self.slots.push(slot);
             self.object_generations.push(0);
             id
         };
@@ -1122,7 +1137,7 @@ impl Heap {
         }
     }
     pub fn object_identity_v1(&self, id: ObjId) -> Result<u64> {
-        if self.get(Value::Object(id)).is_none() {
+        if !self.is_live_value(Value::Object(id)) {
             return Err(ValueError::new("invalid_object_identity"));
         }
         Ok((u64::from(self.object_generations[id.0 as usize]) << 32) | (u64::from(id.0) + 1))
@@ -1134,6 +1149,7 @@ impl Heap {
         Ok((u64::from(self.store_generations[id.0 as usize]) << 32) | (u64::from(id.0) + 1))
     }
     pub fn get(&self, value: Value) -> Option<&Object> {
+        debug_assert!(self.is_live_value(value), "a dead object is used");
         value
             .object()
             .and_then(|id| self.objects.get(id.0 as usize))
@@ -1179,6 +1195,7 @@ impl Heap {
         let sharing = self.sharing.as_mut().expect("sharing");
         sharing.ban(index);
         sharing.touch(ObjId(index as u32));
+        sharing.marks[index] &= !(LEAF | BARE);
         self.allocations_since_collection += 1;
         let (space, slot) = (self.space, &mut self.objects[index]);
         let base = match slot.take().expect("live value") {
@@ -1236,7 +1253,13 @@ impl Heap {
         self.text(text.encode_utf16().collect())
     }
     pub fn list(&mut self, elements: Vec<Value>) -> Value {
-        self.alloc(Object::List(elements))
+        self.alloc(Object::List(elements.into()))
+    }
+    pub(crate) fn list_of(&mut self, elements: &[Value]) -> Value {
+        self.alloc(Object::List(elements.into()))
+    }
+    pub(crate) fn tuple_of(&mut self, elements: &[Value]) -> Value {
+        self.alloc(Object::Tuple(elements.into()))
     }
     pub fn tuple(&mut self, elements: Vec<Value>) -> Value {
         self.alloc(Object::Tuple(elements.into()))
@@ -1507,7 +1530,8 @@ impl Heap {
             Is::Char(_) => 1,
             _ => match self.get(value) {
                 Some(Object::Text(x)) => x.len() as i32,
-                Some(Object::List(x) | Object::Sequence(x)) => x.len() as i32,
+                Some(Object::List(x)) => x.len() as i32,
+                Some(Object::Sequence(x)) => x.len() as i32,
                 Some(Object::Tuple(x)) => x.len() as i32,
                 Some(Object::Range(x)) => x.count(),
                 _ => return Err(ValueError::new("error_index_on_non_indexable")),
@@ -1522,7 +1546,8 @@ impl Heap {
             Is::Char(_) => value,
             _ => match self.get(value) {
                 Some(Object::Text(x)) => Value::Char(x[index as usize]),
-                Some(Object::List(x) | Object::Sequence(x)) => x[index as usize],
+                Some(Object::List(x)) => x[index as usize],
+                Some(Object::Sequence(x)) => x[index as usize],
                 Some(Object::Tuple(x)) => x[index as usize],
                 Some(Object::Range(x)) => Value::Number(
                     x.index(index)

@@ -58,7 +58,7 @@ fn collection_traces_closures_receivers_stores_and_cycles_before_reusing_slots()
     assert!(heap.get(cycle).is_some());
     assert!(heap.get(receiver).is_some());
     assert!(heap.get(function).is_some());
-    assert!(heap.get(dead).is_none());
+    assert!(!heap.is_live_value(dead));
     let replacement = heap.string("reused");
     assert_eq!(replacement, dead);
     assert_eq!(heap.store_get(global, "cycle"), Some((cycle, false)));
@@ -388,7 +388,7 @@ fn table_copy_merges_keys_a_snapshot_held_twice() {
 #[test]
 fn copied_scalar_leaves_detach_on_either_write_and_trace_new_edges() {
     let mut heap = Heap::new();
-    let source = heap.list(vec![Value::Number(-0.0)]);
+    let source = heap.list(vec![Value::Number(-0.0); 7]);
     let mut copies = CloneMap::default();
     let first = heap.deep_copy(source, &mut copies).unwrap();
     assert_ne!(source, first);
@@ -403,15 +403,15 @@ fn copied_scalar_leaves_detach_on_either_write_and_trace_new_edges() {
     heap.append(source, Value::Bool(true)).unwrap();
     let nested = heap.list(vec![Value::Number(42.0)]);
     heap.append(first, nested).unwrap();
-    assert_eq!(heap.count(second).unwrap(), 1);
+    assert_eq!(heap.count(second).unwrap(), 7);
     heap.collect(&[first, second], &[]).unwrap();
     assert!(heap.get(nested).is_some());
-    assert!(heap.get(source).is_none());
+    assert!(!heap.is_live_value(source));
     // The last owner may reuse the buffer, but must become traceable too.
     heap.append(second, nested).unwrap();
     heap.collect(&[second], &[]).unwrap();
     assert!(heap.get(nested).is_some());
-    assert!(heap.get(first).is_none());
+    assert!(!heap.is_live_value(first));
 }
 
 #[test]

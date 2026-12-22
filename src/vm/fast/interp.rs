@@ -142,6 +142,16 @@ impl Engine {
             self.allocated(value);
             return Ok((value, 1));
         }
+        if let Collect::List | Collect::Tuple = kind {
+            self.allocate_at(module, node.wrapping_add(1));
+            let heap = &mut self.vm.heap;
+            let (value, steps) = match kind {
+                Collect::List => (heap.list_of(values), values.len().max(1)),
+                _ => (heap.tuple_of(values), 1),
+            };
+            self.allocated(value);
+            return Ok((value, steps as i64));
+        }
         self.build(kind, module, node, values.to_vec())
     }
     fn build(

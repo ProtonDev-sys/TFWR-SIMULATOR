@@ -97,21 +97,26 @@ impl Heap {
             match root {
                 Root::Object(id) => {
                     let index = id.0 as usize;
-                    if index >= object_marks.len() || self.objects[index].is_none() {
+                    if !self.is_live_value(Value::Object(id)) {
                         return Err(ValueError::new("error_invalid_value_handle"));
                     }
-                    if object_marks[index] {
+                    if std::mem::replace(&mut object_marks[index], true) {
                         continue;
                     }
-                    object_marks[index] = true;
+                    if let Some(sharing) = &self.sharing
+                        && sharing.marks[index] & BARE != 0
+                    {
+                        continue;
+                    }
                     let mut own = None;
                     let object = match &self.objects[index] {
                         Some(HeapObject::Owned(object)) => object,
+                        Some(HeapObject::Shared(object)) => object,
                         Some(HeapObject::Split(split)) => {
                             own = Some(split);
                             &split.base
                         }
-                        _ => continue,
+                        None => continue,
                     };
                     let own = own.into_iter().flat_map(|split| {
                         let more = split.more.iter().map(|(_, own)| own);
@@ -119,7 +124,10 @@ impl Heap {
                     });
                     for object in [object].into_iter().chain(own) {
                         match object {
-                            Object::List(values) | Object::Sequence(values) => {
+                            Object::List(values) => {
+                                work.extend(values.iter().copied().filter_map(object_root))
+                            }
+                            Object::Sequence(values) => {
                                 work.extend(values.iter().copied().filter_map(object_root))
                             }
                             Object::Tuple(values) => {
@@ -202,13 +210,22 @@ impl Heap {
         let mut stores_freed = vec![];
         let mut objects_live = 0;
         let mut stores_live = 0;
-        for (index, (object, marked)) in self.objects.iter_mut().zip(object_marks).enumerate() {
+        for (index, (slot, marked)) in self.slots.iter_mut().zip(object_marks).enumerate() {
             if marked {
                 objects_live += 1;
-            } else if object.take().is_some() {
-                objects_freed += 1;
-                self.free_objects.push(ObjId(index as u32));
+                continue;
             }
+            match std::mem::replace(slot, Room::Free) {
+                Room::Free => continue,
+                Room::Plain => {}
+                Room::Owner => self.objects[index] = None,
+            }
+            objects_freed += 1;
+            self.free_objects.push(ObjId(index as u32));
+            let generation = &mut self.object_generations[index];
+            *generation = generation
+                .checked_add(1)
+                .expect("object identity exhausted");
         }
         for (index, (store, &marked)) in self.stores.iter_mut().zip(store_marks.iter()).enumerate()
         {
