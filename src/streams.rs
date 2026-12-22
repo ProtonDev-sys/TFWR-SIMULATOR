@@ -588,7 +588,7 @@ impl RandomStream {
     }
 }
 
-fn hash_seed(bytes: &[u8; 16]) -> i32 {
+pub(crate) fn hash_seed(bytes: &[u8; 16]) -> i32 {
     let hash = Sha256::digest(bytes);
     i32::from_le_bytes(hash[..4].try_into().expect("SHA-256 output prefix")) & i32::MAX
 }

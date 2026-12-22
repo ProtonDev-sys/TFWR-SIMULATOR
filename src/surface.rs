@@ -49,7 +49,7 @@ pub enum Kind {
     Generic,
     Tree,
     Pumpkin {
-        number: i32,
+        number: PumpkinNumber,
     },
     Sunflower {
         number: i32,
@@ -105,6 +105,20 @@ impl Kind {
                 | Self::Dinosaur { .. }
                 | Self::Bamboo { .. }
         )
+    }
+}
+/// The number of a pumpkin. It takes a hash of what was drawn for it, and few
+/// are ever looked at.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PumpkinNumber(Option<[u8; 16]>);
+impl PumpkinNumber {
+    fn draw(random: &mut streams::RandomStream) -> streams::Result<Self> {
+        let mut bytes = [0; 16];
+        random.fill_bytes(&mut bytes)?;
+        Ok(Self(Some(bytes)))
+    }
+    pub fn get(self) -> i32 {
+        self.0.map_or(0, |bytes| streams::hash_seed(&bytes))
     }
 }
 #[derive(Clone, Debug)]
@@ -2207,7 +2221,10 @@ impl World {
             EntityClass::Entity => (Kind::Generic, false),
             EntityClass::Growable => (Kind::Generic, true),
             EntityClass::Tree => (Kind::Tree, true),
-            EntityClass::Pumpkin => (Kind::Pumpkin { number: 0 }, true),
+            EntityClass::Pumpkin => {
+                let number = PumpkinNumber::default();
+                (Kind::Pumpkin { number }, true)
+            }
             EntityClass::Sunflower => (
                 Kind::Sunflower {
                     number: 0,
@@ -2318,7 +2335,7 @@ impl World {
         match class {
             EntityClass::Tree => self.update_neighbors(position)?,
             EntityClass::Pumpkin => {
-                let number = streams::sha_seed(&mut self.random.pumpkin).map_err(stream_error)?;
+                let number = PumpkinNumber::draw(&mut self.random.pumpkin).map_err(stream_error)?;
                 if let Some(entity) = self.entity_mut(id) {
                     entity.kind = Kind::Pumpkin { number };
                 }
@@ -3816,9 +3833,10 @@ impl World {
         };
         Ok(match entity.kind {
             Kind::Bamboo { flowers, next, .. } => Value::Number(flowers[next] as f64 - 1.0),
-            Kind::Cactus { number, .. }
-            | Kind::Sunflower { number, .. }
-            | Kind::Pumpkin { number } => Value::Number(number as f64),
+            Kind::Cactus { number, .. } | Kind::Sunflower { number, .. } => {
+                Value::Number(number as f64)
+            }
+            Kind::Pumpkin { number } => Value::Number(number.get() as f64),
             Kind::Treasure { .. } => Value::Position(position),
             Kind::Hedge { corner, size, .. } => {
                 let is_treasure = |p: Position| {

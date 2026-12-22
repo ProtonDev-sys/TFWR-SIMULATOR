@@ -193,9 +193,8 @@ pub(super) fn snapshot(
                         }
                     });
                     let variant = match entity.kind {
-                        Kind::Sunflower { number, .. }
-                        | Kind::Cactus { number, .. }
-                        | Kind::Pumpkin { number } => number,
+                        Kind::Sunflower { number, .. } | Kind::Cactus { number, .. } => number,
+                        Kind::Pumpkin { number } => number.get(),
                         Kind::Bamboo { height, .. } => height,
                         _ => 0,
                     };

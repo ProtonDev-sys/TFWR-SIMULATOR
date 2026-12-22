@@ -40,7 +40,7 @@ pub fn snapshot(world: &World) -> Json {
             if let Some((def_id,pos))=&entity.companion{value["companion"]=json!([world.def(*def_id).name,pos.x,pos.y]);}
             match &entity.kind{
                 Kind::Cactus{number,..}=>value["number"]=json!(number),
-                Kind::Pumpkin{number}=>value["number"]=json!(*number as f64),
+                Kind::Pumpkin{number}=>value["number"]=json!(number.get() as f64),
                 Kind::Sunflower{number,boost,..}=>{value["number"]=json!(number);value["boost"]=json!(boost);},
                 Kind::Hedge{walls,corner,size}|Kind::Treasure{walls,corner,size,..}=>{value["walls"]=json!(walls);value["corner"]=json!([corner.x,corner.y]);value["maze_size"]=json!(size);},
                 Kind::Apple{next:Some(next)}=>value["next"]=json!([next.x,next.y]),_=>()
