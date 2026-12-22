@@ -70,15 +70,24 @@ impl<T: Copy + Default> Queue<T> {
 pub(crate) struct Relief {
     row: i32,
     depths: Vec<i32>,
+    /// Not zero where a column may cave in: its blocks, its depth or the
+    /// depth of a column next to it changed since it was last found to stand.
+    loose: Vec<u8>,
+    /// Beside what depth a column's blocks were found to stand. They stand
+    /// beside any lesser depth too.
+    firm: Vec<i32>,
 }
 impl Relief {
     /// The depth of columns outside the farm.
     const OUTSIDE: i32 = i32::MIN;
     pub(crate) fn new(size: Size, depths: impl Iterator<Item = (Position, i32)>) -> Self {
         let row = size.width + 4;
+        let cells = (row * (size.height + 4)) as usize;
         let mut relief = Self {
             row,
-            depths: vec![Self::OUTSIDE; (row * (size.height + 4)) as usize],
+            depths: vec![Self::OUTSIDE; cells],
+            loose: vec![1; cells],
+            firm: vec![i32::MIN; cells],
         };
         for (position, depth) in depths {
             relief.set(position, depth);
@@ -96,10 +105,34 @@ impl Relief {
     pub(crate) fn set(&mut self, p: Position, depth: i32) {
         let index = self.index(p) as usize;
         self.depths[index] = depth;
+        for row in [index - self.row as usize, index, index + self.row as usize] {
+            self.loose[row - 1..row + 2].copy_from_slice(&[1; 3]);
+        }
+    }
+    /// Blocks of a column are not what they were.
+    fn disturb(&mut self, p: Position) {
+        let index = self.index(p) as usize;
+        self.loose[index] = 1;
+        self.firm[index] = i32::MIN;
+    }
+    fn disturb_all(&mut self) {
+        self.loose.fill(1);
+        self.firm.fill(i32::MIN);
     }
     #[inline]
     fn at(&self, index: i32) -> i32 {
         self.depths[index as usize]
+    }
+    /// Whether a column two steps from one on the farm may cave in.
+    #[inline]
+    fn loose_around(&self, index: i32) -> bool {
+        let line = |up: i32| -> [u8; 5] {
+            let start = (index + up * self.row - 2) as usize;
+            self.loose[start..start + 5].try_into().expect("5 columns")
+        };
+        let sides = |line: [u8; 5]| line[0] | line[4];
+        let whole = |line: [u8; 5]| line.into_iter().fold(0, |any, loose| any | loose);
+        whole(line(-2)) | sides(line(-1)) | sides(line(0)) | sides(line(1)) | whole(line(2)) != 0
     }
 }
 

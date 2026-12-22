@@ -81,6 +81,7 @@ impl World {
         self.underground = Terrain::new(self.size);
         self.underground.generation = generation;
         self.underground.maximum_uncovered_depth = maximum;
+        self.relief.disturb_all();
     }
     pub fn initialize_mining_column(&mut self, p: Position, starting_chunk: i32) -> Result<()> {
         let depth = starting_chunk.wrapping_mul(16);
@@ -150,6 +151,7 @@ impl World {
         }
         *chunk.at_mut(p, size) = ground;
         chunk.set_present(p, size, true);
+        self.relief.disturb(p.column());
         if was_absent {
             let col = p.column();
             let depth = self.at(col).depth - 1;
@@ -189,7 +191,7 @@ impl World {
         let mut auto_len = 0usize;
         for p in neighbors4(around) {
             if self.size.contains(p) {
-                let p_depth = self.at(p).depth;
+                let p_depth = self.relief.at(self.relief.index(p));
                 let cidx = p_depth.div_euclid(16);
                 if cidx != ensured {
                     self.ensure_mining_chunk(p_depth)?;
@@ -233,18 +235,33 @@ impl World {
             (-2, 0),
             (-2, -1),
         ];
+        // Columns that stand cannot start one.
         let mut queue = Queue::new();
         for &p in &non_auto[..non_auto_len] {
             queue.push(self.relief.index(p));
         }
         let row = self.relief.row;
         let center = self.relief.index(around);
-        for (x, y) in START {
+        let (near, far) = START.split_at(4);
+        let far = if self.relief.loose_around(center) {
+            far
+        } else {
+            &[]
+        };
+        for (x, y) in near.iter().chain(far) {
             let index = center + y * row + x;
             if self.relief.at(index) != Relief::OUTSIDE {
                 queue.push(index);
             }
         }
+        debug_assert!(
+            !far.is_empty()
+                || START[4..].iter().all(|(x, y)| {
+                    let index = center + y * row + x;
+                    self.relief.at(index) == Relief::OUTSIDE
+                        || self.relief.loose[index as usize] == 0
+                })
+        );
         let eight = match self.ids.cave_in_eight {
             Some(value) => value,
             None => {
@@ -263,15 +280,26 @@ impl World {
         let all = [row, row + 1, 1, 1 - row, -row, -row - 1, -1, row - 1];
         let beside: &[i32] = if eight { &all } else { &four };
         while let Some(index) = queue.pop() {
+            let column = index as usize;
+            if self.relief.loose[column] == 0 {
+                debug_assert!(self.stands(index, beside));
+                continue;
+            }
             let depth = self.relief.at(index);
             let maximum = beside
                 .iter()
                 .fold(0, |most, offset| most.max(self.relief.at(index + offset)));
-            if depth >= maximum {
+            if depth >= maximum || maximum <= self.relief.firm[column] {
+                self.relief.loose[column] = 0;
+                debug_assert!(self.stands(index, beside));
                 continue;
             }
             let p = self.relief.position(index);
-            let Some(z) = self.unstable_depth(p, depth, maximum, &mut ensured)? else {
+            let unstable = self.unstable_depth(p, depth, maximum, &mut ensured)?;
+            // What is left of it stands.
+            self.relief.firm[column] = maximum;
+            let Some(z) = unstable else {
+                self.relief.loose[column] = 0;
                 continue;
             };
             self.clear_mining_ground(p, z + 1)?;
@@ -285,6 +313,14 @@ impl World {
             }
         }
         Ok(())
+    }
+    /// Whether a column stands, worked out anew.
+    fn stands(&self, index: i32, beside: &[i32]) -> bool {
+        let deepest = beside.iter().map(|offset| self.relief.at(index + offset));
+        let maximum = deepest.max().unwrap_or(0);
+        let Position { x, y } = self.relief.position(index);
+        (self.relief.at(index)..maximum)
+            .all(|z| self.underground.at(Point::new(x, y, z)).stability >= maximum - z)
     }
     /// The lowest block of a column above `maximum` that cannot carry what is
     /// left of the column's side.
@@ -327,6 +363,7 @@ impl World {
         let chunk = self.underground.chunk_mut(target.z).unwrap();
         *chunk.at_mut(target, size) = ground;
         chunk.set_present(target, size, true);
+        self.relief.disturb(p);
         for z in depth..depth + amount {
             self.ensure_mining_chunk(z)?;
             self.underground.chunk_mut(z).unwrap().set_present(
@@ -399,6 +436,7 @@ impl World {
         self.ensure_mining_chunk(to.z)?;
         let size = self.size;
         *self.underground.chunk_mut(to.z).unwrap().at_mut(to, size) = ground;
+        self.relief.disturb(target);
         self.underground
             .chunk_mut(from.z)
             .unwrap()
