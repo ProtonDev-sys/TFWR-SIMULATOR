@@ -529,6 +529,9 @@ pub enum Engine {
     /// The fast engine or nothing.
     Fast,
     Reference,
+    /// The reference with a real copy of everything that drones get from each
+    /// other. The slowest, with the least that could go wrong.
+    Plain,
 }
 
 /// One attempt at a seed.
@@ -555,7 +558,8 @@ struct Finish<'a> {
 }
 
 /// Environment overrides for diagnosis: `TFWR_ENGINE=reference` leaves the fast
-/// engine out, and `trace` prints why it gave up.
+/// engine out, `plain` also makes all copies real, and `trace` prints why the
+/// fast engine gave up.
 fn engine_option(name: &str) -> bool {
     static OPTION: OnceLock<Option<String>> = OnceLock::new();
     OPTION
@@ -886,6 +890,8 @@ impl Prepared {
     ) -> Result<Json, String> {
         let engine = if engine_option("reference") {
             Engine::Reference
+        } else if engine_option("plain") {
+            Engine::Plain
         } else {
             Engine::Automatic
         };
@@ -932,7 +938,7 @@ impl Prepared {
             Some(key) => Entropy::native_keyed(key),
             None => Entropy::seeded(seed),
         };
-        let mut fast = engine != Engine::Reference
+        let mut fast = matches!(engine, Engine::Automatic | Engine::Fast)
             && self.aot_result.is_none()
             && self.globals.is_none()
             && (engine == Engine::Fast
@@ -943,7 +949,8 @@ impl Prepared {
         loop {
             let sharing = {
                 let sharing = self.sharing.lock().unwrap();
-                (sharing.1 < MAX_SHARING_VIOLATIONS).then(|| Sharing::new(sharing.0.clone()))
+                (sharing.1 < MAX_SHARING_VIOLATIONS && engine != Engine::Plain)
+                    .then(|| Sharing::new(sharing.0.clone()))
             };
             let inspect = inspect.as_deref_mut();
             let attempt = if fast {
