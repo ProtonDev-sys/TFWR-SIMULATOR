@@ -274,12 +274,7 @@ impl World {
             }
         }
         // Less random growth takes less time, so the least draw ends first.
-        let least = field
-            .draws
-            .chunks_exact(4 * draws)
-            .map(|cell| word_at(cell, draws - 1) & 0x7fff_ffff)
-            .min()
-            .unwrap_or(0);
+        let least = crate::simd::least(&field.draws, draws);
         let time = grass.time(BufferedCrypto::double_of(least));
         self.clock.hold(index as u32, time);
         Ok(())

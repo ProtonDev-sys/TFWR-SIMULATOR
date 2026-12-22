@@ -318,6 +318,29 @@ fn plain_follow(
     (groups, place, left)
 }
 
+/// The least of each last one of `every` words, 2 or 3, without its top bit.
+/// Without any, the highest.
+pub fn least(bytes: &[u8], every: usize) -> u32 {
+    let (words, _) = bytes.as_chunks::<4>();
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        // Each block begins with a first one again.
+        let (blocks, rest) = words.as_chunks::<24>();
+        // SAFETY: the processor has the feature.
+        let words = unsafe { wide::least_256(blocks) };
+        let least = words.into_iter().skip(every - 1).step_by(every).min();
+        return plain_least(rest, every).min(least.unwrap_or(0x7fff_ffff));
+    }
+    plain_least(words, every)
+}
+fn plain_least(words: &[[u8; 4]], every: usize) -> u32 {
+    let last = words.iter().skip(every - 1).step_by(every);
+    let least = last
+        .map(|word| u32::from_le_bytes(*word) & 0x7fff_ffff)
+        .min();
+    least.unwrap_or(0x7fff_ffff)
+}
+
 /// Which of up to 64 draws are less than `limit` without their top bit.
 #[inline]
 pub fn below(words: &[[u8; 4]], limit: i32) -> u64 {
@@ -631,6 +654,26 @@ mod wide {
         }
         (groups, _mm_cvtsi128_si32(place) as usize % 4, left)
     }
+    /// The least word at each place of the blocks, without its top bit.
+    #[target_feature(enable = "avx2")]
+    pub fn least_256(blocks: &[[[u8; 4]; 24]]) -> [u32; 24] {
+        let highest = _mm256_set1_epi32(i32::MAX);
+        let mut least = [highest; 3];
+        for block in blocks {
+            for (least, words) in least.iter_mut().zip(block.as_chunks::<8>().0) {
+                // SAFETY: the words have the vector's size.
+                let words = unsafe { _mm256_loadu_si256(words.as_ptr().cast()) };
+                *least = _mm256_min_epu32(*least, _mm256_and_si256(words, highest));
+            }
+        }
+        let mut words = [0; 24];
+        for (words, least) in words.as_chunks_mut::<8>().0.iter_mut().zip(least) {
+            // SAFETY: the words have the vector's size.
+            unsafe { _mm256_storeu_si256(words.as_mut_ptr().cast(), least) }
+        }
+        words
+    }
+
     #[target_feature(enable = "avx512f,avx512dq")]
     pub fn mix_512(state: &mut u64, blocks: &mut [[[u8; 8]; 8]]) {
         let every = |number: u64| _mm512_set1_epi64(number as i64);
@@ -997,6 +1040,22 @@ mod tests {
                 assert_eq!(left - after, ends);
                 assert!(after > 0 || left == 0);
                 assert!(after <= ENDS || groups == 4 * near.len());
+            }
+        }
+    }
+    #[test]
+    fn the_least_of_every_few_words_is_found() {
+        let mut state = 9;
+        for count in (0..80).chain([1024]) {
+            for every in [2, 3] {
+                let words: Vec<_> = (0..count * every).map(|_| mix(&mut state) as u32).collect();
+                let bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+                let own = words
+                    .chunks(every)
+                    .map(|words| words[every - 1] & 0x7fff_ffff);
+                let expected = own.min().unwrap_or(0x7fff_ffff);
+                assert_eq!(least(&bytes, every), expected);
+                assert_eq!(plain_least(bytes.as_chunks().0, every), expected);
             }
         }
     }
