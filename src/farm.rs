@@ -66,6 +66,8 @@ pub struct Unlocks {
     installed_dlcs: u32,
     pub speed_upgrades: i32,
     pub digging_upgrades: i32,
+    /// The speed factor at a level, as `max_speed` last worked it out.
+    speed: std::cell::Cell<(i32, f64)>,
     /// Static unlock names already proven unlocked; cleared by every change.
     proven: std::cell::RefCell<Vec<(usize, usize)>>,
     /// Incremented by every unlock change.
@@ -82,6 +84,7 @@ impl Unlocks {
             installed_dlcs,
             speed_upgrades: 0,
             digging_upgrades: 0,
+            speed: (0, 1.0).into(),
             proven: Default::default(),
             generation: 0,
         }
@@ -169,11 +172,21 @@ impl Unlocks {
         }
         true
     }
+    #[inline]
     pub fn max_speed(&self, power: f64, math: &dyn Math) -> Result<f64> {
-        let mut factor = math.pow(1.5, self.speed_upgrades as f64)?;
+        let (level, mut factor) = self.speed.get();
+        if level != self.speed_upgrades {
+            factor = self.new_speed(math)?;
+        }
         if power > 0.0 {
             factor *= 2.0;
         }
+        Ok(factor)
+    }
+    #[cold]
+    fn new_speed(&self, math: &dyn Math) -> Result<f64> {
+        let factor = math.pow(1.5, self.speed_upgrades as f64)?;
+        self.speed.set((self.speed_upgrades, factor));
         Ok(factor)
     }
     pub fn digging_speed(&self, math: &dyn Math, current_game_rules: bool) -> Result<f64> {
