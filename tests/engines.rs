@@ -999,7 +999,7 @@ fn finishes(prepared: &Prepared, seed: i32) -> bool {
 fn compare(prepared: &Prepared, seed: i32) -> Result<Option<bool>, String> {
     let mut cache = CodeCache::default();
     let reference = prepared
-        .inspect_seed(Engine::Reference, seed, &mut cache)?
+        .inspect_seed(Engine::Plain, seed, &mut cache)?
         .unwrap();
     let fast = prepared.inspect_seed(Engine::Fast, seed, &mut CodeCache::default())?;
     let completed = matches!(
@@ -1097,7 +1097,7 @@ for i in range(40):
 }
 
 /// Scripts that once went wrong in the fast engine alone, and why.
-const MISTAKES: [(&str, &str); 8] = [
+const MISTAKES: [(&str, &str); 13] = [
     // The farm keeps its size, but the drones go home.
     (
         "maze",
@@ -1237,6 +1237,130 @@ def f(k, d):
 for k in range(3, 12):
 	for d in range(50):
 		quick_print(k, d, f(k, d))
+",
+    ),
+    // Drones that each spawn their successor and end, and new functions.
+    (
+        "hay",
+        "
+def relay(n):
+	if n > 0:
+		spawn_drone(relay, n - 1)
+relay(3000)
+for i in range(1000):
+	def task():
+		return i
+	x = wait_for(spawn_drone(task))
+quick_print(x, get_time())
+",
+    ),
+    // Long ways to a list that changes, and to lists in tuples.
+    (
+        "hay",
+        "
+first = [0]
+chain = first
+pairs = (first, None)
+plain = None
+for i in range(400):
+	chain = [i, chain]
+	pairs = (i, pairs)
+	plain = (i, plain)
+def walk(n):
+	x = chain
+	y = pairs
+	for i in range(400):
+		x = x[1]
+		y = y[1]
+	x.append(n)
+	y[0].append(-n)
+	return [str(x), str(y), x == first, plain[1][0]]
+for i in range(60):
+	first[0] += 1
+	quick_print(wait_for(spawn_drone(walk, i)))
+	if i % 3 == 0:
+		chain[0] = [i]
+",
+    ),
+    // Results that go on to other drones, whole and in parts, and change on
+    // all sides.
+    (
+        "hay",
+        "
+got = []
+handles = []
+def make(k):
+	return [k, [k, k + 1], len(got)]
+def use(k, part, whole):
+	part.append(k)
+	got[k // 2][1].append(-k)
+	again = wait_for(handles[k // 3])
+	again[1].append(whole[1] == part)
+	return [again, part, whole, got[k // 2], got[0][1]]
+for k in range(60):
+	handles.append(spawn_drone(make, k))
+	got.append(wait_for(handles[k]))
+	one = got[k // 2]
+	x = wait_for(spawn_drone(use, k, one[1], one))
+	y = wait_for(spawn_drone(use, k, x[1], x[0]))
+	if k % 4 == 1:
+		one[1].append('own')
+	if k % 5 == 1:
+		x[1].append('new')
+		got[k // 3] = x[k % 4]
+	quick_print(k, str(x), str(y), str(one))
+",
+    ),
+    // Watchers, and others whose many short requests change nothing.
+    (
+        "maze",
+        "
+def watch(k):
+	n = 0
+	while get_time() < end:
+		n += 1
+		if num_items(Items.Gold) < 0 or get_water() > 2 or get_pos_y() > 90:
+			quick_print(k)
+		if get_entity_type(North) == Entities.Tree or get_entity_type(East) == Entities.Tree:
+			quick_print(k)
+		if get_ground_type() == Grounds.Soil or get_pos_x() > 90:
+			quick_print(k)
+		if get_entity_type() == Entities.Tree or get_world_size() < k:
+			return n
+	return n
+plant(Entities.Bush)
+use_item(Items.Weird_Substance, get_world_size() * 32)
+end = get_time() + 3
+handles = []
+for k in range(12):
+	handles.append(spawn_drone(watch, k))
+moved = 0
+while get_time() < end:
+	for way in [North, East, South, West]:
+		if move(way):
+			moved += 1
+for handle in handles:
+	quick_print(moved, wait_for(handle), get_time())
+",
+    ),
+    // A sliding window of keys, in a dictionary that was larger once.
+    (
+        "hay",
+        "
+d = {}
+s = set()
+for i in range(3000):
+	d[i] = i
+	s.add((i, 1))
+for i in range(6000):
+	d[3000 + i] = i
+	s.add((3000 + i, 1))
+	if i < 2990:
+		d.pop(i)
+		s.remove((i, 1))
+	d.pop(2990 + i)
+	s.remove((2990 + i, 1))
+quick_print(d, s, len(d), len(s))
 ",
     ),
 ];

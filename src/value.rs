@@ -361,6 +361,13 @@ pub struct Table {
     is_set: bool,
 }
 
+impl Table {
+    /// How many words its slots and buckets take.
+    fn extent(&self) -> usize {
+        3 * self.slots.len() + self.buckets.len() / 2
+    }
+}
+
 /// Owned, versioned table state. Indices are engine slots, never pointers.
 /// `buckets.len()` is the semantic capacity; Vec allocator capacity is not.
 #[derive(Clone, Debug)]
@@ -585,6 +592,17 @@ impl Object {
             Self::Sequence(elements) => Some(elements),
             Self::Tuple(elements) => Some(elements),
             _ => None,
+        }
+    }
+    /// Roughly how many words of memory of its own it has, apart from names.
+    #[inline]
+    fn extent(&self) -> usize {
+        match self {
+            Self::List(Items::Many(elements)) | Self::Sequence(elements) => elements.len(),
+            Self::Tuple(elements) if elements.apart() => elements.len(),
+            Self::Dict(table) | Self::Set(table) => table.extent(),
+            Self::Text(units) => units.len() / 4,
+            _ => 0,
         }
     }
 }
@@ -833,6 +851,8 @@ pub struct Heap {
     free_objects: Vec<ObjId>,
     free_stores: Vec<StoreId>,
     allocations_since_collection: usize,
+    /// Words of the containers and texts among them, when they were made.
+    words_since_collection: usize,
     // Keep the default heap footprint to one optional pointer.
     #[allow(clippy::box_collection)]
     resource_hashes: Option<Box<HashMap<ResourceHashKey, ResourceHashes>>>,
@@ -894,6 +914,13 @@ pub struct Sharing {
     groups: Vec<u8>,
     /// Containers in the containers being looked at, and their places.
     nested: Vec<(u32, ObjId)>,
+    /// Whether there may be objects that are `TRACED`.
+    traced: bool,
+    /// The space that `views` is about.
+    viewer: Option<u32>,
+    /// `TOUCHED` objects: themselves if that space sees all they reach as it
+    /// was frozen, or `NOBODY`.
+    views: copy::ObjectCopies,
 }
 const NOBODY: ObjId = ObjId(u32::MAX);
 const FROZEN: u32 = 1;
@@ -923,9 +950,15 @@ const BARE: u32 = 1024;
 /// So many of these groups that an object is unlikely to be written to again,
 /// nor its copies: more than there are drones that begin together.
 const ENOUGH_GROUPS: u8 = 40;
+/// So many of these groups that a part of a result gets a twin.
+const FEW_GROUPS: u8 = 4;
 /// A real copy of an object that was `PRIVATE`, and not written to yet.
 const COPY: u32 = 256;
-const SITE_SHIFT: u32 = 11;
+/// A tuple that reaches something a script can write to: never a `CONSTANT`.
+const VARIABLE: u32 = 2048;
+/// A `RESULT` whose holders are known, and those of all it reaches.
+const TRACED: u32 = 4096;
+const SITE_SHIFT: u32 = 13;
 
 impl Sharing {
     pub fn new(banned: crate::fxhash::FxHashSet<u32>) -> Self {
@@ -935,7 +968,7 @@ impl Sharing {
         }
     }
     /// Records `site` (any number; 0 is "unknown") for the objects that are
-    /// allocated next. Sites are kept to 21 bits, which only merges sites.
+    /// allocated next. Sites are kept to 19 bits, which only merges sites.
     #[inline]
     pub fn set_site(&mut self, site: u32) {
         self.site = site << SITE_SHIFT;
@@ -984,6 +1017,10 @@ impl Sharing {
         if self.marks[index] & TOUCHED != 0 {
             self.touch(container);
         }
+    }
+    #[inline]
+    fn is_touched(&self, object: ObjId) -> bool {
+        self.marks[object.0 as usize] & (FROZEN | TOUCHED) == FROZEN | TOUCHED
     }
     /// Marks an object and everything that reaches it as `TOUCHED`.
     fn touch(&mut self, object: ObjId) {
@@ -1115,6 +1152,11 @@ impl Heap {
     fn alloc_slot(&mut self, object: HeapObject) -> Value {
         self.allocations_since_collection += 1;
         let slot = object.room();
+        if slot == Room::Owner
+            && let HeapObject::Owned(object) = &object
+        {
+            self.words_since_collection += object.extent();
+        }
         let id = if let Some(id) = self.free_objects.pop() {
             // Nothing to drop: what is still there has no memory of its own.
             // Asking it would mean to wait for a slot that is seldom at hand.
@@ -1228,7 +1270,11 @@ impl Heap {
         let slot = self.objects.get_mut(index)?;
         match slot {
             Some(HeapObject::Owned(object)) => Some(object),
-            Some(HeapObject::Shared(_)) => Some(Self::detach(slot)),
+            Some(HeapObject::Shared(_)) => {
+                let object = Self::detach(slot);
+                self.words_since_collection += object.extent();
+                Some(object)
+            }
             Some(HeapObject::Split(_)) | None => None,
         }
     }
@@ -1253,6 +1299,7 @@ impl Heap {
         let sharing = self.sharing.as_mut().expect("sharing");
         sharing.ban(index);
         sharing.touch(ObjId(index as u32));
+        sharing.viewer = None;
         sharing.marks[index] &= !(LEAF | BARE);
         self.slots[index] = Room::Owner;
         self.allocations_since_collection += 1;
@@ -1261,6 +1308,7 @@ impl Heap {
             HeapObject::Owned(object) => object,
             HeapObject::Shared(object) => std::rc::Rc::unwrap_or_clone(object),
             HeapObject::Split(mut split) => {
+                self.words_since_collection += split.base.extent();
                 if let Err(place) = split.place(space) {
                     split.more.insert(place, (space, split.base.clone()));
                 }
@@ -1268,6 +1316,7 @@ impl Heap {
                 return;
             }
         };
+        self.words_since_collection += base.extent();
         *slot = Some(HeapObject::Split(Box::new(Split {
             space,
             own: base.clone(),

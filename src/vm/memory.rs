@@ -143,11 +143,12 @@ enum Rest {
 /// copy of the spawner's namespace, with copies of the functions in it. Such
 /// copies are most of the work of spawning.
 pub(super) struct Estate {
-    /// The spawned function, the scope it was copied from, and how many names
-    /// that had.
-    entry: Value,
+    /// The number of the spawned function, the scope it was copied from, and
+    /// how many names that had. Only `spawner`'s drone has that scope.
+    entry: u32,
     source: u32,
     names: usize,
+    pub spawner: u32,
     scope: u32,
     /// Functions of the source by position, and their copies.
     functions: Vec<(u32, Value, Value)>,
@@ -156,11 +157,10 @@ pub(super) struct Estate {
 }
 impl Estate {
     pub fn roots(&self, values: &mut Vec<Value>, scopes: &mut Vec<u32>) {
-        values.push(self.entry);
         for &(_, function, copy) in &self.functions {
             values.extend([function, copy]);
         }
-        scopes.push(self.scope);
+        scopes.extend([self.source, self.scope]);
     }
 }
 
@@ -449,8 +449,10 @@ impl Vm {
         uses: &Uses,
         estates: &mut Vec<Estate>,
     ) -> Result<(Vec<Value>, Option<Estate>)> {
-        let entry = values[0];
-        let Some(Object::Function(function)) = self.heap.get(entry) else {
+        let Some(Object::Function(function)) = self.heap.get(values[0]) else {
+            return Err(ValueError::new("error_wrong_args"));
+        };
+        let Implementation::Script { node: entry, .. } = function.implementation else {
             return Err(ValueError::new("error_wrong_args"));
         };
         let source = function.lexical_scope.unwrap_or(u32::MAX);
@@ -463,12 +465,14 @@ impl Vm {
         }
         self.heap.arrange(fields, &uses.order);
         let names = self.heap.store(fields).len();
-        let estate = estates
-            .iter()
-            .position(|estate| {
-                (estate.entry, estate.source, estate.names) == (entry, source, names)
-            })
-            .map(|index| estates.swap_remove(index));
+        let mut estate = None;
+        let alike = |estate: &Estate| (estate.entry, estate.source) == (entry, source);
+        while estate.is_none()
+            && let Some(index) = estates.iter().position(alike)
+        {
+            // One with fewer names is of no use: they only get more.
+            estate = Some(estates.swap_remove(index)).filter(|estate| estate.names == names);
+        }
         let (mut scopes, copies, heap) = self.copying(Some(uses));
         if let Some(estate) = &estate {
             let target = scopes.scopes[estate.scope as usize].fields;
@@ -509,6 +513,7 @@ impl Vm {
             entry,
             source,
             names,
+            spawner: self.heap.space,
             scope,
             functions,
             others,

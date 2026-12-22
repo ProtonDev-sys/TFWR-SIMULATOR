@@ -98,6 +98,8 @@ fn abort<T>(reason: &str) -> Fallible<T> {
 /// The coroutine yields that end a scheduler step.
 const YIELDS: u32 = 1000;
 const CALL_DEPTH: u32 = 1100;
+/// Garbage of 16 MB is worth a collection, even if it is only a few objects.
+const MANY_WORDS: usize = 2 << 20;
 
 /// Lowered programs that later runs on the same thread reuse.
 #[derive(Default)]
@@ -223,6 +225,8 @@ struct Drone {
     /// Requests of the iteration it waited in still to be repeated.
     replay: u32,
     estate: Option<Estate>,
+    /// Whether there may be estates that only this one can use.
+    spawned: bool,
 }
 impl Drone {
     /// Takes the memory of one that ended.
@@ -341,6 +345,8 @@ pub(crate) struct Engine {
     /// Nodes a leaderboard still allows, and the modules counted so far.
     budget: Option<usize>,
     threshold: usize,
+    /// The same for the words of what is allocated.
+    words: usize,
     has_jumped: bool,
     policy: EffectPolicy,
 }
@@ -466,6 +472,7 @@ impl Engine {
             features: 0,
             template,
             threshold: 16384,
+            words: MANY_WORDS,
             has_jumped: false,
             policy,
         };
@@ -505,6 +512,7 @@ impl Engine {
             wait: Wait::default(),
             replay: 0,
             estate: None,
+            spawned: false,
         }
     }
     fn add_drone(&mut self, id: usize, drone: Box<Drone>) -> Fallible<()> {
@@ -929,7 +937,9 @@ impl Engine {
         values.retain(|value| self.vm.heap.is_live_value(*value));
         let collection = self.vm.collect_roots(values, scopes, stores, vec![])?;
         self.vm.heap.living.clear();
-        self.threshold = 16384.max(4 * (collection.objects_live + collection.stores_live));
+        let live = collection.objects_live + collection.stores_live;
+        self.threshold = 16384.max(4 * live);
+        self.words = MANY_WORDS.max(32 * live + 4 * collection.elements);
         Ok(())
     }
 }

@@ -343,6 +343,7 @@ impl Heap {
                     return Ok(target);
                 }
                 let mut elements = Items::with_capacity(count);
+                self.words_since_collection += count;
                 for position in 0..count {
                     let element = self.elements(Value::Object(id)).expect("elements")[position];
                     if self.copies_as_itself(element) {
@@ -384,6 +385,7 @@ impl Heap {
                 copies.objects.insert(id, target.object().unwrap());
                 if let Some(table) = self.copy_keys(id) {
                     let table = self.copy_entries(table, copies, scopes)?;
+                    self.words_since_collection += table.extent();
                     self.objects[target.object().unwrap().0 as usize] =
                         Some(HeapObject::Owned(if set {
                             Object::Set(table)
@@ -431,6 +433,7 @@ impl Heap {
                 if table.slots.len() != live {
                     table.rebucket(Table::grown_capacity(table.slots.len()));
                 }
+                self.words_since_collection += table.extent();
                 self.objects[target.object().unwrap().0 as usize] =
                     Some(HeapObject::Owned(if set {
                         Object::Set(table)
@@ -826,9 +829,17 @@ impl Heap {
             return Some(id);
         }
         let sharing = self.sharing.as_deref_mut()?;
-        let mark = &mut sharing.marks[id.0 as usize];
-        if *mark & RESULT != 0 || sharing.real {
+        if sharing.real {
             return None;
+        }
+        let mark = &mut sharing.marks[id.0 as usize];
+        if *mark & RESULT != 0 {
+            // Most are not passed on often enough for a twin to be worth it.
+            if *mark & QUIET == 0 || sharing.groups[id.0 as usize] < FEW_GROUPS {
+                sharing.copied.push(id);
+                return None;
+            }
+            return self.represent_part(id);
         }
         if *mark & PRIVATE != 0 {
             // What was written to while it was made may never be again.
@@ -864,44 +875,69 @@ impl Heap {
     }
     /// Whether an object is a tuple that reaches nothing a script can write
     /// to (see `CONSTANT`).
+    #[inline]
     fn is_constant(&mut self, id: ObjId) -> bool {
-        self.is_constant_within(id, 64)
-    }
-    /// The same, if that takes no more than `depth` tuples in each other. It
-    /// is never wrong to copy one that is.
-    fn is_constant_within(&mut self, id: ObjId, depth: u32) -> bool {
-        let index = id.0 as usize;
         let Some(sharing) = self.sharing.as_deref() else {
             return false;
         };
-        if sharing.marks[index] & CONSTANT != 0 {
-            return true;
+        match sharing.marks[id.0 as usize] & (CONSTANT | VARIABLE) {
+            0 => self.find_constant(id),
+            known => known == CONSTANT,
         }
-        let Some(Object::Tuple(values)) = self.get(Value::Object(id)) else {
-            return false;
-        };
-        for position in 0..values.len() {
-            let Some(Object::Tuple(values)) = self.get(Value::Object(id)) else {
+    }
+    /// The same for one that nobody asked about before. Notes the answer for
+    /// all tuples it looks into: they never change.
+    fn find_constant(&mut self, id: ObjId) -> bool {
+        // Tuples in each other, and how much of each is known.
+        let mut path: Vec<(ObjId, usize)> = vec![];
+        let (mut tuple, mut position) = (id, 0);
+        loop {
+            let Some(Object::Tuple(values)) = self.get(Value::Object(tuple)) else {
                 return false;
             };
-            let value = values[position];
-            let constant = match value.kind() {
-                Is::Null => false,
-                Is::Object(child) => match self.get(value) {
-                    Some(Object::Text(_) | Object::Range(_)) => true,
-                    Some(Object::Tuple(_)) => {
-                        depth > 0 && self.is_constant_within(child, depth - 1)
-                    }
-                    _ => false,
-                },
-                _ => true,
-            };
+            let marks = &self.sharing.as_ref().expect("sharing").marks;
+            let mut inner = None;
+            let mut constant = true;
+            while let Some(value) = values.get(position) {
+                match value.kind() {
+                    Is::Null => return false,
+                    Is::Object(child) => match self.get(*value) {
+                        Some(Object::Text(_) | Object::Range(_)) => {}
+                        Some(Object::Tuple(_)) => {
+                            let mark = marks[child.0 as usize];
+                            if mark & (CONSTANT | VARIABLE) == 0 {
+                                inner = Some(child);
+                                break;
+                            }
+                            constant = mark & CONSTANT != 0;
+                        }
+                        _ => constant = false,
+                    },
+                    _ => {}
+                }
+                if !constant {
+                    break;
+                }
+                position += 1;
+            }
+            if let Some(child) = inner {
+                path.push((tuple, position));
+                (tuple, position) = (child, 0);
+                continue;
+            }
+            let marks = &mut self.sharing.as_mut().expect("sharing").marks;
             if !constant {
+                for (tuple, _) in path.iter().chain([&(tuple, 0)]) {
+                    marks[tuple.0 as usize] |= VARIABLE;
+                }
                 return false;
             }
+            marks[tuple.0 as usize] |= CONSTANT;
+            match path.pop() {
+                Some((outer, known)) => (tuple, position) = (outer, known + 1),
+                None => return true,
+            }
         }
-        self.sharing.as_mut().expect("sharing").marks[index] |= CONSTANT;
-        true
     }
     fn represent_any(&mut self, id: ObjId) -> Option<ObjId> {
         let sharing = self.sharing.as_deref()?;
@@ -915,7 +951,7 @@ impl Heap {
         if mark & TWIN == 0 {
             return Some(id);
         }
-        match sharing.twins.get(&id) {
+        match self.sharing.as_deref()?.twins.get(&id) {
             Some(twin) => Some(*twin),
             None => self.freeze(id),
         }
@@ -925,6 +961,9 @@ impl Heap {
     /// others can share it, whole. None when the copy must be real.
     pub(crate) fn share_result(&mut self, result: Value, space: u32) -> Option<Value> {
         let shared = self.shared_result(result)?;
+        if self.sharing.as_ref()?.traced && self.is_traced(shared) {
+            return None;
+        }
         let sharing = self.sharing.as_mut()?;
         sharing
             .given
@@ -985,39 +1024,123 @@ impl Heap {
             Some(Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Set(_))
         )
     }
+    /// Whether a part of a result may have a twin. Who has that must not get
+    /// the part itself, as both would become one for the next drone.
+    fn is_traced(&self, result: ObjId) -> bool {
+        let marks = &self.sharing.as_ref().expect("sharing").marks;
+        let mut seen = crate::fxhash::FxHashSet::default();
+        let mut pending = vec![result];
+        while let Some(id) = pending.pop() {
+            let mark = marks[id.0 as usize];
+            if mark & TRACED != 0 {
+                return true;
+            }
+            if mark & (RESULT | LEAF) == RESULT && seen.insert(id) {
+                self.look_into(id, &mut |part| pending.push(part));
+            }
+        }
+        false
+    }
+    /// `represent` for a part of a result. Others share it with the whole
+    /// result only, so a copy refers to its twin.
+    fn represent_part(&mut self, id: ObjId) -> Option<ObjId> {
+        self.trace_result(id);
+        if !self.untouched(id) {
+            return None;
+        }
+        if let Some(twin) = self.sharing.as_ref()?.twins.get(&id) {
+            return Some(*twin);
+        }
+        let twin = self.counterpart(id, true, &mut |heap, child| heap.represent(child))?;
+        let sharing = self.sharing.as_mut()?;
+        sharing.twins.insert(id, twin);
+        sharing.freeze(twin);
+        self.hold_all(twin);
+        Some(twin)
+    }
+    /// Finds out what holds the parts of a result.
+    fn trace_result(&mut self, id: ObjId) {
+        self.sharing.as_mut().expect("sharing").traced = true;
+        let mut pending = vec![];
+        let mut next = Some(id);
+        while let Some(id) = next {
+            let sharing = self.sharing.as_mut().expect("sharing");
+            let mark = &mut sharing.marks[id.0 as usize];
+            if *mark & (RESULT | TRACED) == RESULT {
+                *mark |= TRACED;
+                if *mark & LEAF == 0 {
+                    self.hold_all(id);
+                    self.look_into(id, &mut |part| pending.push(part));
+                }
+            }
+            next = pending.pop();
+        }
+    }
+    /// Calls `look` for every object in container `id` as it was frozen.
+    fn look_into(&self, id: ObjId, look: &mut dyn FnMut(ObjId)) {
+        let object = match &self.objects[id.0 as usize] {
+            Some(HeapObject::Split(split)) => &split.base,
+            Some(HeapObject::Owned(object)) => object,
+            Some(HeapObject::Shared(_)) | None => return,
+        };
+        let mut look = |value: Value| value.object().into_iter().for_each(&mut *look);
+        match object {
+            Object::List(values) => values.iter().copied().for_each(&mut look),
+            Object::Tuple(values) => values.iter().copied().for_each(&mut look),
+            Object::Dict(table) | Object::Set(table) => {
+                for entry in table.entries() {
+                    look(entry.key);
+                    look(entry.value);
+                }
+            }
+            _ => {}
+        }
+    }
     /// Whether the current drone sees everything that frozen `id` reaches as
     /// it was frozen.
-    fn untouched(&self, id: ObjId) -> bool {
-        let marks = &self.sharing.as_ref().expect("sharing").marks;
-        let touched = |id: ObjId| marks[id.0 as usize] & (FROZEN | TOUCHED) == FROZEN | TOUCHED;
-        if !touched(id) {
+    fn untouched(&mut self, id: ObjId) -> bool {
+        let sharing = self.sharing.as_mut().expect("sharing");
+        if !sharing.is_touched(id) {
             return true;
         }
-        // Many may hold the same object.
-        let mut seen = crate::fxhash::FxHashSet::default();
+        if sharing.viewer != Some(self.space) {
+            sharing.viewer = Some(self.space);
+            sharing.views.clear();
+        }
+        // Objects in each other, and how much was pending before the parts of
+        // each. What a drone sees is noted for all of them, as many may hold
+        // the same object, and copies ask about each part again.
+        let mut path: Vec<(ObjId, usize)> = vec![];
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
+            while path.last().is_some_and(|(_, first)| pending.len() < *first) {
+                path.pop();
+            }
+            let sharing = self.sharing.as_mut().expect("sharing");
+            let changed = match sharing.views.get(id) {
+                Some(view) => view == NOBODY,
+                None => match &self.objects[id.0 as usize] {
+                    Some(HeapObject::Split(split)) => split.is_owned(self.space),
+                    _ => false,
+                },
+            };
+            if changed {
+                for id in path.iter().map(|(id, _)| *id).chain([id]) {
+                    sharing.views.insert(id, NOBODY);
+                }
+                return false;
+            }
+            if sharing.views.get(id).is_some() {
                 continue;
             }
-            let object = match &self.objects[id.0 as usize] {
-                Some(HeapObject::Split(split)) if split.is_owned(self.space) => return false,
-                Some(HeapObject::Split(split)) => &split.base,
-                Some(HeapObject::Owned(object)) => object,
-                Some(HeapObject::Shared(_)) | None => continue,
-            };
-            let mut look = |value: Value| pending.extend(value.object().filter(|id| touched(*id)));
-            match object {
-                Object::List(values) => values.iter().copied().for_each(&mut look),
-                Object::Tuple(values) => values.iter().copied().for_each(&mut look),
-                Object::Dict(table) | Object::Set(table) => {
-                    for entry in table.entries() {
-                        look(entry.key);
-                        look(entry.value);
-                    }
+            sharing.views.insert(id, id);
+            path.push((id, pending.len()));
+            let sharing = self.sharing.as_ref().expect("sharing");
+            self.look_into(id, &mut |part| {
+                if sharing.is_touched(part) {
+                    pending.push(part);
                 }
-                _ => {}
-            }
+            });
         }
         true
     }

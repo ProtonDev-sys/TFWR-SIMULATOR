@@ -57,7 +57,9 @@ impl Engine {
                     if self.stopped {
                         return Ok((Progress::Finished, events));
                     }
-                    if self.vm.heap.allocations_since_collection() > self.threshold {
+                    if self.vm.heap.allocations_since_collection() > self.threshold
+                        || self.vm.heap.words_since_collection() > self.words
+                    {
                         self.collect()?;
                     }
                 }
@@ -612,6 +614,7 @@ impl Engine {
                 return Ok(None);
             }
             builtin::SPAWN_DRONE => {
+                drone.spawned = true;
                 let reply = self.spawn(id, &arguments, round)?;
                 self.stirred(key(round, id))?;
                 reply
@@ -654,6 +657,7 @@ impl Engine {
                 self.forget_later(id, round);
                 let reply = self.perform(id, code, &arguments, round)?;
                 self.changed(id, round, Lead::None)?;
+                self.estates.retain(|estate| estate.spawner == drone.space);
                 self.drones.clear();
                 self.drones.push(None);
                 self.ops = [f64::INFINITY; DRONES];
@@ -709,7 +713,15 @@ impl Engine {
         let id = drone.id;
         self.running &= !(1 << id);
         self.ops[id] = f64::INFINITY;
-        if let Some(estate) = drone.estate.take() {
+        if drone.spawned {
+            // Nobody else can spawn from the scopes of this drone.
+            self.estates.retain(|estate| estate.spawner != drone.space);
+        }
+        let spawner = |estate: &mut Estate| {
+            let mut others = self.drones.iter().flatten();
+            others.any(|other| other.space == estate.spawner)
+        };
+        if let Some(estate) = drone.estate.take_if(spawner) {
             // A function in the result would still need it. What can be shared
             // has none.
             self.vm.heap.space = drone.space;

@@ -38,6 +38,8 @@ pub struct Collection {
     pub stores_freed: Vec<StoreId>,
     pub objects_live: usize,
     pub stores_live: usize,
+    /// Elements that it looked at.
+    pub elements: usize,
 }
 enum Root {
     Object(ObjId),
@@ -60,6 +62,10 @@ impl ValueIterator {
 impl Heap {
     pub fn allocations_since_collection(&self) -> usize {
         self.allocations_since_collection
+    }
+    /// Words that the containers and texts among those allocations took.
+    pub fn words_since_collection(&self) -> usize {
+        self.words_since_collection
     }
     pub fn object_slots(&self) -> usize {
         self.objects.len()
@@ -100,6 +106,7 @@ impl Heap {
         let mut living: FxHashSet<u32> = self.living.iter().copied().collect();
         let all = living.is_empty();
         let mut split = vec![];
+        let mut elements = 0;
         let mut dormant: crate::fxhash::FxHashMap<u32, Vec<ObjId>> = Default::default();
         while let Some(root) = work.pop() {
             match root {
@@ -140,6 +147,7 @@ impl Heap {
                         (None, _) => continue,
                     };
                     {
+                        elements += object.extent();
                         match object {
                             Object::List(values) => {
                                 work.extend(values.iter().copied().filter_map(object_root))
@@ -237,6 +245,7 @@ impl Heap {
             self.objects[index] = Some(HeapObject::Owned(versions.base));
         }
         if let Some(sharing) = &mut self.sharing {
+            sharing.viewer = None;
             sharing
                 .twins
                 .retain(|id, twin| object_marks[id.0 as usize] && object_marks[twin.0 as usize]);
@@ -282,11 +291,13 @@ impl Heap {
             }
         }
         self.allocations_since_collection = 0;
+        self.words_since_collection = 0;
         Ok(Collection {
             objects_freed,
             stores_freed,
             objects_live,
             stores_live,
+            elements,
         })
     }
 }

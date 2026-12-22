@@ -272,7 +272,9 @@ impl Heap {
         // key moves all others.
         if let Some(Spot::Number(row) | Spot::Pair(row, _)) = new {
             let more = (rows / 2 + 1).min(limit.checked_sub(rows)?);
-            if more <= rows / 8 {
+            // Going through the slots must be worth it: a table that had many
+            // more keys once still has all of them.
+            if more <= rows / 8 || table.slots.len() > 16 * more * each {
                 return None;
             }
             rows += more;

@@ -34,6 +34,9 @@ pub(super) const TURNS: u32 = 2;
 /// the most that failures raise this to.
 const PATIENCE: u32 = 1;
 const MOST_PATIENCE: u32 = 128;
+/// How often requests of others may make the scheduler look at all answers of
+/// a waiting drone in vain: at first, and for every iteration that it waits.
+const CHECKS: i64 = 8;
 
 /// Requests whose answers a waiting drone can watch.
 pub(super) const WATCHED: [bool; ast::BUILTINS.len()] = {
@@ -175,6 +178,8 @@ pub(super) struct Wait {
     next: usize,
     /// Answers of those.
     answers: Vec<Value>,
+    /// Times that others made no difference to what it sees.
+    checks: i64,
 }
 
 /// Where a drone has been without changing the world.
@@ -414,6 +419,7 @@ impl Engine {
         wait.began = made;
         wait.head = made;
         wait.next = 0;
+        wait.checks = 0;
         let mut stage = std::mem::take(&mut self.waiting.stage);
         let rehearsed = self.rehearse(drone, window, at, &mut wait, &mut stage);
         self.waiting.stage = stage;
@@ -582,13 +588,22 @@ impl Engine {
                 stirred |= guard.drones;
             }
         }
+        let now = self.start + i64::from(round_of(place) >> REPEAT_BITS);
         while stirred != 0 {
             let id = stirred.trailing_zeros() as usize;
             stirred &= stirred - 1;
             let mut drone = self.drones[id].take().expect("waiting drone");
-            if !self.holds(&drone)? {
+            let wait = &mut drone.wait;
+            // A stock is only a number to compare.
+            wait.checks += i64::from(self.waiting.looking >> id & 1);
+            // Asking on is less work than that many looks at a long loop.
+            let vain = (wait.checks - CHECKS) * wait.period > CHECKS * (now - wait.began);
+            if vain || !self.holds(&drone)? {
                 self.resume(&mut drone, place);
                 self.due |= 1 << id;
+            }
+            if vain {
+                drone.trail.patience = MOST_PATIENCE;
             }
             self.drones[id] = Some(drone);
         }
