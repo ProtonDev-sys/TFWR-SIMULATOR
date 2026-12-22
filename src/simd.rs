@@ -619,13 +619,13 @@ mod wide {
     #[target_feature(enable = "avx2")]
     pub fn mix_256(state: &mut u64, blocks: &mut [[[u8; 8]; 4]]) {
         let every = |number: u64| _mm256_set1_epi64x(number as i64);
+        let high = every(0xffff_ffff_0000_0000);
         let times = |value: __m256i, factor: u64| {
             let low = _mm256_mul_epu32(value, every(factor));
-            let crossed = _mm256_add_epi64(
-                _mm256_mul_epu32(_mm256_srli_epi64::<32>(value), every(factor)),
-                _mm256_mul_epu32(value, every(factor >> 32)),
-            );
-            _mm256_add_epi64(low, _mm256_slli_epi64::<32>(crossed))
+            // Each half with the other one of the factor.
+            let crossed = _mm256_mullo_epi32(value, every(factor.rotate_left(32)));
+            let crossed = _mm256_add_epi32(crossed, _mm256_slli_epi64::<32>(crossed));
+            _mm256_add_epi64(low, _mm256_and_si256(crossed, high))
         };
         let step = |count: u64| STEP.wrapping_mul(count) as i64;
         let mut states = _mm256_add_epi64(
