@@ -259,7 +259,9 @@ impl Options {
         // request error still comes first.
         let (request, catalogue) = std::thread::scope(|scope| {
             let catalogue = scope.spawn(|| self.assets.load());
-            run::prefetch_engine_hash();
+            if self.json {
+                run::prefetch_engine_hash();
+            }
             let request = self.request();
             (request, catalogue.join().unwrap())
         });
@@ -279,7 +281,8 @@ impl Options {
         let now = Instant::now();
         let began = now.checked_sub(parsing).unwrap_or(now);
         let request = ManuallyDrop::new(Arc::new(request));
-        let prepared = run::Prepared::prepare_scripts(catalogue, &request, scripts)?;
+        // Only the full report says what it is from.
+        let prepared = run::Prepared::prepare_scripts(catalogue, &request, scripts, self.json)?;
         let prepared = ManuallyDrop::new(prepared);
         if let Some(count) = self.count {
             return self.execute_batch(&prepared, count, began);

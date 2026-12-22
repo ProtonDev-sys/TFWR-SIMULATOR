@@ -478,7 +478,8 @@ pub struct Prepared {
     patience: Option<Arc<Patience>>,
     hashes: BTreeMap<String, String>,
     compiler: Json,
-    request_sha256: Arc<RequestHash>,
+    /// None if reports do not say what they are from.
+    request_sha256: Option<Arc<RequestHash>>,
     /// Allocation sites that a run wrote after sharing their objects, learnt
     /// by every worker's seeds together, and how many runs were repeated.
     sharing: Mutex<(FxHashSet<u32>, u32)>,
@@ -551,8 +552,8 @@ fn engine_option(name: &str) -> bool {
         == Some(name)
 }
 
-fn known(hash: String) -> Arc<RequestHash> {
-    Arc::new(LazyLock::new(Box::new(|| Ok(hash))))
+fn known(hash: String) -> Option<Arc<RequestHash>> {
+    Some(Arc::new(LazyLock::new(Box::new(|| Ok(hash)))))
 }
 
 impl Prepared {
@@ -578,18 +579,23 @@ impl Prepared {
     }
 
     /// `prepare_value` for a request with a manifest of these scripts. The
-    /// hash is made while the request runs.
+    /// hash is made while the request runs, or never without `provenance`:
+    /// then reports do not have what `attach_provenance` adds.
     pub fn prepare_scripts(
         catalogue: Arc<Catalogue>,
         request: &Arc<Json>,
         scripts: Scripts,
+        provenance: bool,
     ) -> Result<Preparation, String> {
-        let hashed = Arc::clone(request);
-        let hash: Arc<RequestHash> =
-            Arc::new(LazyLock::new(Box::new(move || request_digest(&hashed))));
-        let made = Arc::clone(&hash);
-        thread::spawn(move || {
-            let _ = LazyLock::force(&made);
+        let hash = provenance.then(|| {
+            let hashed = Arc::clone(request);
+            let hash: Arc<RequestHash> =
+                Arc::new(LazyLock::new(Box::new(move || request_digest(&hashed))));
+            let made = Arc::clone(&hash);
+            thread::spawn(move || {
+                let _ = LazyLock::force(&made);
+            });
+            hash
         });
         Self::prepare_with(catalogue, request, Some(scripts), || Ok(hash))
     }
@@ -598,7 +604,7 @@ impl Prepared {
         catalogue: Arc<Catalogue>,
         request: &Json,
         scripts: Option<Scripts>,
-        request_sha256: impl FnOnce() -> Result<Arc<RequestHash>, String>,
+        request_sha256: impl FnOnce() -> Result<Option<Arc<RequestHash>>, String>,
     ) -> Result<Preparation, String> {
         if request["schema"] != "tfwr-rust-run-v1"
             || request["mode"] != "normal"
@@ -680,8 +686,11 @@ impl Prepared {
                     "mode": "normal",
                     "rng_policies": false,
                 });
+                let Some(request_sha256) = request_sha256 else {
+                    return Ok(Preparation::ParseError(report));
+                };
                 report["sources_sha256"] = json!(hashes);
-                report["request_sha256"] = json!((**request_sha256).clone()?);
+                report["request_sha256"] = json!(LazyLock::force(&request_sha256).clone()?);
                 report["engine_sha256"] = json!(engine_sha256()?);
                 report["compiler_manifest"] = compiler.clone();
                 report["game_sha256"] = json!(catalogue.binding.game_hashes);
@@ -838,9 +847,12 @@ impl Prepared {
 
     /// Adds source, request, engine and game hashes to a report.
     pub fn attach_provenance(&self, result: &mut Json) -> Result<(), String> {
+        let Some(request_sha256) = &self.request_sha256 else {
+            return Ok(());
+        };
         result["sources_sha256"] = json!(self.hashes);
         result["compiler_manifest"] = self.compiler.clone();
-        result["request_sha256"] = json!((**self.request_sha256).clone()?);
+        result["request_sha256"] = json!(LazyLock::force(request_sha256).clone()?);
         result["engine_sha256"] = json!(engine_sha256()?);
         result["game_sha256"] = json!(self.catalogue.binding.game_hashes);
         result["asset_sha256"] = json!(self.catalogue.binding.asset_sha256);
