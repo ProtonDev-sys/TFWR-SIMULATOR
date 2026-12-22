@@ -14,7 +14,7 @@ use std::{
     },
     time::Instant,
 };
-use tfwr_sim::{assets::Catalogue, run};
+use tfwr_sim::run;
 
 const HELP: &str = "\
 Simulate scripts from The Farmer Was Replaced without the game.
@@ -219,12 +219,15 @@ impl Options {
         Ok(())
     }
 
-    fn request(&self) -> Result<Value, String> {
+    /// The request, its scripts, and when their preparation began.
+    fn request(&self) -> Result<(Value, run::Scripts, Instant), String> {
         let path = self.entry.as_deref().ok_or("pass an entry script")?;
         let entry = script_name(path)?;
         let sources = read_sources(path, &self.modules, !self.no_siblings)?;
         let settings = self.simulation.as_deref().map(read_json).transpose()?;
-        build_request(
+        let began = Instant::now();
+        let scripts = run::Scripts::read(entry, &sources);
+        let request = build_request(
             &RunSettings {
                 leaderboard: self.leaderboard.as_deref(),
                 simulation: settings.as_ref(),
@@ -234,7 +237,8 @@ impl Options {
             },
             entry,
             sources,
-        )
+        )?;
+        Ok((request, scripts, began))
     }
 
     fn entropy(&self) -> run::EntropyMode {
@@ -247,8 +251,8 @@ impl Options {
 
     fn execute(self) -> Result<ExitCode, String> {
         run::prefetch_engine_hash();
-        // The game data loads while the scripts are read. A request error
-        // still comes first.
+        // The game data loads while the scripts are read and parsed. A
+        // request error still comes first.
         let (request, catalogue) = std::thread::scope(|scope| {
             let catalogue = scope.spawn(|| {
                 let bundle = self.assets.open()?;
@@ -259,7 +263,7 @@ impl Options {
         });
         // Large values live until the process ends, which is sooner than
         // freeing them.
-        let mut request = ManuallyDrop::new(request?);
+        let (mut request, scripts, began) = request?;
         let catalogue = catalogue?;
         if !self.mining
             && let Some(board) = self.leaderboard.as_deref()
@@ -268,11 +272,12 @@ impl Options {
         {
             request["installed_dlcs"] = json!(def.dlc.mask());
         }
+        let request = ManuallyDrop::new(Arc::new(request));
+        let prepared = run::Prepared::prepare_scripts(catalogue, &request, scripts)?;
+        let prepared = ManuallyDrop::new(prepared);
         if let Some(count) = self.count {
-            return self.execute_batch(catalogue, &request, count);
+            return self.execute_batch(&prepared, count, began);
         }
-        let began = Instant::now();
-        let prepared = ManuallyDrop::new(run::Prepared::prepare_value(catalogue, &request)?);
         let report = ManuallyDrop::new(run::run_once(&prepared, self.entropy(), began)?);
         let completed = report["status"] == "finished"
             && (self.leaderboard.is_none() || report["goal_met"] == true);
@@ -290,18 +295,17 @@ impl Options {
 
     fn execute_batch(
         &self,
-        catalogue: Arc<Catalogue>,
-        request: &Value,
+        prepared: &run::Preparation,
         count: u32,
+        began: Instant,
     ) -> Result<ExitCode, String> {
-        let began = Instant::now();
-        let prepared = match run::Prepared::prepare_value(catalogue, request)? {
-            run::Preparation::Ready(prepared) => ManuallyDrop::new(prepared),
+        let prepared = match prepared {
+            run::Preparation::Ready(prepared) => prepared,
             run::Preparation::ParseError(report) => {
                 if self.json {
-                    return Ok(crate::write_report(&report, ExitCode::FAILURE));
+                    return Ok(crate::write_report(report, ExitCode::FAILURE));
                 }
-                print_report(&report);
+                print_report(report);
                 return Ok(ExitCode::FAILURE);
             }
         };
@@ -316,7 +320,7 @@ impl Options {
         let stop = AtomicBool::new(false);
         let progress = std::io::stderr().is_terminal() && !self.json;
         run::run_seeds(
-            &prepared,
+            prepared,
             first,
             count,
             workers,

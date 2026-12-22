@@ -27,20 +27,21 @@ use serde_json::{Value as Json, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    io::Read,
     path::Path,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, LazyLock, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
     time::Instant,
 };
 
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
 fn digest(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    hex(&Sha256::digest(bytes))
 }
 
 /// The SHA-256 of a request's JSON text, as `serde_json::to_vec` writes it,
@@ -59,12 +60,35 @@ pub fn request_digest(request: &Json) -> Result<String, String> {
     let mut writer = std::io::BufWriter::with_capacity(1 << 16, Hasher(Sha256::new()));
     serde_json::to_writer(&mut writer, request).map_err(|error| error.to_string())?;
     let hasher = writer.into_inner().map_err(|error| error.to_string())?;
-    Ok(hasher
-        .0
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
+    Ok(hex(&hasher.0.finalize()))
+}
+
+/// The hash of a request, which another thread may be making.
+type RequestHash =
+    LazyLock<Result<String, String>, Box<dyn FnOnce() -> Result<String, String> + Send>>;
+
+/// The scripts of a request, as far as they are the same with any game data.
+pub struct Scripts {
+    sources: BTreeMap<String, Vec<u16>>,
+    entry: Option<parse::Early>,
+}
+impl Scripts {
+    pub fn read(entry: &str, modules: &[(String, String)]) -> Self {
+        let texts = map_parallel(modules, |(_, text)| utf16(text));
+        let names = modules.iter().map(|(name, _)| name.clone());
+        let sources: BTreeMap<_, _> = names.zip(texts).collect();
+        Self {
+            entry: sources.get(entry).map(|text| parse::Early::parse(text)),
+            sources,
+        }
+    }
+}
+fn utf16(text: &str) -> Vec<u16> {
+    if text.is_ascii() {
+        text.bytes().map(u16::from).collect()
+    } else {
+        text.encode_utf16().collect()
+    }
 }
 
 /// Applies `map` to each item on up to eight threads, keeping their order.
@@ -102,11 +126,22 @@ fn engine_sha256() -> Result<String, String> {
     static HASH: OnceLock<Result<String, String>> = OnceLock::new();
     HASH.get_or_init(|| {
         let path = std::env::current_exe().map_err(|error| error.to_string())?;
-        Ok(digest(
-            &std::fs::read(path).map_err(|error| error.to_string())?,
-        ))
+        file_digest(&path).map_err(|error| error.to_string())
     })
     .clone()
+}
+
+/// Reads the file in pieces, as memory for all of it takes long to get.
+fn file_digest(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut piece = vec![0; 1 << 18];
+    loop {
+        match file.read(&mut piece)? {
+            0 => return Ok(hex(&hasher.finalize())),
+            length => hasher.update(&piece[..length]),
+        }
+    }
 }
 
 fn read(path: &Path) -> Result<Json, String> {
@@ -437,7 +472,7 @@ pub struct Prepared {
     patience: Option<Arc<Patience>>,
     hashes: BTreeMap<String, String>,
     compiler: Json,
-    request_sha256: String,
+    request_sha256: Arc<RequestHash>,
     /// Allocation sites that a run wrote after sharing their objects, learnt
     /// by every worker's seeds together, and how many runs were repeated.
     sharing: Mutex<(FxHashSet<u32>, u32)>,
@@ -510,13 +545,18 @@ fn engine_option(name: &str) -> bool {
         == Some(name)
 }
 
+fn known(hash: String) -> Arc<RequestHash> {
+    Arc::new(LazyLock::new(Box::new(|| Ok(hash))))
+}
+
 impl Prepared {
     pub fn prepare(catalogue: Arc<Catalogue>, request_bytes: &[u8]) -> Result<Preparation, String> {
         let request: Json =
             serde_json::from_slice(request_bytes).map_err(|error| error.to_string())?;
         thread::scope(|scope| {
             let hash = scope.spawn(|| digest(request_bytes));
-            Self::prepare_with(catalogue, &request, || Ok(hash.join().unwrap()))
+            let hash = || hash.join().unwrap();
+            Self::prepare_with(catalogue, &request, None, || Ok(known(hash())))
         })
     }
 
@@ -526,14 +566,33 @@ impl Prepared {
     pub fn prepare_value(catalogue: Arc<Catalogue>, request: &Json) -> Result<Preparation, String> {
         thread::scope(|scope| {
             let hash = scope.spawn(|| request_digest(request));
-            Self::prepare_with(catalogue, request, || hash.join().unwrap())
+            let hash = || hash.join().unwrap();
+            Self::prepare_with(catalogue, request, None, || Ok(known(hash()?)))
         })
+    }
+
+    /// `prepare_value` for a request with a manifest of these scripts. The
+    /// hash is made while the request runs.
+    pub fn prepare_scripts(
+        catalogue: Arc<Catalogue>,
+        request: &Arc<Json>,
+        scripts: Scripts,
+    ) -> Result<Preparation, String> {
+        let hashed = Arc::clone(request);
+        let hash: Arc<RequestHash> =
+            Arc::new(LazyLock::new(Box::new(move || request_digest(&hashed))));
+        let made = Arc::clone(&hash);
+        thread::spawn(move || {
+            let _ = LazyLock::force(&made);
+        });
+        Self::prepare_with(catalogue, request, Some(scripts), || Ok(hash))
     }
 
     fn prepare_with(
         catalogue: Arc<Catalogue>,
         request: &Json,
-        request_sha256: impl FnOnce() -> Result<String, String>,
+        scripts: Option<Scripts>,
+        request_sha256: impl FnOnce() -> Result<Arc<RequestHash>, String>,
     ) -> Result<Preparation, String> {
         if request["schema"] != "tfwr-rust-run-v1"
             || request["mode"] != "normal"
@@ -553,7 +612,9 @@ impl Prepared {
                 "a matching normal-mode compiler manifest with no RNG helpers is required".into(),
             );
         }
-        let mut sources = BTreeMap::new();
+        let own = scripts.is_some();
+        let (mut sources, early) =
+            scripts.map_or_else(Default::default, |scripts| (scripts.sources, scripts.entry));
         let mut hashes = BTreeMap::new();
         let modules: Vec<_> = request["sources"]
             .as_object()
@@ -564,18 +625,24 @@ impl Prepared {
         // in module order is the one reported.
         let checked = map_parallel(&modules, |&(name, source)| {
             let source = source.as_str().ok_or("module source must be text")?;
+            let listed = compiler["modules"][name]["output_sha256"].as_str();
+            if own && let Some(hash) = listed {
+                return Ok((hash.to_owned(), None));
+            }
             let hash = digest(source.as_bytes());
-            if compiler["modules"][name]["output_sha256"].as_str() != Some(&hash) {
+            if listed != Some(&hash) {
                 return Err(format!(
                     "emitted source hash differs from compiler manifest: {name}"
                 ));
             }
-            Ok((hash, source.encode_utf16().collect::<Vec<_>>()))
+            Ok((hash, Some(utf16(source))))
         });
         for (&(name, _), result) in modules.iter().zip(checked) {
             let (hash, units) = result?;
             hashes.insert(name.clone(), hash);
-            sources.insert(name.clone(), units);
+            if let Some(units) = units {
+                sources.insert(name.clone(), units);
+            }
         }
         if sources.len()
             != compiler["modules"]
@@ -589,7 +656,11 @@ impl Prepared {
         let sources = Arc::new(sources);
         let source = sources.get(entry).ok_or("entry module not supplied")?;
         let environment = Arc::new(catalogue.parser_environment());
-        let program = match parse::parse(source, &environment).and_then(|program| {
+        let program = match early {
+            Some(early) => early.finish(source, &environment),
+            None => parse::parse(source, &environment),
+        };
+        let program = match program.and_then(|program| {
             parse::validate(&program)?;
             Ok(program)
         }) {
@@ -604,7 +675,7 @@ impl Prepared {
                     "rng_policies": false,
                 });
                 report["sources_sha256"] = json!(hashes);
-                report["request_sha256"] = json!(request_sha256);
+                report["request_sha256"] = json!((**request_sha256).clone()?);
                 report["engine_sha256"] = json!(engine_sha256()?);
                 report["compiler_manifest"] = compiler.clone();
                 report["game_sha256"] = json!(catalogue.binding.game_hashes);
@@ -763,7 +834,7 @@ impl Prepared {
     pub fn attach_provenance(&self, result: &mut Json) -> Result<(), String> {
         result["sources_sha256"] = json!(self.hashes);
         result["compiler_manifest"] = self.compiler.clone();
-        result["request_sha256"] = json!(self.request_sha256);
+        result["request_sha256"] = json!((**self.request_sha256).clone()?);
         result["engine_sha256"] = json!(engine_sha256()?);
         result["game_sha256"] = json!(self.catalogue.binding.game_hashes);
         result["asset_sha256"] = json!(self.catalogue.binding.asset_sha256);
