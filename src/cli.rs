@@ -3,7 +3,7 @@ use serde_json::{Map, Value, json};
 use std::{
     collections::BTreeMap,
     fs,
-    io::IsTerminal,
+    io::{BufWriter, IsTerminal, Write},
     mem::ManuallyDrop,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -323,7 +323,9 @@ impl Options {
         let last = run::last_seed(first, count)?;
         let workers = run::worker_count(self.jobs.unwrap_or(usize::MAX), count);
         let entropy = self.entropy();
-        let rows: Mutex<Vec<Option<Value>>> = Mutex::new(vec![None; count as usize]);
+        let mut seeds = Vec::new();
+        seeds.resize_with(count as usize, || None);
+        let seeds = Mutex::new(seeds);
         let done = AtomicU32::new(0);
         let failed = AtomicU32::new(0);
         let stop = AtomicBool::new(false);
@@ -335,17 +337,16 @@ impl Options {
             workers,
             entropy,
             &stop,
+            |ending| Seed::new(ending, leaderboard, self.json),
             |seed, row| {
-                let row = row.unwrap_or_else(|error| {
-                json!({"seed": seed, "status": "engine_error", "error": {"key": error}})
-            });
-                if !run::passed(&row, leaderboard) {
+                let row = row.unwrap_or_else(|error| Seed::lost(seed, &error, self.json));
+                if !row.passed {
                     failed.fetch_add(1, Ordering::Relaxed);
                     if self.fail_fast {
                         stop.store(true, Ordering::Relaxed);
                     }
                 }
-                rows.lock().unwrap()[(seed - first) as usize] = Some(row);
+                seeds.lock().unwrap()[(seed - first) as usize] = Some(row);
                 let finished = done.fetch_add(1, Ordering::Relaxed) + 1;
                 if progress && (finished == count || finished.is_multiple_of(16)) {
                     eprint!(
@@ -358,21 +359,20 @@ impl Options {
         if progress {
             eprint!("\r\x1b[2K");
         }
-        let rows = rows.into_inner().unwrap().into_iter().flatten();
-        let rows = ManuallyDrop::new(rows.collect::<Vec<_>>());
+        let seeds = seeds.into_inner().unwrap().into_iter().flatten();
+        let seeds = ManuallyDrop::new(seeds.collect::<Vec<_>>());
         let wall = began.elapsed().as_secs_f64();
-        let summary = summarise(&rows, leaderboard);
+        let passed = seeds.iter().filter(|seed| seed.passed).count();
         if let Some(path) = &self.csv {
-            write_csv(path, &rows, leaderboard)?;
+            write_csv(path, &seeds)?;
         }
-        let all_passed = rows.len() == count as usize && summary.failed.is_empty();
-        let code = if all_passed {
+        let code = if passed == count as usize {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
         };
         if self.json {
-            let mut report = ManuallyDrop::new(json!({
+            let report = json!({
                 "schema": "tfwr-sim-batch-v1",
                 "mode": "normal",
                 "rng_policies": false,
@@ -382,39 +382,110 @@ impl Options {
                 "first_seed": first,
                 "last_seed": last,
                 "requested": count,
-                "completed": rows.len(),
-                "passed": summary.passed.len(),
-                "failed": summary.failed.len(),
+                "completed": seeds.len(),
+                "passed": passed,
+                "failed": seeds.len() - passed,
                 "workers": workers,
                 "wall_seconds": wall,
+            });
+            let mut provenance = json!({});
+            prepared.attach_provenance(&mut provenance)?;
+            let texts = seeds.iter().filter_map(|seed| seed.report.as_deref());
+            return Ok(crate::write_output(code, |output| {
+                write_batch(output, &report, texts, &provenance)
             }));
-            report["runs"] = Value::Array(ManuallyDrop::into_inner(rows));
-            prepared.attach_provenance(&mut report)?;
-            return Ok(crate::write_report(&report, code));
         }
         let scenario = prepared.leaderboard().unwrap_or("simulation");
         println!(
             "{scenario}: {} of {count} seeds ({first}..={last}) on {workers} worker(s) in {wall:.3} s ({:.0} runs/s)",
-            rows.len(),
-            rows.len() as f64 / wall.max(1e-9)
+            seeds.len(),
+            seeds.len() as f64 / wall.max(1e-9)
         );
-        print_summary(&summary, rows.len());
+        print_summary(&seeds, passed);
         Ok(code)
     }
 }
 
-struct Summary<'a> {
-    passed: Vec<&'a Value>,
-    failed: Vec<&'a Value>,
+/// What is kept of a seed of a batch: not its whole report, which would take
+/// gigabytes for a million seeds.
+struct Seed {
+    seed: i32,
+    passed: bool,
+    /// None if no engine could run it.
+    goal_met: Option<bool>,
+    status: &'static str,
+    simulated_ns: i64,
+    operations: f64,
+    final_drones: usize,
+    /// Why it failed.
+    reason: Option<Box<str>>,
+    /// The text of the report, if that is asked for.
+    report: Option<Box<str>>,
+}
+impl Seed {
+    fn new(ending: &run::Ending, leaderboard: bool, json: bool) -> Self {
+        let passed = ending.passed(leaderboard);
+        let report = (json || !passed).then(|| ending.report());
+        Self {
+            seed: ending.seed,
+            passed,
+            goal_met: Some(ending.goal_met()),
+            status: ending.status,
+            simulated_ns: ending.simulated_ns(),
+            operations: ending.operations,
+            final_drones: ending.final_drones(),
+            reason: report
+                .as_ref()
+                .filter(|_| !passed)
+                .map(|report| failure_reason(report).into()),
+            report: report
+                .filter(|_| json)
+                .map(|report| report.to_string().into()),
+        }
+    }
+    /// One that no engine could run.
+    fn lost(seed: i32, error: &str, json: bool) -> Self {
+        let report = json!({"seed": seed, "status": "engine_error", "error": {"key": error}});
+        Self {
+            seed,
+            passed: false,
+            goal_met: None,
+            status: "engine_error",
+            simulated_ns: 0,
+            operations: 0.0,
+            final_drones: 0,
+            reason: Some(failure_reason(&report).into()),
+            report: json.then(|| report.to_string().into()),
+        }
+    }
+    fn seconds(&self) -> f64 {
+        self.simulated_ns as f64 / 1e9
+    }
 }
 
-fn summarise(rows: &[Value], leaderboard: bool) -> Summary<'_> {
-    let (passed, failed) = rows.iter().partition(|row| run::passed(row, leaderboard));
-    Summary { passed, failed }
-}
-
-fn seconds(row: &Value) -> f64 {
-    row["simulated_ns"].as_i64().unwrap_or_default() as f64 / 1e9
+/// Writes `report` with the texts of all rows as its `runs`, then the fields
+/// of `provenance`.
+fn write_batch<'a>(
+    output: &mut dyn Write,
+    report: &Value,
+    rows: impl Iterator<Item = &'a str>,
+    provenance: &Value,
+) -> std::io::Result<()> {
+    let (report, provenance) = (report.to_string(), provenance.to_string());
+    output.write_all(report.strip_suffix('}').expect("an object").as_bytes())?;
+    output.write_all(b",\"runs\":[")?;
+    for (index, row) in rows.enumerate() {
+        if index > 0 {
+            output.write_all(b",")?;
+        }
+        output.write_all(row.as_bytes())?;
+    }
+    output.write_all(b"]")?;
+    let fields = provenance.strip_prefix('{').expect("an object");
+    if fields != "}" {
+        output.write_all(b",")?;
+    }
+    output.write_all(fields.as_bytes())
 }
 
 /// Linear-interpolated percentile of sorted values (`q` in 0..=1).
@@ -425,13 +496,13 @@ fn percentile(sorted: &[f64], q: f64) -> f64 {
     sorted[low] + (sorted[high] - sorted[low]) * (rank - low as f64)
 }
 
-fn print_summary(summary: &Summary, total: usize) {
-    println!("  passed {} of {total}", summary.passed.len());
-    if !summary.passed.is_empty() {
-        let mut times: Vec<(f64, i64)> = summary
-            .passed
+fn print_summary(seeds: &[Seed], passed: usize) {
+    println!("  passed {passed} of {}", seeds.len());
+    if passed > 0 {
+        let mut times: Vec<(f64, i32)> = seeds
             .iter()
-            .map(|row| (seconds(row), row["seed"].as_i64().unwrap_or_default()))
+            .filter(|seed| seed.passed)
+            .map(|seed| (seed.seconds(), seed.seed))
             .collect();
         times.sort_by(|a, b| a.0.total_cmp(&b.0));
         let values: Vec<f64> = times.iter().map(|(time, _)| *time).collect();
@@ -457,19 +528,18 @@ fn print_summary(summary: &Summary, total: usize) {
             clock(worst)
         );
     }
-    if summary.failed.is_empty() {
-        return;
+    let mut kinds: BTreeMap<&str, Vec<i32>> = BTreeMap::new();
+    for seed in seeds {
+        if let Some(reason) = &seed.reason {
+            kinds.entry(reason).or_default().push(seed.seed);
+        }
     }
-    let mut kinds: BTreeMap<String, Vec<i64>> = BTreeMap::new();
-    for row in &summary.failed {
-        kinds
-            .entry(failure_reason(row))
-            .or_default()
-            .push(row["seed"].as_i64().unwrap_or_default());
+    if kinds.is_empty() {
+        return;
     }
     println!("  failures:");
     for (reason, seeds) in kinds {
-        let shown: Vec<String> = seeds.iter().take(8).map(i64::to_string).collect();
+        let shown: Vec<String> = seeds.iter().take(8).map(i32::to_string).collect();
         let more = if seeds.len() > 8 { ", ..." } else { "" };
         println!(
             "    {} x {reason} (seeds {}{more})",
@@ -514,29 +584,34 @@ pub(crate) fn failure_reason(row: &Value) -> String {
     status.replace('_', " ")
 }
 
-fn write_csv(path: &Path, rows: &[Value], leaderboard: bool) -> Result<(), String> {
-    let mut text = String::from(
-        "seed,passed,status,goal_met,simulated_seconds,simulated_ns,operations,final_drones,error\n",
-    );
-    for row in rows {
-        let error = if run::passed(row, leaderboard) {
-            String::new()
-        } else {
-            failure_reason(row).replace('"', "\"\"")
-        };
-        text.push_str(&format!(
-            "{},{},{},{},{:.9},{},{},{},\"{error}\"\n",
-            row["seed"],
-            run::passed(row, leaderboard),
-            row["status"].as_str().unwrap_or_default(),
-            row["goal_met"],
-            seconds(row),
-            row["simulated_ns"].as_i64().unwrap_or_default(),
-            row["global_operations"].as_f64().unwrap_or_default(),
-            row["final_drones"].as_u64().unwrap_or_default(),
-        ));
-    }
-    fs::write(path, text).map_err(|error| format!("{}: {error}", path.display()))
+fn write_csv(path: &Path, seeds: &[Seed]) -> Result<(), String> {
+    let write = || {
+        let mut file = BufWriter::new(fs::File::create(path)?);
+        writeln!(
+            file,
+            "seed,passed,status,goal_met,simulated_seconds,simulated_ns,operations,final_drones,error"
+        )?;
+        for seed in seeds {
+            let goal_met = seed
+                .goal_met
+                .map_or("null", |met| if met { "true" } else { "false" });
+            let error = seed.reason.as_deref().unwrap_or_default();
+            writeln!(
+                file,
+                "{},{},{},{goal_met},{:.9},{},{},{},\"{}\"",
+                seed.seed,
+                seed.passed,
+                seed.status,
+                seed.seconds(),
+                seed.simulated_ns,
+                seed.operations,
+                seed.final_drones,
+                error.replace('"', "\"\""),
+            )?;
+        }
+        file.flush()
+    };
+    write().map_err(|error: std::io::Error| format!("{}: {error}", path.display()))
 }
 
 /// Scenario settings shared by the CLI and the UI.

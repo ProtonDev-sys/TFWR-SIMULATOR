@@ -280,8 +280,13 @@ pub fn run_once(
         Preparation::Ready(prepared) => prepared,
         Preparation::ParseError(report) => return Ok(report.clone()),
     };
-    let mut result =
-        prepared.run_seed_since(prepared.seed, entropy, began, &mut CodeCache::default())?;
+    let mut result = prepared.run_seed_since(
+        prepared.seed,
+        entropy,
+        began,
+        &mut CodeCache::default(),
+        &|ending: &Ending| ending.report(),
+    )?;
     prepared.attach_provenance(&mut result)?;
     Ok(result)
 }
@@ -342,6 +347,7 @@ pub fn batch_bytes(
         workers,
         EntropyMode::Native,
         &stop,
+        |ending: &Ending| ending.report(),
         |seed, row| {
             let outcome = row.and_then(|row| {
                 if passed(&row, true) {
@@ -410,16 +416,19 @@ pub fn passed(row: &Json, leaderboard: bool) -> bool {
 
 /// Runs `count` consecutive seeds from `first` on up to `workers` threads.
 /// Workers take the next unstarted seed, so uneven run times stay balanced.
-/// `sink` receives every result as soon as it is ready, in completion order.
-/// Setting `stop` prevents further seeds from starting.
-pub fn run_seeds(
+/// `keep` takes what is needed of a seed, and `sink` receives that as soon as
+/// it is ready, in completion order. Setting `stop` prevents further seeds from
+/// starting.
+#[allow(clippy::too_many_arguments)]
+pub fn run_seeds<Row>(
     prepared: &Prepared,
     first: i32,
     count: u32,
     workers: usize,
     entropy: EntropyMode,
     stop: &AtomicBool,
-    sink: impl Fn(i32, Result<Json, String>) + Sync,
+    keep: impl Fn(&Ending) -> Row + Sync,
+    sink: impl Fn(i32, Result<Row, String>) + Sync,
 ) {
     schedule(
         first,
@@ -427,7 +436,13 @@ pub fn run_seeds(
         workers,
         stop,
         CodeCache::default,
-        |cache, seed| sink(seed, prepared.run_seed_cached(seed, entropy, cache)),
+        |cache, seed| {
+            let started = Instant::now();
+            sink(
+                seed,
+                prepared.run_seed_since(seed, entropy, started, cache, &keep),
+            );
+        },
     );
 }
 
@@ -535,8 +550,8 @@ pub enum Engine {
 }
 
 /// One attempt at a seed.
-enum Attempt {
-    Done(Json),
+enum Attempt<Row> {
+    Done(Row),
     /// A shared object from this allocation site was written to.
     Shared(u32),
     /// The fast engine gave up.
@@ -545,16 +560,92 @@ enum Attempt {
     Overtaken(fast::Freedom),
 }
 
-/// What a finished attempt reports.
-struct Finish<'a> {
-    status: &'a str,
-    error: Json,
+/// How a seed ended.
+pub struct Ending<'a> {
+    prepared: &'a Prepared,
+    entropy: EntropyMode,
+    pub seed: i32,
+    pub status: &'static str,
+    /// Null, or the key of the script's error and where it was.
+    pub error: Json,
     world: &'a World,
-    global_ops: f64,
-    finished: bool,
+    pub operations: f64,
     output: &'a [Vec<u16>],
     events: u64,
-    timing: Json,
+    /// Seconds that it took.
+    initialization: f64,
+    execution: f64,
+}
+impl Ending<'_> {
+    pub fn simulated_ns(&self) -> i64 {
+        self.world.clock.now.0
+    }
+    pub fn goal_met(&self) -> bool {
+        self.status == "finished" && self.prepared.config.goal.met(self.world)
+    }
+    pub fn final_drones(&self) -> usize {
+        self.world.drones.iter().flatten().count()
+    }
+    /// The lines that the script printed, without those over the most to report.
+    pub fn output(&self) -> &[Vec<u16>] {
+        let patience = self.prepared.patience.as_ref();
+        let lines = patience.map_or(usize::MAX, |patience| patience.reported);
+        &self.output[..self.output.len().min(lines)]
+    }
+    /// The same as `passed` for the report.
+    pub fn passed(&self, leaderboard: bool) -> bool {
+        self.status == "finished" && (!leaderboard || (self.goal_met() && self.final_drones() == 1))
+    }
+    /// All of it.
+    pub fn report(&self) -> Json {
+        let prepared = self.prepared;
+        let output = self.output();
+        let items: BTreeMap<_, _> = prepared
+            .catalogue
+            .items
+            .iter()
+            .map(|definition| {
+                let value = self.world.stock.items[definition.id];
+                let bits = format!("{:016x}", value.to_bits());
+                (
+                    definition.name.clone(),
+                    json!({"value": value, "bits": bits}),
+                )
+            })
+            .collect();
+        let goal = &prepared.config.goal;
+        json!({
+            "schema": "tfwr-rust-result-v1",
+            "status": self.status,
+            "error": self.error,
+            "mode": "normal",
+            "rng_policies": false,
+            "entropy": self.entropy.name(),
+            "entry": prepared.entry,
+            "seed": self.seed,
+            "leaderboard": prepared.leaderboard,
+            "simulated_ns": self.simulated_ns(),
+            "simulated_seconds": self.world.clock.now.seconds(),
+            "global_operations": self.operations,
+            "global_operations_bits": format!("{:016x}", self.operations.to_bits()),
+            "used_power": self.world.used_power,
+            "goal_met": self.goal_met(),
+            "goal_type": match goal {
+                Goal::Simulation => "simulation",
+                Goal::Reset(_) => "reset",
+                Goal::Resources(_) => "resources",
+            },
+            "items": items,
+            "output": output.iter().map(|units| String::from_utf16_lossy(units)).collect::<Vec<_>>(),
+            "output_utf16_units": output,
+            "events": self.events,
+            "timing": {
+                "initialization_wall_seconds": self.initialization,
+                "execution_wall_seconds": self.execution,
+            },
+            "final_drones": self.final_drones(),
+        })
+    }
 }
 
 /// Environment overrides for diagnosis: `TFWR_ENGINE=reference` leaves the fast
@@ -858,7 +949,9 @@ impl Prepared {
         entropy: EntropyMode,
         cache: &mut CodeCache,
     ) -> Result<Json, String> {
-        self.run_seed_since(seed, entropy, Instant::now(), cache)
+        self.run_seed_since(seed, entropy, Instant::now(), cache, &|ending: &Ending| {
+            ending.report()
+        })
     }
 
     /// Adds source, request, engine and game hashes to a report.
@@ -881,13 +974,14 @@ impl Prepared {
     /// Runs a seed with optimistic sharing (see `value::Sharing`). A run that
     /// writes to a shared object is discarded and the seed runs again, with
     /// the same entropy, without sharing; its result is then the only one.
-    fn run_seed_since(
+    fn run_seed_since<Row>(
         &self,
         seed: i32,
         entropy: EntropyMode,
         started: Instant,
         cache: &mut CodeCache,
-    ) -> Result<Json, String> {
+        keep: &impl Fn(&Ending) -> Row,
+    ) -> Result<Row, String> {
         let engine = if engine_option("reference") {
             Engine::Reference
         } else if engine_option("plain") {
@@ -895,7 +989,7 @@ impl Prepared {
         } else {
             Engine::Automatic
         };
-        self.run_seed_on(engine, seed, entropy, started, cache, None)?
+        self.run_seed_on(engine, seed, entropy, started, cache, None, keep)?
             .ok_or_else(|| "no engine ran the seed".into())
     }
 
@@ -917,11 +1011,13 @@ impl Prepared {
             Instant::now(),
             cache,
             Some(&mut world),
+            &|ending: &Ending| ending.report(),
         )?;
         Ok(row.map(|row| (row, world)))
     }
 
-    fn run_seed_on(
+    #[allow(clippy::too_many_arguments)]
+    fn run_seed_on<Row>(
         &self,
         engine: Engine,
         seed: i32,
@@ -929,7 +1025,8 @@ impl Prepared {
         started: Instant,
         cache: &mut CodeCache,
         mut inspect: Option<&mut Json>,
-    ) -> Result<Option<Json>, String> {
+        keep: &impl Fn(&Ending) -> Row,
+    ) -> Result<Option<Row>, String> {
         let key = match entropy {
             EntropyMode::Native => Some(Entropy::native_key().map_err(|error| error.to_string())?),
             EntropyMode::Repeatable => None,
@@ -954,11 +1051,29 @@ impl Prepared {
             };
             let inspect = inspect.as_deref_mut();
             let attempt = if fast {
-                self.attempt_fast(seed, entropy, source(), sharing, started, cache, inspect)?
+                self.attempt_fast(
+                    seed,
+                    entropy,
+                    source(),
+                    sharing,
+                    started,
+                    cache,
+                    inspect,
+                    keep,
+                )?
             } else if engine == Engine::Fast {
                 return Ok(None);
             } else {
-                self.attempt(seed, entropy, source(), sharing, started, cache, inspect)?
+                self.attempt(
+                    seed,
+                    entropy,
+                    source(),
+                    sharing,
+                    started,
+                    cache,
+                    inspect,
+                    keep,
+                )?
             };
             match attempt {
                 Attempt::Done(row) => {
@@ -1031,7 +1146,7 @@ impl Prepared {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attempt_fast(
+    fn attempt_fast<Row>(
         &self,
         seed: i32,
         entropy: EntropyMode,
@@ -1040,7 +1155,8 @@ impl Prepared {
         started: Instant,
         cache: &mut CodeCache,
         inspect: Option<&mut Json>,
-    ) -> Result<Attempt, String> {
+        keep: &impl Fn(&Ending) -> Row,
+    ) -> Result<Attempt<Row>, String> {
         let (world, vm) = self.begin(seed, source, sharing, cache)?;
         let freedom = *self.freedom.lock().unwrap();
         let services = self.services();
@@ -1066,7 +1182,7 @@ impl Prepared {
                 return Ok(Attempt::Aborted);
             }
         };
-        let execution_wall = initialized.elapsed().as_secs_f64();
+        let execution = initialized.elapsed().as_secs_f64();
         if let Some(sharing) = engine.vm.heap.take_sharing() {
             // Later seeds need not find these sites out again.
             let mut known = self.sharing.lock().unwrap();
@@ -1074,28 +1190,23 @@ impl Prepared {
                 known.0.extend(sharing.banned);
             }
         }
-        let finished = progress == Progress::Finished;
-        let row = self.report(
-            seed,
+        let row = keep(&Ending {
+            prepared: self,
             entropy,
-            Finish {
-                status: if finished {
-                    "finished"
-                } else {
-                    "simulation_limit"
-                },
-                error: Json::Null,
-                world: &engine.world,
-                global_ops: engine.global_ops(),
-                finished,
-                output: &engine.host.output,
-                events,
-                timing: json!({
-                    "initialization_wall_seconds": (initialized - started).as_secs_f64(),
-                    "execution_wall_seconds": execution_wall,
-                }),
+            seed,
+            status: if progress == Progress::Finished {
+                "finished"
+            } else {
+                "simulation_limit"
             },
-        );
+            error: Json::Null,
+            world: &engine.world,
+            operations: engine.global_ops(),
+            output: &engine.host.output,
+            events,
+            initialization: (initialized - started).as_secs_f64(),
+            execution,
+        });
         if let Some(inspect) = inspect {
             *inspect = crate::verify_world::snapshot(&engine.world);
         }
@@ -1104,7 +1215,7 @@ impl Prepared {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn attempt(
+    fn attempt<Row>(
         &self,
         seed: i32,
         entropy: EntropyMode,
@@ -1113,7 +1224,8 @@ impl Prepared {
         started: Instant,
         cache: &mut CodeCache,
         inspect: Option<&mut Json>,
-    ) -> Result<Attempt, String> {
+        keep: &impl Fn(&Ending) -> Row,
+    ) -> Result<Attempt<Row>, String> {
         let (world, mut vm) = self.begin(seed, source, sharing, cache)?;
         vm.use_prepared_workspace(Arc::clone(&self.workspace));
         vm.insert_shared_program(&self.entry, Arc::clone(&self.program));
@@ -1144,7 +1256,7 @@ impl Prepared {
             };
             (progress, events)
         };
-        let execution_wall = initialized.elapsed().as_secs_f64();
+        let elapsed = initialized.elapsed().as_secs_f64();
         if let Some(site) = execution
             .vm
             .heap
@@ -1154,83 +1266,31 @@ impl Prepared {
             *cache = execution.vm.take_cache();
             return Ok(Attempt::Shared(site));
         }
-        let row = self.report(
-            seed,
+        let row = keep(&Ending {
+            prepared: self,
             entropy,
-            Finish {
-                status: match progress {
-                    Progress::Finished => "finished",
-                    Progress::Goal => "simulation_limit",
-                    Progress::Deadlocked => "deadlocked",
-                    Progress::Paused => "runtime_error",
-                    Progress::Fault => "native_runtime_fault",
-                    _ => unreachable!(),
-                },
-                error: failure(&execution),
-                world: &execution.world,
-                global_ops: execution.global_ops,
-                finished: progress == Progress::Finished,
-                output: &host.output,
-                events,
-                timing: json!({
-                    "initialization_wall_seconds": (initialized - started).as_secs_f64(),
-                    "execution_wall_seconds": execution_wall,
-                }),
+            seed,
+            status: match progress {
+                Progress::Finished => "finished",
+                Progress::Goal => "simulation_limit",
+                Progress::Deadlocked => "deadlocked",
+                Progress::Paused => "runtime_error",
+                Progress::Fault => "native_runtime_fault",
+                _ => unreachable!(),
             },
-        );
+            error: failure(&execution),
+            world: &execution.world,
+            operations: execution.global_ops,
+            output: &host.output,
+            events,
+            initialization: (initialized - started).as_secs_f64(),
+            execution: elapsed,
+        });
         if let Some(inspect) = inspect {
             *inspect = crate::verify_world::snapshot(&execution.world);
         }
         *cache = execution.vm.take_cache();
         Ok(Attempt::Done(row))
-    }
-
-    fn report(&self, seed: i32, entropy: EntropyMode, finish: Finish<'_>) -> Json {
-        let world = finish.world;
-        let lines = self.patience.as_ref().map_or(usize::MAX, |p| p.reported);
-        let output = &finish.output[..finish.output.len().min(lines)];
-        let items: BTreeMap<_, _> = self
-            .catalogue
-            .items
-            .iter()
-            .map(|definition| {
-                let value = world.stock.items[definition.id];
-                let bits = format!("{:016x}", value.to_bits());
-                (
-                    definition.name.clone(),
-                    json!({"value": value, "bits": bits}),
-                )
-            })
-            .collect();
-        let goal = &self.config.goal;
-        json!({
-            "schema": "tfwr-rust-result-v1",
-            "status": finish.status,
-            "error": finish.error,
-            "mode": "normal",
-            "rng_policies": false,
-            "entropy": entropy.name(),
-            "entry": self.entry,
-            "seed": seed,
-            "leaderboard": self.leaderboard,
-            "simulated_ns": world.clock.now.0,
-            "simulated_seconds": world.clock.now.seconds(),
-            "global_operations": finish.global_ops,
-            "global_operations_bits": format!("{:016x}", finish.global_ops.to_bits()),
-            "used_power": world.used_power,
-            "goal_met": finish.finished && goal.met(world),
-            "goal_type": match goal {
-                Goal::Simulation => "simulation",
-                Goal::Reset(_) => "reset",
-                Goal::Resources(_) => "resources",
-            },
-            "items": items,
-            "output": output.iter().map(|units| String::from_utf16_lossy(units)).collect::<Vec<_>>(),
-            "output_utf16_units": output,
-            "events": finish.events,
-            "timing": finish.timing,
-            "final_drones": world.drones.iter().flatten().count(),
-        })
     }
 }
 

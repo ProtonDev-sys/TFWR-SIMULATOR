@@ -171,9 +171,18 @@ fn run() -> ExitCode {
 }
 
 fn write_report(report: &serde_json::Value, code: ExitCode) -> ExitCode {
+    write_output(code, |output| {
+        serde_json::to_writer(output, report).map_err(std::io::Error::other)
+    })
+}
+
+/// Writes a line to the standard output. The result is `code` if that works.
+fn write_output(
+    code: ExitCode,
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> ExitCode {
     let mut output = BufWriter::new(std::io::stdout().lock());
-    if let Err(error) = serde_json::to_writer(&mut output, report)
-        .map_err(std::io::Error::other)
+    if let Err(error) = write(&mut output)
         .and_then(|()| output.write_all(b"\n"))
         .and_then(|()| output.flush())
     {

@@ -47,7 +47,7 @@ struct Job {
     entry: String,
     total: u32,
     began: Instant,
-    rows: Mutex<Vec<Value>>,
+    rows: Mutex<Vec<Row>>,
     stop: Arc<AtomicBool>,
     finished: Mutex<Option<f64>>,
 }
@@ -320,7 +320,7 @@ impl Server {
             entry: entry.to_owned(),
             total: count,
             began: Instant::now(),
-            rows: Mutex::new(Vec::with_capacity(count as usize)),
+            rows: Mutex::new(vec![]),
             stop,
             finished: Mutex::new(None),
         });
@@ -349,19 +349,26 @@ impl Server {
                 workers,
                 entropy,
                 &job.stop,
+                |ending| {
+                    let stopped =
+                        ending.status == "simulation_limit" && job.stop.load(Ordering::Relaxed);
+                    (!stopped).then(|| {
+                        // One seed's output is enough to see what a script prints.
+                        let first = ending.seed == prepared.seed();
+                        Row::new(ending, &job.entry, first)
+                    })
+                },
                 |seed, row| {
                     let row = row.unwrap_or_else(|error| {
-                        json!({"seed": seed, "status": "engine_error", "error": {"key": error}})
+                        let row = json!({"status": "engine_error", "error": {"key": error}});
+                        Some(Row {
+                            seed,
+                            ns: None,
+                            reason: Some(describe(&row, &job.entry).into()),
+                            output: None,
+                        })
                     });
-                    if row["status"] == "simulation_limit" && job.stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let mut brief = compact(&row, &job.entry);
-                    // One seed's output is enough to see what a script prints.
-                    if seed == prepared.seed() {
-                        brief["output"] = Value::from(printed(&row));
-                    }
-                    job.rows.lock().unwrap().push(brief);
+                    job.rows.lock().unwrap().extend(row);
                 },
             );
             *job.finished.lock().unwrap() = Some(job.began.elapsed().as_secs_f64());
@@ -378,6 +385,7 @@ impl Server {
         let finished = *job.finished.lock().unwrap();
         let rows = job.rows.lock().unwrap();
         let fresh = rows.get(since.min(rows.len())..).unwrap_or_default();
+        let fresh: Vec<_> = fresh.iter().map(Row::json).collect();
         Ok(json!({
             "finished": finished.is_some(),
             "done": rows.len(),
@@ -388,27 +396,43 @@ impl Server {
     }
 }
 
-/// One seed's result as the page needs it: its simulated time when it met the
-/// goal, otherwise why it failed.
-fn compact(row: &Value, entry: &str) -> Value {
-    let passed = run::passed(row, true);
-    json!({
-        "seed": row["seed"],
-        "ns": if passed { row["simulated_ns"].clone() } else { Value::Null },
-        "reason": if passed { Value::Null } else { Value::from(describe(row, entry)) },
-    })
+/// One seed's result as the page needs it.
+struct Row {
+    seed: i32,
+    /// Its simulated time when it met the goal, otherwise why it failed.
+    ns: Option<i64>,
+    reason: Option<Box<str>>,
+    output: Option<Box<str>>,
+}
+impl Row {
+    fn new(ending: &run::Ending, entry: &str, output: bool) -> Self {
+        let passed = ending.passed(true);
+        Self {
+            seed: ending.seed,
+            ns: passed.then(|| ending.simulated_ns()),
+            reason: (!passed).then(|| describe(&ending.report(), entry).into()),
+            output: output.then(|| printed(ending.output()).into()),
+        }
+    }
+    fn json(&self) -> Value {
+        let mut row = json!({"seed": self.seed, "ns": self.ns, "reason": self.reason});
+        if let Some(output) = &self.output {
+            row["output"] = Value::from(&**output);
+        }
+        row
+    }
 }
 
 /// What a seed printed, up to a limit.
-fn printed(row: &Value) -> String {
-    let lines = row["output"].as_array().map_or(&[][..], Vec::as_slice);
+fn printed(lines: &[Vec<u16>]) -> String {
     let mut text = String::new();
-    for (index, line) in lines.iter().filter_map(Value::as_str).enumerate() {
+    for (index, line) in lines.iter().enumerate() {
+        let line = String::from_utf16_lossy(line);
         if index == MAX_LINES || text.len() + line.len() > MAX_OUTPUT {
             text.push('…');
             break;
         }
-        text.push_str(line);
+        text.push_str(&line);
         text.push('\n');
     }
     text
@@ -559,9 +583,15 @@ mod tests {
 
     #[test]
     fn shortens_long_output() {
-        assert_eq!(printed(&json!({"output": ["a", "b"]})), "a\nb\n");
-        assert_eq!(printed(&json!({"output": null})), "");
-        let long = printed(&json!({"output": vec!["a"; MAX_LINES + 1]}));
+        let lines = |lines: &[&str]| -> Vec<Vec<u16>> {
+            lines
+                .iter()
+                .map(|line| line.encode_utf16().collect())
+                .collect()
+        };
+        assert_eq!(printed(&lines(&["a", "b"])), "a\nb\n");
+        assert_eq!(printed(&[]), "");
+        let long = printed(&lines(&["a"; MAX_LINES + 1]));
         assert_eq!(long.lines().count(), MAX_LINES + 1);
         assert!(long.ends_with('…'));
     }
