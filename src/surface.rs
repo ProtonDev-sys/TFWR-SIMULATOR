@@ -337,6 +337,9 @@ pub struct World {
     pub(crate) grassland: Option<Arc<crate::assets::GroundDef>>,
     /// The unlock id of each entity definition's yield upgrade, by entity id.
     yield_unlocks: Box<[Option<usize>]>,
+    /// Whether trees can be swapped, which does not always tell their
+    /// neighbors.
+    movable_trees: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -3971,6 +3974,7 @@ impl World {
             .iter()
             .map(|d| catalogue.unlocks.get(&d.yield_upgrade).map(|u| u.id))
             .collect();
+        let movable_trees = catalogue.entity_defs[usize::from(ids.tree)].can_be_swapped;
         let mut world = Self {
             #[cfg(feature = "ordinary-farm")]
             controller_events: Default::default(),
@@ -4047,6 +4051,7 @@ impl World {
             ids,
             grassland,
             yield_unlocks,
+            movable_trees,
         };
         world.underground.generation = crate::underground::generate::Generation {
             enabled: config.fully_generate_underground,
@@ -4668,6 +4673,20 @@ impl World {
         }
         Ok(())
     }
+    /// Whether everything growing beside a cell does so at the speed it
+    /// should.
+    fn neighbors_are_current(&self, position: Position) -> bool {
+        self.neighbors(position)
+            .into_iter()
+            .flatten()
+            .filter(|id| !Self::is_field(*id))
+            .all(|id| {
+                let growth = self.entity(id).and_then(|entity| entity.growth.as_ref());
+                growth.is_none_or(|growth| {
+                    growth.grown || Ok(growth.previous_factor) == self.factor(id)
+                })
+            })
+    }
     pub(crate) fn update_entity(&mut self, id: EntityId) -> Result<()> {
         if Self::is_field(id) {
             // Only water changes the growth of grass.
@@ -4729,7 +4748,13 @@ impl World {
             }
             _ => (),
         }
-        self.update_neighbors(position)
+        if self.movable_trees {
+            return self.update_neighbors(position);
+        }
+        // How fast something grows depends on its water and on trees, not on
+        // whether they are grown, and it was told of any change of those.
+        debug_assert!(self.neighbors_are_current(position));
+        Ok(())
     }
     pub fn finish_execution(&mut self) -> Result<()> {
         self.settle_fields()?;
