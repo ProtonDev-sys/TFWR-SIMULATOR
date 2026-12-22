@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tfwr_sim::{assets::Catalogue, run};
 
@@ -223,14 +223,15 @@ impl Options {
         Ok(())
     }
 
-    /// The request, its scripts, and when their preparation began.
-    fn request(&self) -> Result<(Value, run::Scripts, Instant), String> {
+    /// The request, its scripts, and the time it took to parse them.
+    fn request(&self) -> Result<(Value, run::Scripts, Duration), String> {
         let path = self.entry.as_deref().ok_or("pass an entry script")?;
         let entry = script_name(path)?;
         let sources = read_sources(path, &self.modules, !self.no_siblings)?;
         let settings = self.simulation.as_deref().map(read_json).transpose()?;
         let began = Instant::now();
         let scripts = run::Scripts::read(entry, &sources);
+        let parsing = began.elapsed();
         let request = build_request(
             &RunSettings {
                 leaderboard: self.leaderboard.as_deref(),
@@ -242,7 +243,7 @@ impl Options {
             entry,
             sources,
         )?;
-        Ok((request, scripts, began))
+        Ok((request, scripts, parsing))
     }
 
     fn entropy(&self) -> run::EntropyMode {
@@ -264,7 +265,7 @@ impl Options {
         });
         // Large values live until the process ends, which is sooner than
         // freeing them.
-        let (mut request, scripts, began) = request?;
+        let (mut request, scripts, parsing) = request?;
         let catalogue = catalogue?;
         if !self.mining
             && let Some(board) = self.leaderboard.as_deref()
@@ -273,6 +274,10 @@ impl Options {
         {
             request["installed_dlcs"] = json!(def.dlc.mask());
         }
+        // As if they were parsed now: the reported time to begin a run does
+        // not have the wait for the game data in it.
+        let now = Instant::now();
+        let began = now.checked_sub(parsing).unwrap_or(now);
         let request = ManuallyDrop::new(Arc::new(request));
         let prepared = run::Prepared::prepare_scripts(catalogue, &request, scripts)?;
         let prepared = ManuallyDrop::new(prepared);
