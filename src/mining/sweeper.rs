@@ -444,24 +444,18 @@ impl World {
     pub(crate) fn check_mining_mines(&mut self) -> Result<()> {
         let depths = self.mining.sweeper.keys().collect::<Vec<_>>();
         for depth in depths {
-            let map = self.mining.sweeper.strata[&depth].neighbors.clone();
-            for (i, &count) in map.iter().enumerate() {
-                if count >= 0 {
-                    continue;
-                }
-                let point = Point::new(
-                    i as i32 % self.size.width,
-                    i as i32 / self.size.width,
-                    depth,
-                );
-                if !self
-                    .underground
-                    .existing(point)
-                    .is_some_and(|g| g.is(Name::DYNAMITE) && g.variant == Variant::Original)
-                {
-                    self.score_mining_sweeper(point, true)?;
-                    break;
-                }
+            let mines = self.mining.sweeper.strata[&depth].mines.iter();
+            let gone = mines
+                .map(|&column| {
+                    let Position { x, y } = self.size.position(column);
+                    Point::new(x, y, depth)
+                })
+                .find(|&point| {
+                    let ground = self.underground.existing(point);
+                    !ground.is_some_and(|g| g.is(Name::DYNAMITE) && g.variant == Variant::Original)
+                });
+            if let Some(point) = gone {
+                self.score_mining_sweeper(point, true)?;
             }
         }
         if !self.mining.sweeper.strata.is_empty() {

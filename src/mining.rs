@@ -375,6 +375,8 @@ pub fn pyramid_height(x: i32, y: i32, size: i32) -> i32 {
 #[derive(Clone, Debug)]
 pub struct SweeperStratum {
     pub neighbors: Vec<i32>,
+    /// The columns with a mine, in order.
+    mines: Vec<usize>,
     pub mine_count: i32,
     pub revealed_duds: i32,
 }
@@ -474,9 +476,12 @@ impl Sweeper {
                 }
             }
         }
+        let columns = neighbors.iter().enumerate();
+        let mines = columns.filter_map(|(column, count)| (*count < 0).then_some(column));
         self.insert(
             position.z,
             SweeperStratum {
+                mines: mines.collect(),
                 neighbors,
                 mine_count: count,
                 revealed_duds: 0,
