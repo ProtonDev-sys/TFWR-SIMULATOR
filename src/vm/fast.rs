@@ -10,7 +10,7 @@
 //! exactly the reference's operation counts, clock, power, world, random
 //! draws and output. A drone that only waits for something is put away, and
 //! what it does meanwhile is only counted (`wait`).
-use super::memory::Uses;
+use super::memory::{Estate, Uses};
 use super::*;
 use crate::ast::builtin;
 use crate::fxhash::FxHashMap;
@@ -200,6 +200,7 @@ struct Drone {
     wait: Wait,
     /// Requests of the iteration it waited in still to be repeated.
     replay: u32,
+    estate: Option<Estate>,
 }
 impl Drone {
     /// Performs owed charges and yields. False when they end the step.
@@ -283,6 +284,8 @@ pub(crate) struct Engine {
     /// came before the window.
     prints: Vec<i32>,
     printed: usize,
+    /// What drones that ended left.
+    estates: Vec<Estate>,
     modules: Vec<Module>,
     loaded: FxHashMap<String, u32>,
     functions: Vec<Function_>,
@@ -405,6 +408,7 @@ impl Engine {
             power_resets: 0,
             freedom: Freedom::FULL,
             waiting: Waiting::default(),
+            estates: vec![],
             ahead: false,
             furthest: UNKNOWN,
             reads: vec![],
@@ -459,6 +463,7 @@ impl Engine {
             trail: Trail::new(),
             wait: Wait::default(),
             replay: 0,
+            estate: None,
         }
     }
     fn add_drone(&mut self, id: usize, drone: Drone) -> Fallible<()> {
@@ -522,9 +527,10 @@ impl Engine {
     }
     /// Copies values of the current drone for a new one, without the
     /// module-level names that the functions among them can never read.
-    fn copy_values(&mut self, values: &[Value]) -> Fallible<Vec<Value>> {
+    fn copy_spawned(&mut self, values: &[Value]) -> Fallible<(Vec<Value>, Option<Estate>)> {
         self.read_uses();
-        Ok(self.vm.copy_used(values, Some(&self.uses))?)
+        let estates = &mut self.estates;
+        Ok(self.vm.copy_spawned(values, &self.uses, estates)?)
     }
     /// What the drone of `space` gets for the result of the current drone,
     /// which has ended.
@@ -841,7 +847,14 @@ impl Engine {
         for module in &self.modules {
             values.extend_from_slice(&module.literals);
         }
+        for estate in &self.estates {
+            self.vm.vacate(estate);
+            estate.roots(&mut values, &mut scopes);
+        }
         for drone in self.drones.iter().flatten() {
+            if let Some(estate) = &drone.estate {
+                estate.roots(&mut values, &mut scopes);
+            }
             // Registers past the live ones can hold freed handles.
             values.extend(
                 drone

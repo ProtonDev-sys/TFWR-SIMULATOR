@@ -86,6 +86,10 @@ impl Table {
     pub(super) fn copies_as_shared(&self) -> bool {
         self.canonical(true)
     }
+    /// Whether nothing was ever put in this table.
+    pub(super) fn is_new(&self) -> bool {
+        self.version == 0 && self.entries.is_empty() && self.buckets.is_empty()
+    }
     /// Whether a deep copy would rebuild this table's layout exactly, apart
     /// from merging keys that are equal (which `Heap::copies_canonically`
     /// rules out). A copy inserts the live entries in slot order into

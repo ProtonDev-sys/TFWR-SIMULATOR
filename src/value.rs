@@ -282,6 +282,25 @@ pub struct Binding {
     pub symbol: u32,
     pub value: Value,
     pub is_static: bool,
+    /// One more than the number of the script function that `value` is, if
+    /// its names resolve right here. Zero when that is not known.
+    pub(crate) callee: std::cell::Cell<u16>,
+}
+impl Binding {
+    pub(crate) fn new(symbol: u32, value: Value, is_static: bool) -> Self {
+        Self {
+            symbol,
+            value,
+            is_static,
+            callee: Default::default(),
+        }
+    }
+    #[inline(always)]
+    fn set(&mut self, value: Value, is_static: bool) {
+        self.value = value;
+        self.is_static = is_static;
+        self.callee.set(0);
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct Namespace {
@@ -504,11 +523,7 @@ impl Heap {
         for (name, value, is_static) in state.fields {
             let symbol = self.symbol(&name);
             std::rc::Rc::make_mut(&mut store.index).insert(symbol, store.fields.len());
-            store.fields.push(Binding {
-                symbol,
-                value,
-                is_static,
-            });
+            store.fields.push(Binding::new(symbol, value, is_static));
         }
         self.stores[id.0 as usize] = Some(store);
         Ok(())
@@ -791,10 +806,17 @@ pub struct Sharing {
     results: crate::fxhash::FxHashMap<(ObjId, u32), ObjId>,
     /// The shared counterparts of the parts of such a result.
     parts: copy::ObjectCopies,
+    /// Written objects that the current group of copies has real copies of.
+    copied: Vec<ObjId>,
+    /// Per `QUIET` object: how many such groups there were.
+    groups: Vec<u8>,
+    /// Containers in the containers being looked at, and their places.
+    nested: Vec<(u32, ObjId)>,
 }
 const NOBODY: ObjId = ObjId(u32::MAX);
 const FROZEN: u32 = 1;
-/// Known not to be shareable for as long as it lives.
+/// Written to after it was made, or known not to be shareable. Copies are
+/// real, the first at least.
 const PRIVATE: u32 = 2;
 /// Copies refer to this frozen object's twin, if there still is one.
 const TWIN: u32 = 4;
@@ -809,7 +831,14 @@ const RESULT: u32 = 32;
 /// A tuple that reaches nothing a script can write to. Copies are the tuple
 /// itself: unlike a list, not even printing it tells them apart.
 const CONSTANT: u32 = 64;
-const SITE_SHIFT: u32 = 7;
+/// Not written to since a group of copies had a real one of it.
+const QUIET: u32 = 128;
+/// So many of these groups that an object is unlikely to be written to again,
+/// nor its copies: more than there are drones that begin together.
+const ENOUGH_GROUPS: u8 = 40;
+/// A real copy of an object that was `PRIVATE`, and not written to yet.
+const COPY: u32 = 256;
+const SITE_SHIFT: u32 = 9;
 
 impl Sharing {
     pub fn new(banned: crate::fxhash::FxHashSet<u32>) -> Self {
@@ -819,7 +848,7 @@ impl Sharing {
         }
     }
     /// Records `site` (any number; 0 is "unknown") for the objects that are
-    /// allocated next. Sites are kept to 25 bits, which only merges sites.
+    /// allocated next. Sites are kept to 23 bits, which only merges sites.
     #[inline]
     pub fn set_site(&mut self, site: u32) {
         self.site = site << SITE_SHIFT;
@@ -885,9 +914,22 @@ impl Sharing {
                 }
                 self.violation.get_or_insert(*mark >> SITE_SHIFT);
             }
-            *mark = (*mark & !FROZEN) | PRIVATE;
+            let copy = *mark & COPY != 0;
+            *mark = (*mark & !(FROZEN | QUIET | COPY)) | PRIVATE;
+            if copy {
+                self.ban(index);
+            }
         }
         false
+    }
+    /// Copies of what is allocated where this object was are likely to be
+    /// written to.
+    #[cold]
+    fn ban(&mut self, index: usize) {
+        let site = self.marks[index] >> SITE_SHIFT;
+        if site != 0 {
+            self.banned.insert(site);
+        }
     }
 }
 
@@ -1100,7 +1142,7 @@ impl Heap {
     #[cold]
     fn split(&mut self, index: usize) {
         let sharing = self.sharing.as_mut().expect("sharing");
-        sharing.banned.insert(sharing.marks[index] >> SITE_SHIFT);
+        sharing.ban(index);
         sharing.touch(ObjId(index as u32));
         self.allocations_since_collection += 1;
         let (space, slot) = (self.space, &mut self.objects[index]);
@@ -1258,9 +1300,7 @@ impl Heap {
     pub fn store_update(&mut self, id: StoreId, position: usize, value: Value, is_static: bool) {
         let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
         store.version = store.version.wrapping_add(1);
-        let binding = &mut store.fields[position];
-        binding.value = value;
-        binding.is_static = is_static;
+        store.fields[position].set(value, is_static);
     }
     /// The binding of `symbol`, found through a position hint that later
     /// lookups at the same place reuse.
@@ -1295,8 +1335,7 @@ impl Heap {
             && let Some(binding) = store.fields.get_mut(hint.get() as usize)
             && binding.symbol == symbol
         {
-            binding.value = value;
-            binding.is_static = is_static;
+            binding.set(value, is_static);
             store.version = store.version.wrapping_add(1);
             return;
         }
@@ -1316,16 +1355,11 @@ impl Heap {
         let store = self.stores[id.0 as usize].as_mut().expect("live namespace");
         store.version = store.version.wrapping_add(1);
         if let Some(index) = store.index.get(&symbol).copied() {
-            store.fields[index].value = value;
-            store.fields[index].is_static = is_static;
+            store.fields[index].set(value, is_static);
         } else {
             let index = store.fields.len();
             std::rc::Rc::make_mut(&mut store.index).insert(symbol, index);
-            store.fields.push(Binding {
-                symbol,
-                value,
-                is_static,
-            });
+            store.fields.push(Binding::new(symbol, value, is_static));
         }
     }
     pub fn namespace_lookup_symbol(

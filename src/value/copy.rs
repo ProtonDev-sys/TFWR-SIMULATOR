@@ -138,11 +138,7 @@ impl Heap {
             let binding = &self.store(source).fields[position];
             let (symbol, value, is_static) = (binding.symbol, binding.value, binding.is_static);
             match self.deep_copy_with(value, copies, scopes) {
-                Ok(value) => fields.push(Binding {
-                    symbol,
-                    value,
-                    is_static,
-                }),
+                Ok(value) => fields.push(Binding::new(symbol, value, is_static)),
                 Err(error) => {
                     failure = Some(error);
                     break;
@@ -171,7 +167,8 @@ impl Heap {
         failure.map_or(Ok(()), Err)
     }
     /// Fills the new, empty store `target` like `source`, with nothing in
-    /// place of objects.
+    /// place of objects. What it knows of functions holds for the copies that
+    /// are put there later.
     pub(crate) fn outline(&mut self, source: StoreId, target: StoreId) -> Result<()> {
         let source = self.store(source);
         let mut fields = source.fields.clone();
@@ -191,6 +188,61 @@ impl Heap {
         store.fields = fields;
         store.index = index;
         Ok(())
+    }
+    /// Forgets the fields of a store, which `outline` fills again.
+    pub(crate) fn empty_store(&mut self, store: StoreId) {
+        let slot = self.stores[store.0 as usize].as_mut();
+        slot.expect("live namespace").fields.clear();
+    }
+    /// Puts the copies of `functions`, which are the positions of functions in
+    /// `source`, the functions and copies of them, in the outlined `target`.
+    /// Leaves out what is no longer the same function.
+    pub(crate) fn settle_functions(
+        &mut self,
+        source: StoreId,
+        target: StoreId,
+        functions: &[(u32, Value, Value)],
+        copies: &mut CloneMap,
+    ) {
+        let slot = self.stores[target.0 as usize].as_mut();
+        let mut fields = std::mem::take(&mut slot.expect("live namespace").fields);
+        let known = &self.store(source).fields;
+        for &(position, function, copy) in functions {
+            let position = position as usize;
+            if known[position].value == function
+                && let (Some(function), Some(id)) = (function.object(), copy.object())
+            {
+                fields[position].value = copy;
+                copies.objects.insert(function, id);
+            }
+        }
+        let slot = self.stores[target.0 as usize].as_mut();
+        slot.expect("live namespace").fields = fields;
+    }
+    /// Those of `positions` where `source` has a function whose names resolve
+    /// in the module's own scope, with it and its copy in `target`, whose
+    /// scope is `scope`. Then the rest of them.
+    pub(crate) fn functions_among(
+        &self,
+        source: StoreId,
+        target: StoreId,
+        scope: u32,
+        positions: &[u32],
+    ) -> (Vec<(u32, Value, Value)>, Vec<u32>) {
+        let (mut functions, mut others) = (vec![], vec![]);
+        for &position in positions {
+            let value = |store: StoreId| self.store(store).fields[position as usize].value;
+            let (function, copy) = (value(source), value(target));
+            match self.get(copy) {
+                Some(Object::Function(copied))
+                    if copied.lexical_scope == Some(scope) && copied.method_object.is_none() =>
+                {
+                    functions.push((position, function, copy));
+                }
+                _ => others.push(position),
+            }
+        }
+        (functions, others)
     }
     /// Copies one field that `outline` left out, if it still is.
     #[inline]
@@ -238,47 +290,18 @@ impl Heap {
             if let Some(shared) = self.represent(id) {
                 return Ok(Value::Object(shared));
             }
-            if self.is_constant(id) {
+            if self.is_constant(id) || self.is_common(id) {
                 return Ok(value);
             }
         }
-        let slot = self.objects[id.0 as usize].as_ref().expect("live value");
         if let Some(copy) = copies.objects.get(id) {
             return Ok(Value::Object(copy));
         }
         // Memoize distinct handles even when the payload can be shared. A
         // nested handle needs recursive copying, and Null must still fail at
         // its original position with the earlier elements visible.
-        let shared = match slot {
-            HeapObject::Shared(shared) => Some(shared.clone()),
-            HeapObject::Owned(Object::List(v) | Object::Tuple(v))
-                if !v.is_empty()
-                    && v.iter()
-                        .all(|v| !matches!(v.kind(), Is::Object(_) | Is::Null)) =>
-            {
-                let slot = &mut self.objects[id.0 as usize];
-                let Some(HeapObject::Owned(object)) = slot.take() else {
-                    unreachable!()
-                };
-                let shared = std::rc::Rc::new(object);
-                *slot = Some(HeapObject::Shared(shared.clone()));
-                Some(shared)
-            }
-            HeapObject::Owned(Object::Dict(table) | Object::Set(table))
-                if table.copies_as_shared() && self.distinct_keys(table) =>
-            {
-                let slot = &mut self.objects[id.0 as usize];
-                let Some(HeapObject::Owned(object)) = slot.take() else {
-                    unreachable!()
-                };
-                let shared = std::rc::Rc::new(object);
-                *slot = Some(HeapObject::Shared(shared.clone()));
-                Some(shared)
-            }
-            _ => None,
-        };
-        if let Some(shared) = shared {
-            let target = self.alloc_like(id, HeapObject::Shared(shared));
+        if let Some(contents) = self.contents(id) {
+            let target = self.alloc_like(id, HeapObject::Shared(contents));
             copies.objects.insert(id, target.object().unwrap());
             return Ok(target);
         }
@@ -501,6 +524,38 @@ impl Heap {
             }
         }
     }
+    /// The contents of an object, if a copy can have the same: a container
+    /// of plain values, laid out as its copy would be.
+    fn contents(&mut self, id: ObjId) -> Option<std::rc::Rc<Object>> {
+        let slot = self.objects[id.0 as usize].as_ref();
+        let object = match slot.expect("live value") {
+            HeapObject::Shared(contents) => return Some(contents.clone()),
+            HeapObject::Owned(object) => object,
+            HeapObject::Split(_) => return None,
+        };
+        let alike = match object {
+            Object::List(values) | Object::Tuple(values) => {
+                !values.is_empty()
+                    && values
+                        .iter()
+                        .all(|value| !matches!(value.kind(), Is::Object(_) | Is::Null))
+            }
+            Object::Dict(table) | Object::Set(table) => {
+                table.copies_as_shared() && self.distinct_keys(table)
+            }
+            _ => false,
+        };
+        if !alike {
+            return None;
+        }
+        let slot = &mut self.objects[id.0 as usize];
+        let Some(HeapObject::Owned(object)) = slot.take() else {
+            unreachable!()
+        };
+        let contents = std::rc::Rc::new(object);
+        *slot = Some(HeapObject::Shared(contents.clone()));
+        Some(contents)
+    }
     /// Whether no two keys of `table` are equal. A copy compares keys with
     /// equal hashes, so it would merge them.
     pub(super) fn distinct_keys(&self, table: &Table) -> bool {
@@ -552,7 +607,11 @@ impl Heap {
         if let Some(sharing) = &mut self.sharing
             && sharing.split
         {
-            sharing.site = sharing.marks[source.0 as usize] >> SITE_SHIFT << SITE_SHIFT;
+            let mark = sharing.marks[source.0 as usize];
+            sharing.site = mark >> SITE_SHIFT << SITE_SHIFT;
+            if mark & PRIVATE != 0 && sharing.site != 0 {
+                sharing.site |= COPY;
+            }
             let value = self.alloc_slot(object);
             self.sharing.as_mut().unwrap().site = 0;
             return value;
@@ -620,6 +679,33 @@ impl Heap {
 
     // Sharing.
 
+    /// Begins a group of copies with one map, or ends it. All references to
+    /// an object must be copied alike, so only the next group may share what
+    /// this one copied.
+    pub(crate) fn copy_group(&mut self, ends: bool) {
+        if let Some(sharing) = &mut self.sharing {
+            let copied = std::mem::take(&mut sharing.copied);
+            for id in &copied {
+                let index = id.0 as usize;
+                let mark = &mut sharing.marks[index];
+                if !ends {
+                    continue;
+                }
+                if index >= sharing.groups.len() {
+                    sharing.groups.resize(sharing.holders.len(), 0);
+                }
+                let groups = &mut sharing.groups[index];
+                *groups = if *mark & QUIET == 0 {
+                    1
+                } else {
+                    groups.saturating_add(1)
+                };
+                *mark |= QUIET;
+            }
+            sharing.copied = copied;
+            sharing.copied.clear();
+        }
+    }
     /// The frozen object a deep copy refers to in place of `id`: `id` itself,
     /// or its twin when a copy would be laid out differently. None when the
     /// copy must be real.
@@ -629,15 +715,42 @@ impl Heap {
     /// return unchanged or containers that can be frozen too.
     #[inline]
     fn represent(&mut self, id: ObjId) -> Option<ObjId> {
-        let sharing = self.sharing.as_deref()?;
-        let mark = sharing.marks[id.0 as usize];
-        if mark & (PRIVATE | RESULT) != 0 || sharing.real {
+        let sharing = self.sharing.as_deref_mut()?;
+        let mark = &mut sharing.marks[id.0 as usize];
+        if *mark & RESULT != 0 || sharing.real {
             return None;
         }
+        if *mark & PRIVATE != 0 {
+            // What was written to while it was made may never be again.
+            if *mark & QUIET == 0 || sharing.groups[id.0 as usize] < ENOUGH_GROUPS {
+                if sharing.split {
+                    sharing.copied.push(id);
+                }
+                return None;
+            }
+            *mark &= !(PRIVATE | QUIET);
+            return self.freeze(id);
+        }
+        let mark = *mark;
         if mark & (FROZEN | TWIN | TOUCHED) == FROZEN {
             return Some(id);
         }
         self.represent_any(id)
+    }
+    /// Whether an object is a builtin that a new drone can have in common with
+    /// its spawner. Only a copy of a result could show that it does.
+    fn is_common(&self, id: ObjId) -> bool {
+        let shares = |sharing: &Sharing| sharing.split && !sharing.real;
+        self.sharing.as_deref().is_some_and(shares)
+            && matches!(
+                &self.objects[id.0 as usize],
+                Some(HeapObject::Owned(Object::Function(Function {
+                    implementation: Implementation::Builtin { .. },
+                    lexical_scope: None,
+                    method_object: None,
+                    ..
+                })))
+            )
     }
     /// Whether an object is a tuple that reaches nothing a script can write
     /// to (see `CONSTANT`).
@@ -694,6 +807,16 @@ impl Heap {
     /// which ended, left behind. Nobody writes to it again, so any number of
     /// others can share it, whole. None when the copy must be real.
     pub(crate) fn share_result(&mut self, result: Value, space: u32) -> Option<Value> {
+        let shared = self.shared_result(result)?;
+        let sharing = self.sharing.as_mut()?;
+        sharing
+            .given
+            .insert((shared, space))
+            .then_some(Value::Object(shared))
+    }
+    /// What others share of a result that the current drone leaves behind. It
+    /// reaches no function. None when it cannot be shared.
+    pub(crate) fn shared_result(&mut self, result: Value) -> Option<ObjId> {
         let id = result.object()?;
         let sharing = self.sharing.as_mut()?;
         if !sharing.split || !self.is_container(result) {
@@ -710,14 +833,7 @@ impl Heap {
                 shared
             }
         };
-        if shared == NOBODY {
-            return None;
-        }
-        let sharing = self.sharing.as_mut()?;
-        sharing
-            .given
-            .insert((shared, space))
-            .then_some(Value::Object(shared))
+        (shared != NOBODY).then_some(shared)
     }
     /// The counterpart of a part of a result: the object itself, unless a
     /// drone may hold it already or its copy would be laid out differently.
@@ -845,111 +961,127 @@ impl Heap {
         other: bool,
         stand_in: &mut dyn FnMut(&mut Self, ObjId) -> Option<ObjId>,
     ) -> Option<ObjId> {
-        // Whether a child is a container, or None when it cannot be shared.
-        let container = |child: Value| match child.kind() {
-            Is::Null => None,
-            Is::Object(_) => match self.get(child) {
-                Some(
-                    Object::Text(_) | Object::Range(_) | Object::Bag { .. } | Object::Drone(_),
-                ) => Some(false),
-                Some(Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Set(_)) => {
-                    Some(true)
-                }
-                _ => None,
-            },
-            _ => Some(false),
-        };
-        let replace = |heap: &mut Self, value: &mut Value| -> Option<bool> {
-            let Some(child) = value.object().filter(|_| heap.is_container(*value)) else {
-                return Some(false);
+        if other {
+            if let Some(contents) = self.contents(id) {
+                let shared = self.alloc_like(id, HeapObject::Shared(contents));
+                return shared.object();
+            }
+        } else if let Some(HeapObject::Shared(_)) = self.objects[id.0 as usize] {
+            return Some(id);
+        }
+        let sharing = self.sharing.as_deref_mut()?;
+        let split = sharing.split;
+        let first = sharing.nested.len();
+        let mut nested = std::mem::take(&mut sharing.nested);
+        let same = self.list_nested(id, &mut nested);
+        let last = nested.len();
+        self.sharing.as_mut()?.nested = nested;
+        let mut changed = other || same == Some(false);
+        let mut found = same;
+        for index in first..last {
+            let child = self.sharing.as_ref()?.nested[index].1;
+            let Some(shared) = stand_in(self, child) else {
+                found = None;
+                break;
             };
-            let shared = stand_in(heap, child)?;
-            *value = Value::Object(shared);
-            Some(shared != child)
+            changed |= shared != child;
+            self.sharing.as_mut()?.nested[index].1 = shared;
+        }
+        let shared = match found {
+            Some(_) if !changed => Some(id),
+            Some(same) if split => {
+                let nested = std::mem::take(&mut self.sharing.as_mut()?.nested);
+                let object = self.with_nested(id, same, &nested[first..last]);
+                self.sharing.as_mut()?.nested = nested;
+                object.and_then(|object| self.alloc_like(id, HeapObject::Owned(object)).object())
+            }
+            _ => None,
         };
-        let mut replace = replace;
-        let split = self.sharing.as_ref()?.split;
-        let mut nested = false;
+        self.sharing.as_mut()?.nested.truncate(first);
+        shared
+    }
+    /// Adds the containers in container `id` that are no constants to
+    /// `nested`, with their places. Returns whether a copy would be laid out
+    /// like `id`, or None when something in it cannot be shared.
+    fn list_nested(&self, id: ObjId, nested: &mut Vec<(u32, ObjId)>) -> Option<bool> {
+        let marks = &self.sharing.as_ref()?.marks;
+        let mut note = |place: usize, value: Value| -> Option<()> {
+            let Some(child) = value.object() else {
+                return (value != Value::Null).then_some(());
+            };
+            if marks[child.0 as usize] & CONSTANT != 0 {
+                return Some(());
+            }
+            match self.get(value)? {
+                Object::Text(_) | Object::Range(_) | Object::Bag { .. } | Object::Drone(_) => {}
+                Object::List(_) | Object::Tuple(_) | Object::Dict(_) | Object::Set(_) => {
+                    nested.push((place as u32, child));
+                }
+                _ => return None,
+            }
+            Some(())
+        };
         match self.get(Value::Object(id))? {
             Object::List(values) | Object::Tuple(values) => {
-                for &child in values {
-                    nested |= container(child)?;
+                for (place, value) in values.iter().enumerate() {
+                    note(place, *value)?;
                 }
-                if !nested && !other {
-                    return Some(id);
-                }
-                let tuple = matches!(self.get(Value::Object(id)), Some(Object::Tuple(_)));
-                let mut values = values.clone();
-                let mut changed = other;
-                if nested {
-                    for value in &mut values {
-                        changed |= replace(self, value)?;
-                    }
-                }
-                if !changed {
-                    return Some(id);
-                }
-                if !split {
-                    return None;
-                }
-                let object = if tuple {
-                    Object::Tuple(values)
-                } else {
-                    Object::List(values)
-                };
-                self.alloc_like(id, HeapObject::Owned(object)).object()
+                Some(true)
             }
-            // A shared table must also be laid out as its copy would be.
             Object::Dict(table) | Object::Set(table) => {
-                for entry in table.entries.iter().flatten() {
-                    nested |= container(entry.key)?;
-                    nested |= !table.is_set && container(entry.value)?;
-                }
-                let same = !other && table.canonical(false) && self.distinct_keys(table);
-                if same && !nested {
-                    return Some(id);
-                }
-                let is_set = table.is_set;
-                let mut entries: Vec<_> = table
-                    .entries
-                    .iter()
-                    .flatten()
-                    .map(|entry| (entry.key, entry.value, entry.hash))
-                    .collect();
-                let mut changed = !same;
-                if nested {
-                    for (key, value, _) in &mut entries {
-                        changed |= replace(self, key)?;
-                        changed |= !is_set && replace(self, value)?;
+                for (slot, entry) in table.entries.iter().enumerate() {
+                    let Some(entry) = entry else {
+                        continue;
+                    };
+                    note(2 * slot, entry.key)?;
+                    if !table.is_set {
+                        note(2 * slot + 1, entry.value)?;
                     }
                 }
-                if !changed {
-                    return Some(id);
-                }
-                if !split {
-                    return None;
-                }
-                // As in `deep_copy_with`. Equal contents have equal hashes.
-                let live = entries.len();
-                let mut table = Table::new(is_set, 0);
-                table.entries = Vec::with_capacity(live);
-                table.buckets = vec![None; Table::grown_capacity(live)];
-                for (key, value, hash) in entries {
-                    let value = (!is_set).then_some(value);
-                    self.insert_copied(&mut table, key, value, Some(hash))
-                        .ok()?;
-                }
-                if table.entries.len() != live {
-                    table.rebucket(Table::grown_capacity(table.entries.len()));
-                }
-                let object = if is_set {
-                    Object::Set(table)
-                } else {
-                    Object::Dict(table)
-                };
-                self.alloc_like(id, HeapObject::Owned(object)).object()
+                Some(table.is_new() || table.canonical(false) && self.distinct_keys(table))
             }
             _ => None,
         }
+    }
+    /// The copy of container `id` with other containers in it (see
+    /// `list_nested`). `same` says whether it is laid out like `id`.
+    fn with_nested(&self, id: ObjId, same: bool, nested: &[(u32, ObjId)]) -> Option<Object> {
+        let mut object = self.get(Value::Object(id))?.clone();
+        match &mut object {
+            Object::List(values) | Object::Tuple(values) => {
+                for &(place, shared) in nested {
+                    values[place as usize] = Value::Object(shared);
+                }
+            }
+            Object::Dict(table) | Object::Set(table) => {
+                for &(place, shared) in nested {
+                    let entry = table.entries[place as usize / 2].as_mut()?;
+                    let part = if place % 2 == 0 {
+                        &mut entry.key
+                    } else {
+                        &mut entry.value
+                    };
+                    *part = Value::Object(shared);
+                }
+                if !same {
+                    // As in `deep_copy_with`. Equal contents have equal hashes.
+                    let live = table.count;
+                    let mut copy = Table::new(table.is_set, 0);
+                    copy.entries = Vec::with_capacity(live);
+                    copy.buckets = vec![None; Table::grown_capacity(live)];
+                    for entry in table.entries.iter().flatten() {
+                        let value = (!table.is_set).then_some(entry.value);
+                        self.insert_copied(&mut copy, entry.key, value, Some(entry.hash))
+                            .ok()?;
+                    }
+                    if copy.entries.len() != live {
+                        copy.rebucket(Table::grown_capacity(copy.entries.len()));
+                    }
+                    *table = copy;
+                }
+            }
+            _ => return None,
+        }
+        Some(object)
     }
 }

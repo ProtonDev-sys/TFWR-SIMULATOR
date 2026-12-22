@@ -137,9 +137,36 @@ enum Rest {
     Module(StoreId, StoreId),
 }
 
+/// What a drone that ended leaves to the next one that is spawned alike: its
+/// copy of the spawner's namespace, with copies of the functions in it. Such
+/// copies are most of the work of spawning.
+pub(super) struct Estate {
+    /// The spawned function, the scope it was copied from, and how many names
+    /// that had.
+    entry: Value,
+    source: u32,
+    names: usize,
+    scope: u32,
+    /// Functions of the source by position, and their copies.
+    functions: Vec<(u32, Value, Value)>,
+    /// Positions of all else that the code reads.
+    others: Vec<u32>,
+}
+impl Estate {
+    pub fn roots(&self, values: &mut Vec<Value>, scopes: &mut Vec<u32>) {
+        values.push(self.entry);
+        for &(_, function, copy) in &self.functions {
+            values.extend([function, copy]);
+        }
+        scopes.push(self.scope);
+    }
+}
+
 struct ScopeCopies<'a> {
     uses: Option<&'a Uses>,
     rest: Vec<Rest>,
+    /// Positions of the names that the copied code reads.
+    read: Vec<u32>,
 
     scopes: &'a mut Vec<Scope>,
     free: &'a mut Vec<u32>,
@@ -284,6 +311,7 @@ impl ScopeCopies<'_> {
                         let hint = name.hint.get() as usize;
                         if let Some(position) = heap.store_position(source, name.symbol, hint) {
                             name.hint.set(position as u32);
+                            self.read.push(position as u32);
                             heap.copy_field(source, target, position, copies, self)?;
                         }
                     }
@@ -372,12 +400,27 @@ impl Vm {
         values: &[Value],
         uses: Option<&Uses>,
     ) -> Result<Vec<Value>> {
-        let copies = &mut self.clone_map;
-        copies.clear();
+        let (mut scopes, copies, heap) = self.copying(uses);
+        let copied = values
+            .iter()
+            .map(|value| heap.deep_copy_with(*value, copies, &mut scopes))
+            .collect();
+        scopes.finish(heap, copies)?;
+        heap.copy_group(true);
+        copied
+    }
+    /// What copies are made with, for a new group of them.
+    fn copying<'a>(
+        &'a mut self,
+        uses: Option<&'a Uses>,
+    ) -> (ScopeCopies<'a>, &'a mut CloneMap, &'a mut Heap) {
+        self.clone_map.clear();
         self.code_copies.clear();
-        let mut scopes = ScopeCopies {
+        self.heap.copy_group(false);
+        let scopes = ScopeCopies {
             uses,
             rest: vec![],
+            read: vec![],
             scopes: &mut self.scopes,
             free: &mut self.free_scopes,
             codes: &mut self.codes,
@@ -387,12 +430,87 @@ impl Vm {
             last_code: (u32::MAX, 0),
             last_scope: (u32::MAX, 0),
         };
-        let copied = values
+        (scopes, &mut self.clone_map, &mut self.heap)
+    }
+    /// Drops what an estate that nobody has taken over yet keeps alive apart
+    /// from its functions.
+    pub(super) fn vacate(&mut self, estate: &Estate) {
+        self.heap
+            .empty_store(self.scopes[estate.scope as usize].fields);
+    }
+    /// `copy_used` for a function to spawn and its arguments. Takes over the
+    /// estate of a drone that was spawned alike, if there is one, and returns
+    /// the new drone's.
+    pub(super) fn copy_spawned(
+        &mut self,
+        values: &[Value],
+        uses: &Uses,
+        estates: &mut Vec<Estate>,
+    ) -> Result<(Vec<Value>, Option<Estate>)> {
+        let entry = values[0];
+        let Some(Object::Function(function)) = self.heap.get(entry) else {
+            return Err(ValueError::new("error_wrong_args"));
+        };
+        let source = function.lexical_scope.unwrap_or(u32::MAX);
+        let fields = match self.scopes.get(source as usize) {
+            Some(scope) if scope.parent.is_none() => scope.fields,
+            _ => NO_STORE,
+        };
+        if fields == NO_STORE {
+            return Ok((self.copy_used(values, Some(uses))?, None));
+        }
+        let names = self.heap.store(fields).fields.len();
+        let estate = estates
             .iter()
-            .map(|value| self.heap.deep_copy_with(*value, copies, &mut scopes))
-            .collect();
-        scopes.finish(&mut self.heap, copies)?;
-        copied
+            .position(|estate| {
+                (estate.entry, estate.source, estate.names) == (entry, source, names)
+            })
+            .map(|index| estates.swap_remove(index));
+        let (mut scopes, copies, heap) = self.copying(Some(uses));
+        if let Some(estate) = &estate {
+            let target = scopes.scopes[estate.scope as usize].fields;
+            copies.scopes.insert(source, estate.scope);
+            scopes.last_scope = (source, estate.scope);
+            heap.outline(fields, target)?;
+            heap.settle_functions(fields, target, &estate.functions, copies);
+        }
+        let mut copied = Vec::with_capacity(values.len());
+        for value in values {
+            copied.push(heap.deep_copy_with(*value, copies, &mut scopes)?);
+        }
+        if let Some(estate) = estate {
+            let target = scopes.scopes[estate.scope as usize].fields;
+            let functions = estate.functions.iter().map(|(position, ..)| *position);
+            for position in functions.chain(estate.others.iter().copied()) {
+                heap.copy_field(fields, target, position as usize, copies, &mut scopes)?;
+            }
+            scopes.finish(heap, copies)?;
+            heap.copy_group(true);
+            return Ok((copied, Some(estate)));
+        }
+        scopes.finish(heap, copies)?;
+        heap.copy_group(true);
+        // Nothing but this one scope may have been copied.
+        let Some(&scope) = copies.scopes.get(&source) else {
+            return Ok((copied, None));
+        };
+        if copies.scopes.len() != 1 || !copies.stores.is_empty() || !copies.modules.is_empty() {
+            return Ok((copied, None));
+        }
+        let mut read = std::mem::take(&mut scopes.read);
+        read.sort_unstable();
+        read.dedup();
+        let target = scopes.scopes[scope as usize].fields;
+        let (functions, others) = heap.functions_among(fields, target, scope, &read);
+        let estate = Estate {
+            entry,
+            source,
+            names,
+            scope,
+            functions,
+            others,
+        };
+        Ok((copied, Some(estate)))
     }
     pub fn collect<'a>(
         &mut self,

@@ -636,10 +636,19 @@ impl Engine {
         }
         Ok(Some(drone))
     }
-    fn terminate(&mut self, drone: Box<Drone>) -> Fallible<()> {
+    fn terminate(&mut self, mut drone: Box<Drone>) -> Fallible<()> {
         let id = drone.id;
         self.running &= !(1 << id);
         self.ops[id] = i64::MAX;
+        if let Some(estate) = drone.estate.take() {
+            // A function in the result would still need it. What can be shared
+            // has none.
+            self.vm.heap.space = drone.space;
+            let result = drone.result;
+            if result.object().is_none() || self.vm.heap.shared_result(result).is_some() {
+                self.estates.push(estate);
+            }
+        }
         for other in 0..self.drones.len() {
             let Some(waiter) = &mut self.drones[other] else {
                 continue;
@@ -697,7 +706,7 @@ impl Engine {
         if count >= self.world.max_drones() {
             return Ok(Reply::read(Value::None));
         }
-        let copied = self.copy_values(arguments)?;
+        let (copied, estate) = self.copy_spawned(arguments)?;
         let slot = World::add_drone(&mut self.world, parent)?;
         let generation = self.world.drone_generation;
         if slot == parent {
@@ -737,6 +746,7 @@ impl Engine {
         child.registers = registers;
         child.depth = 1;
         child.space = generation as u32;
+        child.estate = estate;
         child.pending.yields = yields;
         child.event = round;
         let value = self.vm.heap.alloc(Object::Drone(DroneHandle {

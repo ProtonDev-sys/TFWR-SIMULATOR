@@ -454,6 +454,18 @@ impl Engine {
                         let Some(lexical) = lexical else {
                             return abort("function without a scope");
                         };
+                        let fields = self.vm.scopes[lexical as usize].fields;
+                        let module = self.functions[index].module;
+                        enter_script!(index, lexical, fields, module, free, first, count, $to);
+                    }};
+                }
+                // Calls script function `index` of `module`, whose names
+                // resolve in the scope `lexical` with the fields `fields`.
+                macro_rules! enter_script {
+                    ($index:expr, $lexical:expr, $fields:expr, $module:expr, $free:expr, $first:expr, $count:expr, $to:expr) => {{
+                        let (index, lexical, first): (usize, u32, usize) =
+                            ($index, $lexical, $first);
+                        let (count, free): (usize, bool) = ($count, $free);
                         if drone.depth >= CALL_DEPTH {
                             return abort("error_max_stack_size_reached");
                         }
@@ -468,7 +480,7 @@ impl Engine {
                             && !callee.captures
                             && callee.hops == 0
                         {
-                            (lexical, self.vm.scopes[lexical as usize].fields)
+                            (lexical, $fields)
                         } else {
                             self.enter(
                                 &callee,
@@ -484,7 +496,7 @@ impl Engine {
                             base: start as u32,
                             scope,
                             globals: fields,
-                            module: self.functions[index].module,
+                            module: $module,
                             iterators: drone.iterators.len() as u32,
                             to: $to,
                         };
@@ -1217,8 +1229,27 @@ impl Engine {
                         to,
                     } => {
                         let binding = global(&self.vm.heap, globals, &unit.names[name as usize])?;
-                        let (value, flag) = (binding.value, Value::Bool(binding.is_static));
-                        enter!(value, flag, false, first, count, to);
+                        let (value, free) = (binding.value, binding.is_static);
+                        let scope = drone.frame.scope;
+                        let known = binding.callee.get();
+                        if known != 0 && unit.hops == 0 {
+                            let (index, first) = (usize::from(known) - 1, first as usize);
+                            let count = count as usize;
+                            enter_script!(index, scope, globals, module, free, first, count, to);
+                        }
+                        if unit.hops == 0
+                            && let Some(Object::Function(Function {
+                                implementation: Implementation::Script { node, .. },
+                                lexical_scope: Some(lexical),
+                                method_object: None,
+                                ..
+                            })) = self.vm.heap.get(value)
+                            && *lexical == scope
+                            && let Ok(number) = u16::try_from(node + 1)
+                        {
+                            binding.callee.set(number);
+                        }
+                        enter!(value, Value::Bool(free), false, first, count, to);
                     }
                     Op::Builtin {
                         code,
