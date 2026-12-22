@@ -94,6 +94,22 @@ impl Stock {
         self.remove_scaled_partially(base, multiplier);
         true
     }
+    /// `remove_scaled` for the amounts of a scaled cost that are not zero.
+    /// None is less.
+    #[inline]
+    pub fn pay(&mut self, price: &[(usize, f64)]) -> bool {
+        // The other amounts matter too: none may be less than zero.
+        let owing = |owing: bool, have: &f64| owing | (*have < 0.0);
+        if self.items.iter().fold(false, owing)
+            || price.iter().any(|&(id, cost)| self.items[id] < cost)
+        {
+            return false;
+        }
+        for &(id, cost) in price {
+            self.items[id] = math_max(0.0, self.items[id] - cost);
+        }
+        true
+    }
     pub fn clear(&mut self) {
         self.items.fill(0.0);
     }
@@ -135,6 +151,37 @@ mod tests {
             items: vec![2.0, 2.0]
         })));
         assert_eq!(stock.items, vec![5.0, 1.0]);
+    }
+    #[test]
+    fn paying_a_price_is_removing_the_whole_cost() {
+        let amounts = [0.0, 1.0, 2.5, 7.0, -0.0, -1.0, f64::NAN, f64::INFINITY];
+        let mut state = 7_usize;
+        let mut next = |limit: usize| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
+            (state >> 33) % limit
+        };
+        let mut paid = 0;
+        for round in 0..20_000 {
+            let kinds = if round % 2 == 0 { 4 } else { amounts.len() };
+            let items: Vec<f64> = (0..5).map(|_| 8.0 * amounts[next(kinds)]).collect();
+            let base: Vec<f64> = (0..5).map(|_| amounts[next(8).saturating_sub(4)]).collect();
+            let multiplier = [1.0, 2.0, 8.0][next(3)];
+            let price: Vec<_> = base
+                .iter()
+                .enumerate()
+                .filter(|(_, amount)| **amount != 0.0)
+                .map(|(id, amount)| (id, amount * multiplier))
+                .collect();
+            let mut all = Stock { items };
+            let mut some = all.clone();
+            let success = all.remove_scaled(&base, multiplier);
+            assert_eq!(some.pay(&price), success);
+            paid += usize::from(success);
+            let bits = |stock: &Stock| stock.items.iter().map(|have| have.to_bits()).collect();
+            let (all, some): (Vec<u64>, Vec<u64>) = (bits(&all), bits(&some));
+            assert_eq!(all, some);
+        }
+        assert!(paid > 1000);
     }
     #[test]
     fn zero_scale_is_null_and_nan_comparison_is_native() {

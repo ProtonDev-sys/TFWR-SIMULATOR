@@ -43,10 +43,9 @@ impl World {
                 .chunks_changed(&self.underground, start, end);
         }
         if generated || previous != self.underground.range() {
-            for cell in &mut self.cells {
-                let ground =
-                    self.underground
-                        .at(Point::new(cell.position.x, cell.position.y, cell.depth));
+            for (index, cell) in self.cells.iter_mut().enumerate() {
+                let Position { x, y } = self.size.position(index);
+                let ground = self.underground.at(Point::new(x, y, cell.depth));
                 cell.ground = ground.name;
                 cell.hardness = ground.hardness;
             }
@@ -132,7 +131,7 @@ impl World {
         self.mining.clear(self.num_unlocked("treasure_map"));
         self.begin_mining_terrain_reset();
         for index in 0..self.cells.len() {
-            let p = self.cells[index].position;
+            let p = self.size.position(index);
             self.initialize_mining_column(p, starting_chunk)?;
         }
         self.underground.maximum_uncovered_depth = starting_chunk.wrapping_mul(16);

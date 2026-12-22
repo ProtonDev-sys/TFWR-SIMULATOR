@@ -152,6 +152,7 @@ impl World {
         if immediate {
             self.fully_grown(id)?;
         } else {
+            self.growth_changed(id);
             self.record_entity_timer_scheduled(id);
         }
         Ok(())

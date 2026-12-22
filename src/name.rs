@@ -115,9 +115,57 @@ impl<T> ByName<T> {
     }
 }
 
+/// A set of names. The first ones, which are all that the code mentions, are
+/// bits of a number.
+#[derive(Clone, Debug, Default)]
+pub struct Names {
+    first: u64,
+    others: Vec<Name>,
+}
+impl Names {
+    #[inline]
+    pub fn contains(&self, name: Name) -> bool {
+        match name.index() {
+            index @ ..64 => self.first >> index & 1 != 0,
+            _ => self.others.contains(&name),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.first == 0 && self.others.is_empty()
+    }
+}
+impl FromIterator<Name> for Names {
+    fn from_iter<I: IntoIterator<Item = Name>>(names: I) -> Self {
+        let mut set = Self::default();
+        for name in names {
+            match name.index() {
+                index @ ..64 => set.first |= 1 << index,
+                _ => set.others.push(name),
+            }
+        }
+        set
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sets_hold_their_names() {
+        let others: Vec<_> = (0..80)
+            .map(|index| Name::new(&format!("a name of sets {index}")))
+            .collect();
+        let known = [Name::SOIL, Name::STRAW_HAT];
+        let every_other = others.iter().copied().step_by(2);
+        let set: Names = known.into_iter().chain(every_other).collect();
+        assert!(known.into_iter().all(|name| set.contains(name)));
+        assert!(!set.contains(Name::NONE) && !set.contains(Name::GRASSLAND));
+        for (index, name) in others.into_iter().enumerate() {
+            assert_eq!(set.contains(name), index % 2 == 0);
+        }
+        assert!(!set.is_empty() && Names::default().is_empty());
+    }
 
     #[test]
     fn names_keep_their_text_and_number() {

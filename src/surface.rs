@@ -6,7 +6,7 @@ use crate::{
     drone::Drone,
     farm::{Error, Math, Result, Unlocks},
     mining::Relief,
-    name::Name,
+    name::{Name, Names},
     numeric::{Duration, ceil, floor, operation_duration, trunc},
     stock::Stock,
     streams::{self, WorldRandoms},
@@ -141,13 +141,112 @@ struct EntitySlot {
 }
 #[derive(Clone, Debug)]
 pub struct Cell {
-    pub position: Position,
-    pub depth: i32,
-    pub ground: Name,
-    pub hardness: i32,
     pub water: f64,
-    pub cactus_number: i32,
+    /// Changed only by `occupy`, which keeps what is known of it in step.
     pub entity: Option<EntityId>,
+    pub depth: i32,
+    pub hardness: i32,
+    pub ground: Name,
+    /// The entity's definition, or `NOTHING` without one or for a field.
+    definition: u16,
+    crop: Crop,
+    pub cactus_number: i8,
+}
+/// What most requests need to know of a cell's entity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Crop {
+    /// Its growth depends on water. It cannot be harvested yet.
+    Growing,
+    Ripe,
+    /// It cannot be harvested, or there is none.
+    Unripe,
+    /// Only the entity can tell.
+    Other,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Occupant {
+    entity: Option<EntityId>,
+    definition: u16,
+    crop: Crop,
+}
+impl Occupant {
+    const NOTHING: u16 = u16::MAX;
+    const NONE: Self = Self {
+        entity: None,
+        definition: Self::NOTHING,
+        crop: Crop::Unripe,
+    };
+    fn new(id: EntityId, definition: u16, crop: Crop) -> Self {
+        Self {
+            entity: Some(id),
+            definition,
+            crop,
+        }
+    }
+    fn field(id: EntityId) -> Self {
+        Self::new(id, Self::NOTHING, Crop::Other)
+    }
+}
+impl Cell {
+    #[inline]
+    fn occupy(&mut self, occupant: Occupant) {
+        self.entity = occupant.entity;
+        self.definition = occupant.definition;
+        self.crop = occupant.crop;
+    }
+    fn occupant(&self) -> Occupant {
+        Occupant {
+            entity: self.entity,
+            definition: self.definition,
+            crop: self.crop,
+        }
+    }
+    /// Leaves the cell without an entity.
+    #[inline]
+    fn vacate(&mut self) -> Option<EntityId> {
+        let entity = self.entity;
+        self.occupy(Occupant::NONE);
+        entity
+    }
+}
+/// What planting and harvesting need of an entity's definition.
+#[derive(Clone, Debug)]
+struct Plan {
+    class: EntityClass,
+    random_rotation: bool,
+    can_have_companion: bool,
+    can_be_planted: bool,
+    can_be_overplanted: bool,
+    /// Draws of a goo mesh are below this.
+    goo: i32,
+    deviation: f32,
+    mean: f32,
+    /// Where it can be planted: on these grounds, or on `all` but these.
+    grounds: Names,
+    all: bool,
+    /// The rest depends on the unlocks.
+    unlocked: bool,
+    yield_level: i32,
+    price: Vec<(usize, f64)>,
+}
+impl Plan {
+    fn new(definition: &EntityDef) -> Self {
+        Self {
+            class: definition.class,
+            random_rotation: definition.random_rotation,
+            can_have_companion: definition.can_have_companion,
+            can_be_planted: definition.can_be_planted,
+            can_be_overplanted: definition.can_be_overplanted,
+            goo: i32::try_from(definition.goo_mesh_count).unwrap_or(0) - 1,
+            deviation: definition.grow_time_deviation,
+            mean: definition.grow_time_mean,
+            grounds: definition.placeable_on.iter().copied().collect(),
+            all: definition.placeable_on.first() == Some(&Name::ALL),
+            unlocked: false,
+            yield_level: 0,
+            price: vec![],
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub enum Event {
@@ -337,6 +436,13 @@ pub struct World {
     pub(crate) grassland: Option<Arc<crate::assets::GroundDef>>,
     /// The unlock id of each entity definition's yield upgrade, by entity id.
     yield_unlocks: Box<[Option<usize>]>,
+    /// Each entity definition's, as of this many changes of the unlocks.
+    plans: Vec<Plan>,
+    planned: Option<u64>,
+    /// Grounds that are treasure maps.
+    maps: Names,
+    /// Hats that let a drone move anywhere.
+    free_hats: Names,
     /// Whether trees can be swapped, which does not always tell their
     /// neighbors.
     movable_trees: bool,
@@ -1021,9 +1127,14 @@ impl World {
     /// Whether something can be harvested at a cell.
     #[inline]
     pub(crate) fn ripe(&self, position: Position) -> bool {
-        self.at(position)
-            .entity
-            .is_some_and(|id| self.harvestable(id))
+        let cell = self.at(position);
+        let ripe = match cell.crop {
+            Crop::Ripe => true,
+            Crop::Growing | Crop::Unripe => false,
+            Crop::Other => cell.entity.is_some_and(|id| self.harvestable(id)),
+        };
+        debug_assert_eq!(ripe, cell.entity.is_some_and(|id| self.harvestable(id)));
+        ripe
     }
     pub(crate) fn ground_value(&self, position: Position) -> Value {
         let cell = self.at(position);
@@ -1068,7 +1179,7 @@ impl World {
         if self.planting_disabled {
             return Err(Error("error_plant_not_allowed".into()));
         }
-        let definition = self.def(def_id);
+        let definition = &self.plans[def_id as usize];
         let occupied = definition.class == EntityClass::Bamboo
             && self.drones.iter().flatten().any(|drone| {
                 drone.id != drone_id && drone.position == position && drone.flight_height == 0
@@ -1084,9 +1195,22 @@ impl World {
     }
     pub(crate) fn step(&mut self, drone_id: usize, direction: Direction) -> Result<(bool, f64)> {
         let position = self.over(drone_id)?;
-        let snake = self.drones[drone_id]
-            .as_ref()
-            .is_some_and(|drone| drone.hat == Name::DINOSAUR_HAT);
+        let hat = self.drones[drone_id].as_ref().unwrap().hat;
+        if !self.obstructed && self.free_hats.contains(hat) {
+            // Nothing is in the way or has to know, except maps.
+            let target = self.size.wrap(position.offset(direction));
+            self.ensure_surface_ground(position)?;
+            self.ensure_surface_ground(target)?;
+            let next = self.at(target);
+            if !self.maps.contains(next.ground) && !self.maps.contains(self.at(position).ground) {
+                let depth = next.depth;
+                let drone = self.drones[drone_id].as_mut().unwrap();
+                drone.position = target;
+                drone.depth = depth;
+                return Ok((true, self.action_ops));
+            }
+        }
+        let snake = hat == Name::DINOSAUR_HAT;
         if snake && !self.fields.is_empty() {
             self.settle_fields()?;
         }
@@ -1101,11 +1225,9 @@ impl World {
         let target = self.size.wrap(position.offset(direction));
         self.ensure_surface_ground(position)?;
         self.ensure_surface_ground(target)?;
-        let has_map = [position, target].into_iter().any(|p| {
-            self.catalogue
-                .ground(self.at(p).ground)
-                .is_some_and(|ground| ground.is_treasure_map)
-        });
+        let has_map = [position, target]
+            .into_iter()
+            .any(|p| self.maps.contains(self.at(p).ground));
         if has_map {
             self.settle_fields()?;
             let mining_ops = self.mining_on_move(drone_id, position, target)?;
@@ -1295,7 +1417,7 @@ impl World {
     }
     fn plant(&mut self, position: Position, def_id: u16) -> Result<bool> {
         if let Some(id) = self.entity_type(position)
-            && !self.def(id).can_be_overplanted
+            && !self.plans[id as usize].can_be_overplanted
         {
             return Ok(false);
         }
@@ -1303,21 +1425,16 @@ impl World {
             self.settle_fields()?;
         }
         self.ensure_surface_ground(position)?;
-        let definition = &self.catalogue.entity_defs[def_id as usize];
-        if definition.placeable_on.is_empty() {
+        self.renew_plans();
+        let plan = &self.plans[def_id as usize];
+        // The game's list may begin with "all" and then has exceptions.
+        if plan.all == plan.grounds.contains(self.at(position).ground) {
             return Ok(false);
         }
-        let all = definition.placeable_on[0] == Name::ALL;
-        let has = definition.placeable_on.contains(&self.at(position).ground);
-        if all == has {
-            return Ok(false);
+        if !plan.unlocked {
+            self.assert_unlocked(&self.def(def_id).name)?;
         }
-        self.assert_unlocked(&definition.name)?;
-        let multiplier = planting_multiplier(self.yield_level(definition));
-        if !self
-            .stock
-            .remove_scaled(&definition.cost.amounts, multiplier)
-        {
+        if !self.stock.pay(&self.plans[def_id as usize].price) {
             return Ok(false);
         }
         self.set_entity_by_id(position, def_id)?;
@@ -1353,6 +1470,9 @@ impl World {
         let drone = self.drones[drone_id]
             .as_ref()
             .ok_or_else(|| Error("invalid_drone".into()))?;
+        if !self.obstructed && self.free_hats.contains(drone.hat) {
+            return Ok(true);
+        }
         let unwrapped = drone.position.offset(direction);
         let target = self.size.wrap(unwrapped);
         let hat = self
@@ -1440,9 +1560,8 @@ impl World {
         if !self.size.contains(target) || self.at(position).depth != self.at(target).depth {
             return Ok(false);
         }
-        let left = self.at(position).entity;
-        let right = self.at(target).entity;
-        for id in [left, right].into_iter().flatten() {
+        let (left, right) = (self.at(position).occupant(), self.at(target).occupant());
+        for id in [left.entity, right.entity].into_iter().flatten() {
             if !self.entity_def(self.entity(id).unwrap()).can_be_swapped {
                 return Ok(false);
             }
@@ -1450,8 +1569,8 @@ impl World {
         let number = self.at(position).cactus_number;
         self.at_mut(position).cactus_number = self.at(target).cactus_number;
         self.at_mut(target).cactus_number = number;
-        self.at_mut(target).entity = left;
-        if let Some(id) = left {
+        self.at_mut(target).occupy(left);
+        if let Some(id) = left.entity {
             let depth = self.at(target).depth;
             let entity = self.entity_mut(id).unwrap();
             entity.position = target;
@@ -1461,8 +1580,8 @@ impl World {
             #[cfg(feature = "ordinary-farm")]
             self.check_reverse_cactus_order(id);
         }
-        self.at_mut(position).entity = right;
-        if let Some(id) = right {
+        self.at_mut(position).occupy(right);
+        if let Some(id) = right.entity {
             let depth = self.at(position).depth;
             let entity = self.entity_mut(id).unwrap();
             entity.position = position;
@@ -2198,8 +2317,41 @@ impl World {
             pending_timers: 0,
         });
         self.obstructed |= kind.obstructs();
-        self.at_mut(position).entity = Some(id);
+        let crop = if growable {
+            Crop::Growing
+        } else {
+            Self::grown_crop(&kind)
+        };
+        self.at_mut(position)
+            .occupy(Occupant::new(id, def_id, crop));
         id
+    }
+    /// What a cell says of an entity that does not grow, or no more.
+    fn grown_crop(kind: &Kind) -> Crop {
+        match kind {
+            Kind::DeadPumpkin | Kind::Apple { .. } => Crop::Unripe,
+            Kind::Treasure { .. } => Crop::Other,
+            _ => Crop::Ripe,
+        }
+    }
+    /// Tells the cell of an entity whether the entity grows, after that
+    /// changed.
+    pub(crate) fn growth_changed(&mut self, id: EntityId) {
+        let Some(entity) = self.entity(id) else {
+            return;
+        };
+        let crop = if entity.growth.as_ref().is_some_and(|growth| !growth.grown) {
+            Crop::Growing
+        } else {
+            Self::grown_crop(&entity.kind)
+        };
+        let index = self.size.index(entity.position);
+        // What has left its cell may still end growing.
+        if let Some(cell) = self.cells.get_mut(index)
+            && cell.entity == Some(id)
+        {
+            cell.crop = crop;
+        }
     }
     /// An entity `allocate_entity` just returned: it is live in its slot.
     #[inline]
@@ -2216,17 +2368,15 @@ impl World {
         if let Some(id) = self.at(position).entity {
             self.free_at(id, position)?;
         }
-        let (class, random_rotation, goo_mesh_count, can_have_companion, dev, mean) = {
-            let definition = &self.catalogue.entity_defs[def_id as usize];
-            (
-                definition.class,
-                definition.random_rotation,
-                definition.goo_mesh_count,
-                definition.can_have_companion,
-                definition.grow_time_deviation,
-                definition.grow_time_mean,
-            )
-        };
+        let &Plan {
+            class,
+            random_rotation,
+            can_have_companion,
+            goo: maximum,
+            deviation: dev,
+            mean,
+            ..
+        } = &self.plans[def_id as usize];
         let (kind, growable) = match class {
             EntityClass::Entity => (Kind::Generic, false),
             EntityClass::Growable => (Kind::Generic, true),
@@ -2315,9 +2465,6 @@ impl World {
         };
         self.allocated_mut(id).orientation = orientation;
         if growable {
-            let maximum = i32::try_from(goo_mesh_count)
-                .map_err(stream_error)?
-                .wrapping_sub(1);
             let goo = self.random.various.below(maximum).map_err(stream_error)?;
             self.allocated_mut(id).growth.as_mut().unwrap().goo_index = goo;
             if can_have_companion {
@@ -2365,9 +2512,9 @@ impl World {
             EntityClass::Cactus => {
                 if self.at(position).cactus_number == -1 {
                     self.at_mut(position).cactus_number =
-                        self.random.cactus.below(10).map_err(stream_error)?;
+                        self.random.cactus.below(10).map_err(stream_error)? as i8;
                 }
-                let number = self.at(position).cactus_number;
+                let number = i32::from(self.at(position).cactus_number);
                 let planted = self.clock.now;
                 if let Some(entity) = self.entity_mut(id) {
                     entity.kind = Kind::Cactus {
@@ -2453,7 +2600,7 @@ impl World {
             return Ok(());
         };
         if self.size.contains(entity.position) && self.at(entity.position).entity == Some(id) {
-            self.at_mut(entity.position).entity = None;
+            self.at_mut(entity.position).vacate();
         }
         self.free_entities.push(id.slot());
         if let Some(growth) = entity.growth.as_mut() {
@@ -2536,7 +2683,7 @@ impl World {
         Ok(())
     }
     fn has_companion(&self, entity: &Entity, definition: &EntityDef) -> bool {
-        definition.can_have_companion
+        self.plans[definition.id].can_have_companion
             && entity
                 .companion
                 .is_some_and(|(comp_id, position)| self.entity_type(position) == Some(comp_id))
@@ -2919,16 +3066,14 @@ impl World {
     /// `set_entity_by_id(position, self.ids.grass)`.
     fn plant_grass_empty(&mut self, cell_idx: usize, position: Position) -> Result<()> {
         let grass_id = self.ids.grass;
-        let (random_rotation, goo_mesh_count, can_have_companion, dev, mean) = {
-            let def = &self.catalogue.entity_defs[grass_id as usize];
-            (
-                def.random_rotation,
-                def.goo_mesh_count,
-                def.can_have_companion,
-                def.grow_time_deviation,
-                def.grow_time_mean,
-            )
-        };
+        let &Plan {
+            random_rotation,
+            can_have_companion,
+            goo: maximum,
+            deviation: dev,
+            mean,
+            ..
+        } = &self.plans[grass_id as usize];
         let slot = if let Some(slot) = self.free_entities.pop() {
             self.entities[slot].generation = self.entities[slot].generation.wrapping_add(1);
             slot
@@ -2945,9 +3090,6 @@ impl World {
         } else {
             Direction::South
         };
-        let maximum = i32::try_from(goo_mesh_count)
-            .map_err(stream_error)?
-            .wrapping_sub(1);
         let goo_index = self.random.various.below(maximum).map_err(stream_error)?;
         let companion = if can_have_companion {
             Some(self.draw_companion(position, grass_id)?)
@@ -2973,7 +3115,7 @@ impl World {
             removed: false,
             pending_timers: u32::from(!immediate),
         });
-        self.cells[cell_idx].entity = Some(id);
+        self.cells[cell_idx].occupy(Occupant::new(id, grass_id, Crop::Growing));
         if immediate {
             self.fully_grown(id)?;
         }
@@ -2981,25 +3123,20 @@ impl World {
     }
     fn remove_maze(&mut self, corner: Position, size: i32) -> Result<()> {
         let grass_id = self.ids.grass;
-        let (random_rotation, goo_mesh_count, can_have_companion, dev, mean, grass_class) = {
-            let def = &self.catalogue.entity_defs[grass_id as usize];
-            (
-                def.random_rotation,
-                def.goo_mesh_count,
-                def.can_have_companion,
-                def.grow_time_deviation,
-                def.grow_time_mean,
-                def.class,
-            )
-        };
+        let &Plan {
+            class: grass_class,
+            random_rotation,
+            can_have_companion,
+            goo: maximum,
+            deviation: dev,
+            mean,
+            ..
+        } = &self.plans[grass_id as usize];
         let can_fast_grass = grass_class == EntityClass::Growable
             && !self.underground.generation.enabled
             && self.underground.chunk(0).is_some()
             && self.grassland.is_some();
         let grass_max_h = self.grassland.as_ref().map(|g| g.max_hardness);
-        let maximum = i32::try_from(goo_mesh_count)
-            .map_err(stream_error)?
-            .wrapping_sub(1);
         let w = self.size.width;
         for x in 0..size {
             let px = x + corner.x;
@@ -3073,14 +3210,14 @@ impl World {
                             removed: false,
                             pending_timers: u32::from(!immediate),
                         });
-                        self.cells[cell_idx].entity = Some(new_id);
+                        self.cells[cell_idx].occupy(Occupant::new(new_id, grass_id, Crop::Growing));
                         if immediate {
                             self.fully_grown(new_id)?;
                         }
                         continue;
                     }
                     let slot_val = self.entities[id.slot()].value.take().unwrap();
-                    self.cells[cell_idx].entity = None;
+                    self.cells[cell_idx].vacate();
                     self.free_entities.push(id.slot());
                     let has_live_reposition = matches!(
                         slot_val.kind,
@@ -3421,7 +3558,7 @@ impl World {
                     }
                 };
                 if can_fast_place {
-                    let old_slot = if let Some(old_id) = self.cells[cell_idx].entity.take() {
+                    let old_slot = if let Some(old_id) = self.cells[cell_idx].vacate() {
                         let mut old = self.entities[old_id.slot()].value.take().unwrap();
                         if let Some(growth) = old.growth.as_mut() {
                             growth.stop(&mut self.clock);
@@ -3459,9 +3596,11 @@ impl World {
                         }
                     };
                     self.obstructed = true;
+                    let def_id = if is_treasure { treasure_id } else { hedge_id };
+                    let occupant = Occupant::new(id, def_id, Self::grown_crop(&kind));
                     self.entities[old_slot].value = Some(Entity {
                         id,
-                        def_id: if is_treasure { treasure_id } else { hedge_id },
+                        def_id,
                         position,
                         depth,
                         orientation: Direction::South,
@@ -3471,7 +3610,7 @@ impl World {
                         removed: false,
                         pending_timers: 0,
                     });
-                    self.cells[cell_idx].entity = Some(id);
+                    self.cells[cell_idx].occupy(occupant);
                 } else {
                     let entity = self.set_entity_by_id(
                         position,
@@ -3888,7 +4027,7 @@ impl World {
                     let mut count = 0;
                     let mut empty = None;
                     let mut two = false;
-                    for cell in &self.cells {
+                    for (index, cell) in self.cells.iter().enumerate() {
                         if cell
                             .entity
                             .and_then(|id| self.entity(id))
@@ -3900,7 +4039,7 @@ impl World {
                                 two = true;
                                 break;
                             }
-                            empty = Some(cell.position);
+                            empty = Some(self.size.position(index));
                         }
                     }
                     if !two
@@ -3974,7 +4113,20 @@ impl World {
             .iter()
             .map(|d| catalogue.unlocks.get(&d.yield_upgrade).map(|u| u.id))
             .collect();
+        let maps = catalogue
+            .grounds
+            .values()
+            .filter(|ground| ground.is_treasure_map)
+            .map(|ground| ground.key)
+            .collect();
+        let free_hats = catalogue
+            .hats
+            .values()
+            .filter(|hat| !hat.prevent_wrapping && hat.key != Name::DINOSAUR_HAT)
+            .map(|hat| hat.key)
+            .collect();
         let movable_trees = catalogue.entity_defs[usize::from(ids.tree)].can_be_swapped;
+        let plans = catalogue.entity_defs.iter().map(|d| Plan::new(d)).collect();
         let mut world = Self {
             #[cfg(feature = "ordinary-farm")]
             controller_events: Default::default(),
@@ -4051,6 +4203,10 @@ impl World {
             ids,
             grassland,
             yield_unlocks,
+            plans,
+            planned: None,
+            maps,
+            free_hats,
             movable_trees,
         };
         world.underground.generation = crate::underground::generate::Generation {
@@ -4158,7 +4314,8 @@ impl World {
     /// `set_cell_depth`.
     fn count_non_zero_depths(&mut self) {
         self.non_zero_depth_cells = self.cells.iter().filter(|cell| cell.depth != 0).count();
-        let depths = self.cells.iter().map(|cell| (cell.position, cell.depth));
+        let cells = self.cells.iter().enumerate();
+        let depths = cells.map(|(index, cell)| (self.size.position(index), cell.depth));
         self.relief = Relief::new(self.size, depths);
         self.underground.settled.clear();
         self.underground.settled.resize(self.cells.len(), None);
@@ -4205,6 +4362,29 @@ impl World {
     fn yield_level(&self, definition: &crate::assets::EntityDef) -> i32 {
         let id = self.yield_unlocks.get(definition.id).copied().flatten();
         self.unlock_level(id, &definition.yield_upgrade)
+    }
+    /// Brings the plans up to date with the unlocks.
+    #[inline]
+    fn renew_plans(&mut self) {
+        if self.planned != Some(self.unlocks.generation) {
+            self.make_plans();
+        }
+    }
+    #[cold]
+    fn make_plans(&mut self) {
+        self.planned = Some(self.unlocks.generation);
+        let mut plans = std::mem::take(&mut self.plans);
+        for (plan, definition) in plans.iter_mut().zip(&self.catalogue.entity_defs) {
+            plan.unlocked = self.unlocks.is_unlocked(&definition.name, &self.catalogue);
+            plan.yield_level = self.yield_level(definition);
+            let multiplier = planting_multiplier(plan.yield_level);
+            let amounts = definition.cost.amounts.iter().enumerate();
+            plan.price = amounts
+                .filter(|(_, amount)| **amount != 0.0)
+                .map(|(item, amount)| (item, amount * multiplier))
+                .collect();
+        }
+        self.plans = plans;
     }
     pub fn max_speed(&self) -> Result<f64> {
         let power_id = self
@@ -4517,13 +4697,14 @@ impl World {
                     0.0
                 };
                 self.cells.push(Cell {
-                    position: p,
-                    depth: 0,
-                    ground: Name::DIRT,
-                    hardness: dirt.max_hardness,
                     water,
-                    cactus_number: -1,
                     entity: None,
+                    depth: 0,
+                    hardness: dirt.max_hardness,
+                    ground: Name::DIRT,
+                    definition: Occupant::NOTHING,
+                    crop: Crop::Unripe,
+                    cactus_number: -1,
                 });
             }
         }
@@ -4550,7 +4731,7 @@ impl World {
                 .first()
                 .is_none_or(|depth| *depth == 0);
         for index in 0..self.cells.len() {
-            let p = self.cells[index].position;
+            let p = self.size.position(index);
             self.initialize_mining_column(p, starting_chunk)?;
             if spawn_grass {
                 self.set_entity_by_id(p, self.ids.grass)?;
@@ -4609,17 +4790,20 @@ impl World {
     }
     /// A cell loses a hundredth of its water.
     fn dry(&mut self, index: usize) -> Result<()> {
-        let Cell {
-            position, water, ..
-        } = self.cells[index];
+        let water = self.cells[index].water;
         if water != 0.0 {
-            self.set_water(position, water * 0.99)?;
+            self.set_cell_water(index, water * 0.99)?;
         }
         Ok(())
     }
-    #[allow(clippy::manual_clamp)] // Keep the native comparison and IEEE value boundaries explicit.
     pub fn set_water(&mut self, position: Position, volume: f64) -> Result<()> {
-        let old = self.at(position).water;
+        self.set_cell_water(self.size.index(position), volume)
+    }
+    #[inline]
+    #[allow(clippy::manual_clamp)] // Keep the native comparison and IEEE value boundaries explicit.
+    fn set_cell_water(&mut self, index: usize, volume: f64) -> Result<()> {
+        let cell = &mut self.cells[index];
+        let old = cell.water;
         let volume = if volume < 0.0 {
             0.0
         } else if volume > 1.0 {
@@ -4627,6 +4811,9 @@ impl World {
         } else {
             volume
         };
+        cell.water = volume;
+        // Nothing else depends on water.
+        let grows = cell.entity.filter(|_| cell.crop == Crop::Growing);
         if (old != 0.0) != (volume != 0.0) {
             if volume != 0.0 {
                 self.wet_cells += 1;
@@ -4634,9 +4821,8 @@ impl World {
                 self.wet_cells -= 1;
             }
         }
-        self.at_mut(position).water = volume;
         if old != volume
-            && let Some(id) = self.at(position).entity
+            && let Some(id) = grows
         {
             self.update_entity(id)?;
         }
@@ -4655,11 +4841,9 @@ impl World {
         let mut factor = 1.0 / (1.0 + self.at(entity.position).water * 4.0);
         if matches!(entity.kind, Kind::Tree) {
             let mut neighbors_factor = 1.0;
-            let tree_id = self.ids.tree;
-            for neighbor in self.neighbors(entity.position).into_iter().flatten() {
-                if !Self::is_field(neighbor)
-                    && self.entity(neighbor).is_some_and(|e| e.def_id == tree_id)
-                {
+            for direction in Direction::ALL {
+                let position = entity.position.offset(direction);
+                if self.size.contains(position) && self.at(position).definition == self.ids.tree {
                     neighbors_factor *= 2.0;
                 }
             }
@@ -4667,9 +4851,21 @@ impl World {
         }
         Ok(factor)
     }
+    /// Brings the growth beside a cell up to date when a tree came or went.
     pub(crate) fn update_neighbors(&mut self, position: Position) -> Result<()> {
-        for id in self.neighbors(position).into_iter().flatten() {
-            self.update_entity(id)?;
+        for direction in Direction::ALL {
+            let position = position.offset(direction);
+            if !self.size.contains(position) {
+                continue;
+            }
+            let cell = self.at(position);
+            // Only trees mind.
+            if cell.crop == Crop::Growing
+                && self.plans[usize::from(cell.definition)].class == EntityClass::Tree
+                && let Some(id) = cell.entity
+            {
+                self.update_entity(id)?;
+            }
         }
         Ok(())
     }
@@ -4692,14 +4888,12 @@ impl World {
             // Only water changes the growth of grass.
             return Ok(());
         }
-        let Some(entity) = self.entity(id) else {
+        let growth = self.entity(id).and_then(|entity| entity.growth.as_ref());
+        let Some(growth) = growth.filter(|growth| !growth.grown) else {
             return Ok(());
         };
-        if entity.growth.is_none() {
-            return Ok(());
-        }
         let factor = self.factor(id)?;
-        if entity.growth.as_ref().unwrap().previous_factor != factor {
+        if growth.previous_factor != factor {
             self.reschedule(id, factor)?;
         }
         Ok(())
@@ -4708,7 +4902,7 @@ impl World {
         let Some(entity) = self.entity(id) else {
             return Ok(());
         };
-        let mean = self.def(entity.def_id).grow_time_mean;
+        let mean = self.plans[usize::from(entity.def_id)].mean;
         let mut growth = self.entity_mut(id).unwrap().growth.take().unwrap();
         let was_grown = growth.grown;
         let immediate = growth.schedule(mean, factor, &mut self.clock, Event::Grow(id));
@@ -4730,6 +4924,7 @@ impl World {
         }
         let kind = entity.kind;
         let position = entity.position;
+        self.growth_changed(id);
         match kind {
             Kind::Pumpkin { .. } => {
                 if self.random.pumpkin.next_double().map_err(stream_error)? <= 0.2 {

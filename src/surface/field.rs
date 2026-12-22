@@ -103,9 +103,10 @@ impl World {
     /// The definition of whatever grows or stands at a cell.
     #[inline]
     pub(crate) fn entity_type(&self, position: Position) -> Option<u16> {
-        let id = self.at(position).entity?;
+        let cell = self.at(position);
+        let id = cell.entity?;
         Some(match self.field(id) {
-            None => self.entity(id)?.def_id,
+            None => cell.definition,
             Some(field) if field.state == State::Grass => self.ids.grass,
             Some(field) if field.treasure == position => self.ids.treasure,
             Some(_) => self.ids.hedge,
@@ -141,7 +142,7 @@ impl World {
     /// Takes the grass at a cell out of its field.
     pub(super) fn leave_field(&mut self, id: EntityId, position: Position) {
         let index = self.size.index(position);
-        self.cells[index].entity = None;
+        self.cells[index].vacate();
         let field = &mut self.fields.all[id.slot() - FIELDS];
         debug_assert_eq!(field.state, State::Grass);
         field.left.push(index);
@@ -319,7 +320,7 @@ impl World {
             for position in 0..self.fields.all[index].left.len() {
                 let cell = self.fields.all[index].left[position];
                 self.empty_cell(cell);
-                self.cells[cell].entity = Some(field_id(index));
+                self.cells[cell].occupy(Occupant::field(field_id(index)));
             }
             self.clock.release(index as u32);
             index
@@ -337,7 +338,7 @@ impl World {
             for position in square.positions() {
                 let cell = self.size.index(position);
                 self.empty_cell(cell);
-                self.cells[cell].entity = Some(field_id(index));
+                self.cells[cell].occupy(Occupant::field(field_id(index)));
             }
             index
         };
@@ -374,7 +375,7 @@ impl World {
             })
     }
     fn empty_cell(&mut self, index: usize) {
-        if let Some(id) = self.cells[index].entity.take()
+        if let Some(id) = self.cells[index].vacate()
             && let Some(mut entity) = self.entities[id.slot()].value.take()
         {
             if let Some(growth) = entity.growth.as_mut() {

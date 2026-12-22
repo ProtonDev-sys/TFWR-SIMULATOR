@@ -470,6 +470,12 @@ impl Size {
     pub fn index(self, position: Position) -> usize {
         (position.y * self.width + position.x) as usize
     }
+    /// The position with this index.
+    #[inline]
+    pub fn position(self, index: usize) -> Position {
+        let index = index as i32;
+        Position::new(index % self.width, index / self.width)
+    }
     pub fn wrap(self, position: Position) -> Position {
         Position::new(
             wrap_axis(position.x, self.width),
