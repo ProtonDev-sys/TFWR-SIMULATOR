@@ -1,4 +1,5 @@
-//! Stress benchmarks with exact-result checks. From the repository root:
+//! Stress benchmarks with exact-result checks. From the repository root, after
+//! `cargo build --release`:
 //!
 //!   cargo run --release --example bench                     time the stress suite, check results
 //!   cargo run --release --example bench -- --record         record the expected results
@@ -142,10 +143,10 @@ fn best(case: &Case, exe: &Path, jobs: u32, reps: u32, extra: &[String]) -> Resu
 
 fn main() -> Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let mut exe = root.join("target/release/tfwr-sim");
-    if cfg!(windows) {
-        exe.set_extension("exe");
-    }
+    // Examples are built into a directory next to the program.
+    let mut exe = env::current_exe()?;
+    exe.pop();
+    exe.set_file_name(format!("tfwr-sim{}", env::consts::EXE_SUFFIX));
     let (mut baseline, mut record, mut reps, mut jobs) = (None, false, 3, 1);
     let (mut routes, mut extra, mut only_routes) = (vec![], vec![], false);
     let mut args = env::args().skip(1);
@@ -168,6 +169,9 @@ fn main() -> Result<()> {
     }
     if !routes.is_empty() && baseline.is_none() {
         return Err("--route results are compared with --baseline, so pass one".into());
+    }
+    if !exe.is_file() {
+        return Err(format!("{} is missing. Run cargo build --release.", exe.display()).into());
     }
     let mut cases = if only_routes { vec![] } else { suite(&root)? };
     cases.extend(routes);
