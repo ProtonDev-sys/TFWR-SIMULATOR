@@ -64,14 +64,65 @@ impl<T: Copy + Default> Queue<T> {
     }
 }
 
+/// Where cave-ins may start around a column that was dug, in the game's order:
+/// the four neighbors, the diagonal ones, and most of what is two steps away.
+const STARTS: [(i32, i32); 22] = [
+    (0, 1),
+    (1, 0),
+    (0, -1),
+    (-1, 0),
+    (1, 1),
+    (1, -1),
+    (-1, -1),
+    (-1, 1),
+    (-1, -2),
+    (0, -2),
+    (1, -2),
+    (2, -2),
+    (2, -1),
+    (2, 0),
+    (2, 1),
+    (1, 2),
+    (0, 2),
+    (-1, 2),
+    (-2, 2),
+    (-2, 1),
+    (-2, 0),
+    (-2, -1),
+];
+/// The bit of each column of the square around one in the order of `STARTS`,
+/// and the columns that have one.
+const PLACES: [u32; 25] = {
+    let mut places = [0; 25];
+    let mut bit = 0;
+    while bit < STARTS.len() {
+        let (x, y) = STARTS[bit];
+        places[((y + 2) * 5 + x + 2) as usize] = 1 << bit;
+        bit += 1;
+    }
+    places
+};
+const STARTING: u32 = {
+    let mut columns = 0;
+    let mut column = 0;
+    while column < PLACES.len() {
+        if PLACES[column] != 0 {
+            columns |= 1 << column;
+        }
+        column += 1;
+    }
+    columns
+};
+
 /// The depth of every column, with a border around the farm: what is up to
 /// two steps away can be read without looking for the edge.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Relief {
     row: i32,
     depths: Vec<i32>,
-    /// Not zero where a column may cave in: its blocks, its depth or the
-    /// depth of a column next to it changed since it was last found to stand.
+    /// Not zero where a column may cave in. The others are known to stand:
+    /// no column beside them is deeper than they are, or than `firm` says.
+    /// There are some more at the end, so that eight can always be read.
     loose: Vec<u8>,
     /// Beside what depth a column's blocks were found to stand. They stand
     /// beside any lesser depth too. What is outside the farm always stands.
@@ -86,7 +137,7 @@ impl Relief {
         let mut relief = Self {
             row,
             depths: vec![Self::OUTSIDE; cells],
-            loose: vec![1; cells],
+            loose: vec![0; cells + 8],
             firm: vec![i32::MAX; cells],
         };
         for (position, depth) in depths {
@@ -105,9 +156,17 @@ impl Relief {
     #[inline]
     pub(crate) fn set(&mut self, p: Position, depth: i32) {
         let index = self.index(p) as usize;
+        // What is left of a column that was dug stands if it did before.
+        self.loose[index] |= u8::from(depth < self.depths[index]);
         self.depths[index] = depth;
-        for row in [index - self.row as usize, index, index + self.row as usize] {
-            self.loose[row - 1..row + 2].copy_from_slice(&[1; 3]);
+        let row = self.row as usize;
+        for start in [index - row - 1, index - 1, index + row - 1] {
+            let depths: &[i32; 3] = self.depths[start..].first_chunk().expect("3 columns");
+            let firm: &[i32; 3] = self.firm[start..].first_chunk().expect("3 columns");
+            let loose: &mut [u8; 3] = self.loose[start..].first_chunk_mut().expect("3 columns");
+            for x in 0..3 {
+                loose[x] |= u8::from(depth > depths[x].max(firm[x]));
+            }
         }
     }
     /// Blocks of a column are not what they were.
@@ -117,10 +176,10 @@ impl Relief {
         self.firm[index] = i32::MIN;
     }
     fn disturb_all(&mut self) {
-        self.loose.fill(1);
-        for (firm, depth) in self.firm.iter_mut().zip(&self.depths) {
+        let columns = self.firm.iter_mut().zip(&mut self.loose);
+        for ((firm, loose), depth) in columns.zip(&self.depths) {
             if *depth != Self::OUTSIDE {
-                *firm = i32::MIN;
+                (*firm, *loose) = (i32::MIN, 1);
             }
         }
     }
@@ -142,50 +201,37 @@ impl Relief {
         }
         most
     }
-    /// Whether the eight columns around one on the farm are known to stand
-    /// beside what is next to them now.
+    /// Whether a column that is `deepest_beside` this is known to stand.
     #[inline]
-    fn stands_around(&self, index: i32, eight: bool) -> bool {
-        let line = |up: i32| -> &[i32; 5] {
-            let start = (index + up * self.row - 2) as usize;
-            self.depths[start..].first_chunk().expect("5 columns")
+    fn stands_beside(&self, index: i32, deepest: i32) -> bool {
+        deepest <= self.depths[index as usize].max(self.firm[index as usize])
+    }
+    /// Which columns around one on the farm may cave in, a bit for each in the
+    /// order of `STARTS`.
+    #[inline]
+    fn loose_around(&self, index: i32) -> u32 {
+        // Moves the lowest bits of five bytes together, 32 bits up.
+        const TOGETHER: u64 = 1 << 32 | 1 << 25 | 1 << 18 | 1 << 11 | 1 << 4;
+        let line = |up: i32| {
+            let start = (index + (up - 2) * self.row - 2) as usize;
+            let bytes: &[u8; 8] = self.loose[start..].first_chunk().expect("8 columns");
+            let five = u64::from_le_bytes(*bytes) & 0x01_0101_0101;
+            ((five.wrapping_mul(TOGETHER) >> 32) as u32 & 0b11111) << (5 * up)
         };
-        let lines = [line(-2), line(-1), line(0), line(1), line(2)];
-        let mut falls = false;
-        for up in 0..3 {
-            let (below, own, above) = (lines[up], lines[up + 1], lines[up + 2]);
-            let start = (index + (up as i32 - 1) * self.row - 1) as usize;
-            let firm: &[i32; 3] = self.firm[start..].first_chunk().expect("3 columns");
-            for x in 0..3 {
-                let mut most = below[x + 1].max(above[x + 1]).max(own[x]).max(own[x + 2]);
-                if eight {
-                    let corners = below[x].max(below[x + 2]).max(above[x]).max(above[x + 2]);
-                    most = most.max(corners);
-                }
-                let known = own[x + 1].max(firm[x]);
-                falls |= (most.max(0) > known) & ((up, x) != (1, 1));
-            }
+        let square = line(0) | line(1) | line(2) | line(3) | line(4);
+        let mut columns = square & STARTING;
+        let mut starts = 0;
+        while columns != 0 {
+            starts |= PLACES[columns.trailing_zeros() as usize];
+            columns &= columns - 1;
         }
-        !falls
+        starts
     }
-    /// The columns around one stand.
-    fn settle_around(&mut self, index: i32) {
-        let (index, row) = (index as usize, self.row as usize);
-        self.loose[index - row - 1..index - row + 2].copy_from_slice(&[0; 3]);
-        self.loose[index - 1] = 0;
-        self.loose[index + 1] = 0;
-        self.loose[index + row - 1..index + row + 2].copy_from_slice(&[0; 3]);
-    }
-    /// Whether a column two steps from one on the farm may cave in.
+    /// The column of a bit of `loose_around`.
     #[inline]
-    fn loose_around(&self, index: i32) -> bool {
-        let line = |up: i32| -> [u8; 5] {
-            let start = (index + up * self.row - 2) as usize;
-            self.loose[start..start + 5].try_into().expect("5 columns")
-        };
-        let sides = |line: [u8; 5]| line[0] | line[4];
-        let whole = |line: [u8; 5]| line.into_iter().fold(0, |any, loose| any | loose);
-        whole(line(-2)) | sides(line(-1)) | sides(line(0)) | sides(line(1)) | whole(line(2)) != 0
+    fn start(&self, index: i32, bit: u32) -> i32 {
+        let (x, y) = STARTS[bit as usize];
+        index + y * self.row + x
     }
 }
 
@@ -594,5 +640,59 @@ impl crate::surface::World {
                 self.explode_mining(position, force, 0.2_f32, false)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod relief_tests {
+    use super::{Position, Relief, STARTS, Size};
+
+    #[test]
+    fn columns_that_may_cave_in_are_loose() {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut draw = |limit: i32| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % limit as u64) as i32
+        };
+        let mut unknown = 0;
+        for (width, height) in [(1, 3), (3, 3), (7, 5), (12, 12)] {
+            let size = Size { width, height };
+            let columns = || (0..(width * height) as usize).map(move |index| size.position(index));
+            let mut relief = Relief::new(size, columns().map(|p| (p, 0)));
+            for _ in 0..4000 {
+                let p = Position::new(draw(width), draw(height));
+                let index = relief.index(p);
+                match draw(4) {
+                    0 | 1 => relief.set(p, relief.at(index) + draw(4)),
+                    2 => {
+                        relief.disturb(p);
+                        relief.set(p, relief.at(index) - 1);
+                    }
+                    _ => {
+                        // Found to stand, as it is now.
+                        let deepest = relief.deepest_beside(index, true);
+                        if !relief.stands_beside(index, deepest) {
+                            assert_ne!(relief.loose[index as usize], 0);
+                            relief.firm[index as usize] = deepest;
+                        }
+                        relief.loose[index as usize] = 0;
+                    }
+                }
+                for p in columns() {
+                    let index = relief.index(p);
+                    let deepest = relief.deepest_beside(index, true);
+                    let known = relief.stands_beside(index, deepest);
+                    unknown += u32::from(!known);
+                    assert!(known || relief.loose[index as usize] != 0);
+                    let loose = (0..STARTS.len() as u32)
+                        .filter(|bit| relief.loose[relief.start(index, *bit) as usize] != 0)
+                        .fold(0, |all, bit| all | 1 << bit);
+                    assert_eq!(relief.loose_around(index), loose);
+                }
+            }
+        }
+        assert!(unknown > 1000);
     }
 }

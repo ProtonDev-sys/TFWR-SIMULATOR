@@ -205,11 +205,10 @@ impl World {
     }
     pub fn clear_mining_with_caveins(&mut self, around: Position, depth: i32) -> Result<()> {
         self.clear_mining_ground(around, depth)?;
+        // The neighbors that are destroyed, and which these are.
         let mut auto_positions = [Position::default(); 4];
-        let mut non_auto = [Position::default(); 4];
-        let mut non_auto_len = 0usize;
-        let mut auto_len = 0usize;
-        for p in neighbors4(around) {
+        let (mut auto_len, mut auto) = (0, 0_u32);
+        for (bit, p) in neighbors4(around).enumerate() {
             if self.size.contains(p) {
                 let falls = match self.settled(p) {
                     Some(falls) => falls,
@@ -226,33 +225,13 @@ impl World {
                 if falls {
                     auto_positions[auto_len] = p;
                     auto_len += 1;
-                } else {
-                    non_auto[non_auto_len] = p;
-                    non_auto_len += 1;
+                    auto |= 1 << bit;
                 }
             }
         }
         for &p in &auto_positions[..auto_len] {
             self.clear_mining_ground(p, depth - 1)?;
         }
-        /// Where cave-ins may start besides the four neighbors and then the
-        /// other columns around.
-        const FAR: [(i32, i32); 14] = [
-            (-1, -2),
-            (0, -2),
-            (1, -2),
-            (2, -2),
-            (2, -1),
-            (2, 0),
-            (2, 1),
-            (1, 2),
-            (0, 2),
-            (-1, 2),
-            (-2, 2),
-            (-2, 1),
-            (-2, 0),
-            (-2, -1),
-        ];
         let eight = match self.ids.cave_in_eight {
             Some(value) => value,
             None => {
@@ -271,48 +250,47 @@ impl World {
         let four = [row, 1, -row, -1];
         let all = [row, row + 1, 1, 1 - row, -row, -row - 1, -1, row - 1];
         let beside: &[i32] = if eight { &all } else { &four };
-        // Where cave-ins may start: not at columns that stand.
         let center = self.relief.index(around);
-        let mut start = [0; 22];
-        let mut starts = 0;
-        if auto_len == 0 && self.relief.stands_around(center, eight) {
-            debug_assert!(
-                all.iter()
-                    .all(|offset| self.stands(center + offset, beside))
-            );
-            self.relief.settle_around(center);
-        } else {
-            for &p in &non_auto[..non_auto_len] {
-                start[starts] = self.relief.index(p);
-                starts += 1;
-            }
-            for offset in [row + 1, 1 - row, -row - 1, row - 1] {
-                start[starts] = center + offset;
-                starts += 1;
-            }
+        if self.relief.loose[center as usize] != 0 {
+            // What was dug mostly is no higher than what is beside it.
+            let deepest = self.relief.deepest_beside(center, eight);
+            let stands = self.relief.stands_beside(center, deepest);
+            self.relief.loose[center as usize] = u8::from(!stands);
         }
-        if self.relief.loose_around(center) {
-            for (x, y) in FAR {
-                start[starts] = center + y * row + x;
-                starts += 1;
-            }
+        // Cave-ins may start at any column around but those that were destroyed.
+        // Only what is loose has to be looked at.
+        let mut starts = self.relief.loose_around(center) & !auto;
+        debug_assert!((0..STARTS.len() as u32).all(|bit| {
+            (starts | auto) >> bit & 1 != 0 || self.stands(self.relief.start(center, bit), beside)
+        }));
+        if starts == 0 {
+            return Ok(());
         }
-        let mut start = start[..starts].iter();
+        let mut later = !auto;
         let mut queue = Queue::new();
         let mut ensured = i32::MIN;
-        while let Some(index) = start.next().copied().or_else(|| queue.pop()) {
+        loop {
+            let index = if starts != 0 {
+                let bit = starts.trailing_zeros();
+                starts &= starts - 1;
+                later &= !1 << bit;
+                self.relief.start(center, bit)
+            } else {
+                later = 0;
+                match queue.pop() {
+                    Some(index) => index,
+                    None => return Ok(()),
+                }
+            };
             let column = index as usize;
             if self.relief.loose[column] == 0 {
                 debug_assert!(self.stands(index, beside));
                 continue;
             }
             let depth = self.relief.at(index);
-            if depth == Relief::OUTSIDE {
-                self.relief.loose[column] = 0;
-                continue;
-            }
+            debug_assert_ne!(depth, Relief::OUTSIDE);
             let maximum = self.relief.deepest_beside(index, eight);
-            if depth >= maximum || maximum <= self.relief.firm[column] {
+            if self.relief.stands_beside(index, maximum) {
                 self.relief.loose[column] = 0;
                 debug_assert!(self.stands(index, beside));
                 continue;
@@ -321,8 +299,8 @@ impl World {
             let unstable = self.unstable_depth(p, depth, maximum, &mut ensured)?;
             // What is left of it stands.
             self.relief.firm[column] = maximum;
+            self.relief.loose[column] = 0;
             let Some(z) = unstable else {
-                self.relief.loose[column] = 0;
                 continue;
             };
             self.clear_mining_ground(p, z + 1)?;
@@ -334,8 +312,8 @@ impl World {
                     queue.push(index);
                 }
             }
+            starts = self.relief.loose_around(center) & later;
         }
-        Ok(())
     }
     /// Whether a column stands, worked out anew.
     fn stands(&self, index: i32, beside: &[i32]) -> bool {
