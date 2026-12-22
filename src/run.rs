@@ -214,28 +214,18 @@ pub fn execute_bytes(
 ) -> Result<Json, String> {
     let began = Instant::now();
     let catalogue = load_bundle(assets, binding)?;
-    run_once(Prepared::prepare(catalogue, request)?, entropy, began)
+    run_once(&Prepared::prepare(catalogue, request)?, entropy, began)
 }
 
-/// `execute_bytes` for a request built in this process, with its catalogue
-/// already loaded.
-pub fn execute_request(
-    catalogue: Arc<Catalogue>,
-    request: &Json,
-    entropy: EntropyMode,
-) -> Result<Json, String> {
-    let began = Instant::now();
-    run_once(Prepared::prepare_value(catalogue, request)?, entropy, began)
-}
-
-fn run_once(
-    preparation: Preparation,
+/// Runs the request's own seed. `began` is when its preparation began.
+pub fn run_once(
+    preparation: &Preparation,
     entropy: EntropyMode,
     began: Instant,
 ) -> Result<Json, String> {
     let prepared = match preparation {
         Preparation::Ready(prepared) => prepared,
-        Preparation::ParseError(report) => return Ok(report),
+        Preparation::ParseError(report) => return Ok(report.clone()),
     };
     let mut result =
         prepared.run_seed_since(prepared.seed, entropy, began, &mut CodeCache::default())?;

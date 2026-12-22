@@ -845,7 +845,7 @@ impl Emitter<'_> {
                                 let _ = writeln!(self.out, "{indent}l_{name} = {v};");
                             }
                         } else {
-                            let bin = match op.as_str() {
+                            let bin = match &**op {
                                 "+=" => "+",
                                 "-=" => "-",
                                 "*=" => "*",
@@ -998,7 +998,7 @@ impl Emitter<'_> {
                     && matches!(&self.program.nodes[iter_node.children[0]].form, Form::Name(n) if n == "range")
                 {
                     let args = &self.program.nodes[iter_node.children[1]].children;
-                    let (start, end, step) = match args.as_slice() {
+                    let (start, end, step) = match &args[..] {
                         [e] => {
                             let Some((ee, et)) = self.emit_expr(*e, indent) else {
                                 return false;
@@ -1148,7 +1148,7 @@ impl Emitter<'_> {
             }
             Form::Unary(op) => {
                 let (e, t) = self.emit_expr(node.children[0], indent)?;
-                match op.as_str() {
+                match &**op {
                     "-" => Some((format!("(-({}))", Self::unbox_num(&e, t)), Ty::Num)),
                     "+" => Some((Self::unbox_num(&e, t), Ty::Num)),
                     "not" => Some((format!("(!({}))", Self::unbox_bool(&e, t)), Ty::Bool)),
@@ -1186,7 +1186,7 @@ impl Emitter<'_> {
                 let ln = Self::unbox_num(&le, lt);
                 let rn = Self::unbox_num(&re, rt);
                 self.add_ops(1);
-                let expr = Self::num_bin(op.as_str(), &ln, &rn);
+                let expr = Self::num_bin(op, &ln, &rn);
                 if expr.is_empty() {
                     return None;
                 }
@@ -1196,7 +1196,7 @@ impl Emitter<'_> {
                 if ops.len() != 1 {
                     return None;
                 }
-                let op = ops[0].as_str();
+                let op = &*ops[0];
                 let (le, lt) = self.emit_expr(node.children[0], indent)?;
                 let (re, rt) = self.emit_expr(node.children[1], indent)?;
                 self.add_ops(1);

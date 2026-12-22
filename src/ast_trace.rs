@@ -37,9 +37,9 @@ pub(crate) fn details(form: &Form) -> (&'static str, String) {
         Form::Binary { op, category } => {
             ("BinaryExprNode", format!("{op}\u{1f}{}", *category as u8))
         }
-        Form::Unary(op) => ("UnaryExprNode", op.clone()),
+        Form::Unary(op) => ("UnaryExprNode", op.to_string()),
         Form::Comparison(ops) => ("ComparisonNode", ops.join("\u{1f}")),
-        Form::Assignment(op) => ("AssignmentNode", op.clone()),
+        Form::Assignment(op) => ("AssignmentNode", op.to_string()),
         Form::Definition { name, is_static } => {
             ("DefNode", format!("{name}\u{1f}{}", u8::from(*is_static)))
         }

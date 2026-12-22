@@ -525,10 +525,10 @@ impl Catalogue {
                 "asset data SHA-256 differs from expected binding".into(),
             ));
         }
-        let document: Value =
+        let mut document: Value =
             serde_json::from_slice(bytes).map_err(|error| AssetError(error.to_string()))?;
         let root = document
-            .as_object()
+            .as_object_mut()
             .ok_or_else(|| AssetError("asset root must be an object".into()))?;
         if root.len() != 3
             || !["unity_version", "hashes", "objects"]
@@ -587,13 +587,13 @@ impl Catalogue {
             ));
         }
         let objects = root["objects"]
-            .as_array()
+            .as_array_mut()
             .ok_or_else(|| AssetError("asset objects must be an array".into()))?;
         let mut records = vec![];
         let mut record_ids = BTreeMap::new();
         for object in objects {
             let object = object
-                .as_object()
+                .as_object_mut()
                 .ok_or_else(|| AssetError("asset record must be object".into()))?;
             if object.len() != 3 {
                 return Err(AssetError("unsupported asset record envelope".into()));
@@ -610,11 +610,14 @@ impl Catalogue {
                 .ok_or_else(|| AssetError("asset type missing".into()))?
                 .to_owned();
             let fields = object
-                .get("fields")
-                .and_then(Value::as_object)
+                .get_mut("fields")
+                .filter(|fields| fields.is_object())
                 .ok_or_else(|| AssetError("serialized fields missing".into()))?
-                .clone();
-            validate_references(&Value::Object(fields.clone()))?;
+                .take();
+            validate_references(&fields)?;
+            let Value::Object(fields) = fields else {
+                unreachable!()
+            };
             if record_ids.insert(id.clone(), records.len()).is_some() {
                 return Err(AssetError(format!("duplicate asset ID {id}")));
             }

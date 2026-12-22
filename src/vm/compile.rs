@@ -915,7 +915,7 @@ impl<'a> Builder<'a> {
                 let op = if let Some(index) = self.unit.unary.iter().position(|known| known == op) {
                     index
                 } else {
-                    self.unit.unary.push(op.clone());
+                    self.unit.unary.push(op.to_string());
                     self.unit.unary.len() - 1
                 };
                 self.emit(Op::Unary {
@@ -1319,7 +1319,7 @@ impl<'a> Builder<'a> {
             }
             Form::Binary { op: target, .. } => {
                 self.expression(children[0], depth + 1);
-                match target.as_str() {
+                match &**target {
                     "." => {
                         let member = match &self.node(children[1]).form {
                             Form::Name(name) => self.text(name),

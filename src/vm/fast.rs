@@ -366,7 +366,10 @@ impl Engine {
         let Some((world, mut vm, thread)) = execution.into_unstarted() else {
             return abort("already started");
         };
-        let program = vm.parsed(entry)?;
+        let program = match vm.codes.iter().find(|code| &*code.name == entry) {
+            Some(code) => Arc::clone(&code.program),
+            None => vm.parsed(entry)?,
+        };
         // Functions refer to this engine's modules, not to the reference's.
         vm.codes.clear();
         let random = Random::Known(Box::new(thread.random));

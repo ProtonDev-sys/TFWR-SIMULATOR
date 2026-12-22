@@ -36,7 +36,8 @@ pub fn verify(reader: impl BufRead) -> Result<Verification, String> {
         assertions: 0,
         categories: BTreeMap::new(),
     };
-    let mut current: Option<Tokens> = None;
+    // The tokens of a case, with their own text.
+    let mut current: Option<Vec<(u8, usize, Vec<u16>)>> = None;
     let mut token_index = 0;
     let mut character_count = 0;
     let mut rows = 0;
@@ -65,32 +66,32 @@ pub fn verify(reader: impl BufRead) -> Result<Verification, String> {
                     if current.is_some() {
                         return Err("previous case not closed".into());
                     }
-                    let tokens = lexer::tokenize(&units(code)?);
+                    let code = units(code)?;
+                    let code = lexer::normalize(&code);
+                    let mut tokens = Tokens::new(&code);
+                    let found: Vec<_> = tokens
+                        .by_ref()
+                        .map(|token| (token.kind as u8, token.start, token.value.to_vec()))
+                        .collect();
                     if tokens.unknown != (number::<u8>(unknown)? != 0)
-                        || tokens.items.len() != number::<usize>(count)?
+                        || found.len() != number::<usize>(count)?
                         || tokens.last_index != number::<usize>(end)?
                     {
                         return Err(format!(
                             "case header mismatch: got unknown={}, count={}, end={}",
                             tokens.unknown,
-                            tokens.items.len(),
+                            found.len(),
                             tokens.last_index
                         ));
                     }
-                    current = Some(tokens);
+                    current = Some(found);
                     token_index = 0;
                     Ok(Some("lexer_case"))
                 }
                 ["token", kind, start, value] => {
                     let tokens = current.as_ref().ok_or("token outside a case")?;
-                    let token = tokens
-                        .items
-                        .get(token_index)
-                        .ok_or("extra token expectation")?;
-                    if token.kind as u8 != number::<u8>(kind)?
-                        || token.start != number::<usize>(start)?
-                        || token.value != units(value)?
-                    {
+                    let token = tokens.get(token_index).ok_or("extra token expectation")?;
+                    if *token != (number(kind)?, number(start)?, units(value)?) {
                         return Err(format!("token {token_index} mismatch: got {token:?}"));
                     }
                     token_index += 1;
@@ -98,7 +99,7 @@ pub fn verify(reader: impl BufRead) -> Result<Verification, String> {
                 }
                 ["case_end"] => {
                     let tokens = current.take().ok_or("case_end without case")?;
-                    if token_index != tokens.items.len() {
+                    if token_index != tokens.len() {
                         return Err("missing token expectations".into());
                     }
                     Ok(None)

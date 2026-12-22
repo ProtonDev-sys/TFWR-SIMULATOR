@@ -1,7 +1,13 @@
 use crate::lexer::Kind;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    ops::Deref,
+};
 
 pub type Id = usize;
+/// An operator as the source spells it: `not in` may have more white space.
+pub type Op = Cow<'static, str>;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Literal {
@@ -20,17 +26,17 @@ pub enum Form {
     Literal(Literal),
     Name(String),
     Binary {
-        op: String,
+        op: Op,
         category: Kind,
     },
-    Unary(String),
-    Comparison(Vec<String>),
+    Unary(Op),
+    Comparison(Vec<Op>),
     Bracket,
     List,
     Tuple,
     Dict,
     Set,
-    Assignment(String),
+    Assignment(Op),
     If,
     While,
     For {
@@ -60,12 +66,65 @@ pub enum Form {
     Call,
 }
 
+/// The children of a node. Most have at most two, which need no memory.
+#[derive(Clone)]
+pub enum Children {
+    None,
+    One(Id),
+    Two([Id; 2]),
+    Many(Vec<Id>),
+}
+impl Deref for Children {
+    type Target = [Id];
+    #[inline]
+    fn deref(&self) -> &[Id] {
+        match self {
+            Self::None => &[],
+            Self::One(id) => std::slice::from_ref(id),
+            Self::Two(ids) => ids,
+            Self::Many(ids) => ids,
+        }
+    }
+}
+impl From<Vec<Id>> for Children {
+    fn from(ids: Vec<Id>) -> Self {
+        match ids[..] {
+            [] => Self::None,
+            [id] => Self::One(id),
+            [first, second] => Self::Two([first, second]),
+            _ => Self::Many(ids),
+        }
+    }
+}
+impl From<[Id; 1]> for Children {
+    fn from([id]: [Id; 1]) -> Self {
+        Self::One(id)
+    }
+}
+impl From<[Id; 2]> for Children {
+    fn from(ids: [Id; 2]) -> Self {
+        Self::Two(ids)
+    }
+}
+impl<'a> IntoIterator for &'a Children {
+    type Item = &'a Id;
+    type IntoIter = std::slice::Iter<'a, Id>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+impl std::fmt::Debug for Children {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        (**self).fmt(f)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Node {
     pub form: Form,
     pub start: i32,
     pub end: i32,
-    pub children: Vec<Id>,
+    pub children: Children,
 }
 
 #[derive(Clone, Debug)]

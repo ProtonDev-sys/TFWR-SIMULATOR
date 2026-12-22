@@ -1,6 +1,7 @@
 use crate::{
-    ast::{self, Environment, Form, Id, Literal, Node, Program},
-    lexer::{self, Kind, Token},
+    ast::{self, Children, Environment, Form, Id, Literal, Node, Op, Program},
+    fxhash::FxHashSet,
+    lexer::{self, Kind, Token, Tokens},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -14,23 +15,21 @@ type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Default)]
 struct Bindings {
-    vars: BTreeSet<String>,
-    globals: BTreeSet<String>,
+    vars: FxHashSet<String>,
+    globals: FxHashSet<String>,
     root: bool,
 }
 
 struct Parser<'a> {
-    tokens: Vec<Token>,
-    position: usize,
-    last: i32,
+    tokens: Tokens<'a>,
     nodes: Vec<Node>,
-    variables: BTreeSet<String>,
+    variables: FxHashSet<String>,
     imports: BTreeSet<String>,
     functions: BTreeMap<String, Id>,
     environment: &'a Environment,
 }
 
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn identifiers(&mut self, error: Option<&str>) -> Result<Vec<String>> {
         let mut names = vec![];
         if self.kind() == Some(Kind::OpenParen) {
@@ -124,11 +123,14 @@ impl Parser<'_> {
             self.functions.insert(name.clone(), function);
         }
         let body = self.block(indentation, &mut bindings, false, true)?;
-        self.nodes[function].children = std::iter::once(body).chain(defaults).collect();
+        self.nodes[function].children = std::iter::once(body)
+            .chain(defaults)
+            .collect::<Vec<_>>()
+            .into();
         if let Form::Function { locals, .. } = &mut self.nodes[function].form {
-            *locals = bindings.vars;
+            *locals = bindings.vars.into_iter().collect();
         }
-        Ok(self.at_token(Form::Definition { name, is_static }, &token, vec![function]))
+        Ok(self.at_token(Form::Definition { name, is_static }, &token, [function]))
     }
     fn flow(&mut self, indentation: i32, bindings: &mut Bindings, is_elif: bool) -> Result<Id> {
         let token = self.take(
@@ -181,7 +183,7 @@ impl Parser<'_> {
     ) -> Result<Id> {
         if first.is_none() && self.kind() == Some(end) {
             let sequence = self.sequence_node(vec![]);
-            return Ok(self.node(Form::Tuple, self.start(), self.start(), vec![sequence]));
+            return Ok(self.node(Form::Tuple, self.start(), self.start(), [sequence]));
         }
         let first = if let Some(first) = first {
             first
@@ -193,8 +195,10 @@ impl Parser<'_> {
         }
         self.consume(Kind::Comma)?;
         let (sequence, _) = self.sequence(end, false, linebreaks)?;
-        self.nodes[sequence].children.insert(0, first);
-        Ok(self.node(Form::Tuple, self.start(), self.start(), vec![sequence]))
+        let rest = &self.nodes[sequence].children;
+        let all: Vec<_> = std::iter::once(first).chain(rest.iter().copied()).collect();
+        self.nodes[sequence].children = all.into();
+        Ok(self.node(Form::Tuple, self.start(), self.start(), [sequence]))
     }
     fn sequence(&mut self, end: Kind, allow_pairs: bool, linebreaks: bool) -> Result<(Id, bool)> {
         let mut pairs = true;
@@ -298,23 +302,24 @@ impl Parser<'_> {
         self.consume(Kind::CloseBracket)?;
         Ok(())
     }
-    fn group(index: usize) -> &'static [Kind] {
-        match index {
-            0 => &[Kind::Or],
-            1 => &[Kind::And],
-            2 => &[Kind::Not],
-            3 => &[Kind::Compare, Kind::In],
-            4 => &[Kind::Add],
-            5 => &[Kind::Multiply],
-            6 => &[Kind::Add],
-            7 => &[Kind::Exponent],
-            8 => &[Kind::OpenParen, Kind::OpenBracket, Kind::Dot],
-            _ => &[],
-        }
+    /// The operators of a precedence, except the unary ones.
+    fn precedence(kind: Kind) -> Option<usize> {
+        Some(match kind {
+            Kind::Or => 0,
+            Kind::And => 1,
+            Kind::Compare | Kind::In => 3,
+            Kind::Add => 4,
+            Kind::Multiply => 5,
+            Kind::Exponent => 7,
+            _ => return None,
+        })
     }
+    /// Parses operators from `lowest` up: `or`, `and`, `not`, comparisons,
+    /// sums, products, signs, powers, and then calls and the like. Where `in`
+    /// is excluded, no comparison is part of the expression.
     fn expression(
         &mut self,
-        mut precedence: usize,
+        lowest: usize,
         linebreaks: bool,
         exclude: Kind,
         leftmost: bool,
@@ -322,70 +327,66 @@ impl Parser<'_> {
         if linebreaks {
             self.linebreaks();
         }
-        if precedence < 9 && Self::group(precedence).contains(&exclude) {
-            precedence += 1;
-        }
-        if precedence >= 9 {
-            return self.atom(leftmost);
-        }
-        if precedence == 2 || precedence == 6 {
-            if self
+        // Everything binds the left operand tighter than what comes next, so
+        // that is parsed first, and then the operators from the tightest on.
+        let prefix = match self.kind() {
+            Some(Kind::Not) if lowest <= 2 => Some(2),
+            Some(Kind::Add) if lowest <= 6 => Some(6),
+            _ => None,
+        };
+        let (mut left, mut level) = if let Some(level) = prefix {
+            let token = self.take(None, None, false)?;
+            let value = self.expression(level, linebreaks, Kind::NoToken, false)?;
+            let form = Form::Unary(token.op());
+            (self.at_token(form, &token, [value]), level - 1)
+        } else {
+            (self.postfix(linebreaks, leftmost)?, 7)
+        };
+        loop {
+            if linebreaks {
+                self.linebreaks();
+            }
+            // Operators above the last one belong to its right operand.
+            let Some(found) = self
                 .kind()
-                .is_some_and(|kind| Self::group(precedence).contains(&kind))
-            {
-                let token = self.take(None, None, false)?;
-                let value = self.expression(precedence, linebreaks, Kind::NoToken, false)?;
-                return Ok(self.at_token(Form::Unary(token.text()), &token, vec![value]));
-            }
-            return self.expression(precedence + 1, linebreaks, exclude, leftmost);
-        }
-        if precedence == 8 {
-            return self.postfix(linebreaks, exclude, leftmost);
-        }
-        let mut left = self.expression(precedence + 1, linebreaks, exclude, leftmost)?;
-        if linebreaks {
-            self.linebreaks();
-        }
-        if precedence == 3 {
-            let mut operands = vec![left];
-            let mut operators = vec![];
-            while matches!(self.kind(), Some(Kind::Compare | Kind::In)) {
-                let token = self.take(None, None, false)?;
-                operators.push(token.text());
-                operands.push(self.expression(4, linebreaks, exclude, false)?);
-            }
-            if !operators.is_empty() {
+                .and_then(Self::precedence)
+                .filter(|found| (lowest..=level).contains(found))
+                .filter(|found| *found != 3 || exclude != Kind::In)
+            else {
+                return Ok(left);
+            };
+            level = found;
+            if level == 3 {
+                let mut operands = vec![left];
+                let mut operators = vec![];
+                while matches!(self.kind(), Some(Kind::Compare | Kind::In)) {
+                    let token = self.take(None, None, false)?;
+                    operators.push(token.op());
+                    operands.push(self.expression(4, linebreaks, exclude, false)?);
+                }
                 left = self.node(
                     Form::Comparison(operators),
                     self.nodes[left].start,
                     self.end(),
                     operands,
                 );
+                level = 2;
+                continue;
             }
-            return Ok(left);
-        }
-        while self
-            .kind()
-            .is_some_and(|kind| Self::group(precedence).contains(&kind))
-        {
             let token = self.take(None, None, false)?;
-            let right = self.expression(precedence + 1, linebreaks, exclude, false)?;
+            let right = self.expression(level + 1, linebreaks, exclude, false)?;
             left = self.at_token(
                 Form::Binary {
-                    op: token.text(),
+                    op: token.op(),
                     category: token.kind,
                 },
                 &token,
-                vec![left, right],
+                [left, right],
             );
-            if linebreaks {
-                self.linebreaks();
-            }
         }
-        Ok(left)
     }
-    fn postfix(&mut self, linebreaks: bool, exclude: Kind, leftmost: bool) -> Result<Id> {
-        let mut left = self.expression(9, linebreaks, exclude, leftmost)?;
+    fn postfix(&mut self, linebreaks: bool, leftmost: bool) -> Result<Id> {
+        let mut left = self.atom(leftmost)?;
         if linebreaks {
             self.linebreaks();
         }
@@ -410,28 +411,28 @@ impl Parser<'_> {
                     let sequence = self.sequence_node(indices);
                     left = self.at_token(
                         Form::Binary {
-                            op: "[]".into(),
+                            op: Op::Borrowed("[]"),
                             category: Kind::OpenParen,
                         },
                         &token,
-                        vec![left, sequence],
+                        [left, sequence],
                     );
                 }
                 Some(Kind::OpenParen) => {
                     let token = self.consume(Kind::OpenParen)?;
                     let (arguments, _) = self.sequence(Kind::CloseParen, false, true)?;
                     self.consume(Kind::CloseParen)?;
-                    left = self.at_token(Form::Call, &token, vec![left, arguments]);
+                    left = self.at_token(Form::Call, &token, [left, arguments]);
                 }
                 Some(Kind::Dot) => {
                     let token = self.consume(Kind::Dot)?;
                     let name = self.consume(Kind::Identifier)?;
-                    if let Form::Literal(Literal::Bag(bag)) = self.nodes[left].form.clone() {
+                    if let Form::Literal(Literal::Bag(bag)) = &self.nodes[left].form {
                         let key = crate::case::lower(&name.text(), crate::case::Culture::Invariant);
                         let value = self
                             .environment
                             .members
-                            .get(&bag)
+                            .get(bag)
                             .and_then(|members| members.get(&key))
                             .cloned()
                             .ok_or_else(|| {
@@ -451,11 +452,11 @@ impl Parser<'_> {
                         let right = self.at_token(Form::Name(name.text()), &name, vec![]);
                         left = self.at_token(
                             Form::Binary {
-                                op: ".".into(),
+                                op: Op::Borrowed("."),
                                 category: Kind::Dot,
                             },
                             &token,
-                            vec![left, right],
+                            [left, right],
                         );
                     }
                 }
@@ -497,7 +498,7 @@ impl Parser<'_> {
                     Form::Bracket,
                     self.nodes[value].start,
                     self.nodes[value].end,
-                    vec![value],
+                    [value],
                 ))
             }
             Some(Kind::OpenBracket | Kind::OpenBrace) => {
@@ -526,11 +527,21 @@ impl Parser<'_> {
                         Form::Set
                     },
                     &token,
-                    vec![sequence],
+                    [sequence],
                 ))
             }
             Some(Kind::Number) => {
                 let token = self.consume(Kind::Number)?;
+                // Every such integer is a number exactly.
+                if token.value.len() <= 15 && token.value.iter().all(|unit| (48..58).contains(unit))
+                {
+                    let value = token
+                        .value
+                        .iter()
+                        .fold(0, |value: i64, unit| value * 10 + i64::from(unit - 48));
+                    let form = Form::Literal(Literal::Number(value as f64));
+                    return Ok(self.at_token(form, &token, vec![]));
+                }
                 let text = token.text();
                 if !text
                     .bytes()
@@ -583,13 +594,12 @@ fn parse_registered(
     code: &[u16],
     environment: &Environment,
 ) -> (Result<Program>, BTreeSet<String>) {
-    let tokens = lexer::tokenize(code);
+    let code = lexer::normalize(code);
     let mut parser = Parser {
-        tokens: tokens.items,
-        position: 0,
-        last: tokens.last_index as i32,
-        nodes: Vec::new(),
-        variables: BTreeSet::new(),
+        tokens: Tokens::new(&code),
+        // More than most programs need; what is not used costs nothing.
+        nodes: Vec::with_capacity(code.len() / 5),
+        variables: FxHashSet::default(),
         imports: BTreeSet::new(),
         functions: BTreeMap::new(),
         environment,
@@ -615,8 +625,8 @@ fn parse_registered(
             tree_size,
             nodes: parser.nodes,
             root,
-            globals: bindings.vars,
-            variables: parser.variables,
+            globals: bindings.vars.into_iter().collect(),
+            variables: parser.variables.into_iter().collect(),
             wildcard_modules: parser.imports,
             functions: parser.functions,
         }),
@@ -698,7 +708,7 @@ pub fn validate(program: &Program) -> Result<()> {
                         farm(right).map(|bag| (bag, left))
                     };
                     if let Some((bag, other)) = pair
-                        && (!matches!(op.as_str(), "==" | "!=" | "in" | "not in")
+                        && (!matches!(&**op, "==" | "!=" | "in" | "not in")
                             || matches!(
                                 other.form,
                                 Form::Literal(Literal::Number(_) | Literal::Bool(_))
@@ -719,21 +729,23 @@ pub fn validate(program: &Program) -> Result<()> {
     Ok(())
 }
 
-impl Parser<'_> {
-    fn current(&self) -> Option<&Token> {
-        self.tokens.get(self.position)
+impl<'a> Parser<'a> {
+    fn current(&self) -> Option<Token<'a>> {
+        self.tokens.current()
     }
     fn kind(&self) -> Option<Kind> {
-        self.current().map(|t| t.kind)
+        self.tokens.kind()
     }
     fn look(&self) -> Option<Kind> {
-        self.tokens.get(self.position + 1).map(|t| t.kind)
+        self.tokens.look()
     }
     fn start(&self) -> i32 {
-        self.current().map_or(self.last, |t| t.start as i32)
+        self.current()
+            .map_or(self.tokens.last_index as i32, |t| t.start as i32)
     }
     fn end(&self) -> i32 {
-        self.current().map_or(self.last, |t| t.end() as i32)
+        self.current()
+            .map_or(self.tokens.last_index as i32, |t| t.end() as i32)
     }
     fn error(&self, key: &str) -> Error {
         Error {
@@ -749,7 +761,7 @@ impl Parser<'_> {
             end,
         }
     }
-    fn take(&mut self, expected: Option<Kind>, key: Option<&str>, back: bool) -> Result<Token> {
+    fn take(&mut self, expected: Option<Kind>, key: Option<&str>, back: bool) -> Result<Token<'a>> {
         let Some(token) = self.current() else {
             return Err(self.error(key.unwrap_or("error_unexpected_token")));
         };
@@ -764,31 +776,23 @@ impl Parser<'_> {
                 },
             ));
         }
-        // The parser advances monotonically. Move the token's text instead of
-        // allocating a copy and retaining both until the whole file has parsed.
-        let token = &mut self.tokens[self.position];
-        let taken = Token {
-            kind: token.kind,
-            start: token.start,
-            value: std::mem::take(&mut token.value),
-        };
-        self.position += 1;
-        Ok(taken)
+        self.tokens.advance();
+        Ok(token)
     }
-    fn consume(&mut self, kind: Kind) -> Result<Token> {
+    fn consume(&mut self, kind: Kind) -> Result<Token<'a>> {
         self.take(Some(kind), None, false)
     }
-    fn node(&mut self, form: Form, start: i32, end: i32, children: Vec<Id>) -> Id {
+    fn node(&mut self, form: Form, start: i32, end: i32, children: impl Into<Children>) -> Id {
         let id = self.nodes.len();
         self.nodes.push(Node {
             form,
             start,
             end,
-            children,
+            children: children.into(),
         });
         id
     }
-    fn at_token(&mut self, form: Form, token: &Token, children: Vec<Id>) -> Id {
+    fn at_token(&mut self, form: Form, token: &Token, children: impl Into<Children>) -> Id {
         self.node(form, token.start as i32, token.end() as i32, children)
     }
     fn sequence_node(&mut self, children: Vec<Id>) -> Id {
@@ -796,7 +800,7 @@ impl Parser<'_> {
     }
     fn linebreaks(&mut self) {
         while self.kind() == Some(Kind::Newline) {
-            self.position += 1;
+            self.tokens.advance();
         }
     }
     fn indentation(&mut self) -> Result<i32> {
@@ -804,7 +808,7 @@ impl Parser<'_> {
             return Err(self.error("error_new_line_expected"));
         }
         while self.look() == Some(Kind::Newline) {
-            self.position += 1;
+            self.tokens.advance();
         }
         let token = self.current().expect("newline exists");
         let spaces = token.value.iter().filter(|unit| **unit == 32).count();
@@ -814,7 +818,7 @@ impl Parser<'_> {
         }
         Ok((spaces + tabs * 4) as i32)
     }
-    fn colon(&mut self) -> Result<Token> {
+    fn colon(&mut self) -> Result<Token<'a>> {
         if self.kind() == Some(Kind::Newline) {
             self.take(Some(Kind::Colon), Some("error_missing_colon"), true)?;
         }
@@ -980,11 +984,7 @@ impl Parser<'_> {
                     let token = self.consume(Kind::Assign)?;
                     let right = self.tuple(false, Kind::CloseParen, None, false)?;
                     self.pattern(left, bindings)?;
-                    return Ok(self.at_token(
-                        Form::Assignment(token.text()),
-                        &token,
-                        vec![left, right],
-                    ));
+                    return Ok(self.at_token(Form::Assignment(token.op()), &token, [left, right]));
                 }
                 if let Form::Name(name) = &self.nodes[left].form
                     && ast::BUILTINS.contains(&name.as_str())
@@ -997,21 +997,29 @@ impl Parser<'_> {
         }
     }
     fn bind(&mut self, name: &str, bindings: &mut Bindings) {
+        let add = |names: &mut FxHashSet<String>| {
+            if !names.contains(name) {
+                names.insert(name.into());
+            }
+        };
         if !bindings.globals.contains(name) {
-            bindings.vars.insert(name.into());
+            add(&mut bindings.vars);
             if bindings.root {
-                bindings.globals.insert(name.into());
+                add(&mut bindings.globals);
             }
         }
-        self.variables.insert(name.into());
+        add(&mut self.variables);
     }
     fn pattern(&mut self, id: Id, bindings: &mut Bindings) -> Result<()> {
-        let node = self.nodes[id].clone();
-        match node.form {
-            Form::Name(name) => self.bind(&name, bindings),
+        let node = &self.nodes[id];
+        match &node.form {
+            Form::Name(name) => {
+                let name = name.clone();
+                self.bind(&name, bindings);
+            }
             Form::Tuple | Form::List => {
-                for child in self.nodes[node.children[0]].children.clone() {
-                    self.pattern(child, bindings)?;
+                for child in self.nodes[node.children[0]].children.clone().iter() {
+                    self.pattern(*child, bindings)?;
                 }
             }
             Form::Bracket => self.pattern(node.children[0], bindings)?,

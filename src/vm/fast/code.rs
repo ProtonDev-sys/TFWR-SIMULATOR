@@ -1784,7 +1784,7 @@ impl<'a, H: Host> Lower<'a, H> {
                     return Ok(());
                 }
                 let from = self.operand(node.children[0])?;
-                self.emit(match op.as_str() {
+                self.emit(match &**op {
                     "-" => Op::Negate { to, from },
                     "+" => Op::Plus { to, from },
                     "not" => Op::Not { to, from },
@@ -1815,7 +1815,7 @@ impl<'a, H: Host> Lower<'a, H> {
                     });
                 }
             }
-            Form::Binary { op, .. } => match op.as_str() {
+            Form::Binary { op, .. } => match &**op {
                 "and" | "or" => {
                     self.require(form);
                     // The right side may read the local being assigned.
@@ -1911,7 +1911,7 @@ impl<'a, H: Host> Lower<'a, H> {
             if let Some(values) = values {
                 if self.features != features {
                     // Negative numbers use the operators feature.
-                    self.require(&Form::Unary(String::new()));
+                    self.require(&Form::Unary("-".into()));
                 }
                 self.emit(Op::BuildConstant {
                     tuple: kind == Collect::Tuple,
@@ -2026,7 +2026,7 @@ impl<'a, H: Host> Lower<'a, H> {
             Form::Name(_) => Ok(self.flagged_operand(id)?.1),
             Form::Bracket | Form::Unary(_) => self.leftover(node.children[0]),
             Form::Comparison(_) => self.leftover(*node.children.last().ok_or(Unsupported)?),
-            Form::Binary { op, .. } => match op.as_str() {
+            Form::Binary { op, .. } => match &**op {
                 "and" | "or" | "." => Ok(UNKNOWN),
                 "[]" => match program.nodes[node.children[1]].children.last() {
                     Some(&key) => self.leftover(key),

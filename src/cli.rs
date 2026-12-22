@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::IsTerminal,
+    mem::ManuallyDrop,
     path::{Path, PathBuf},
     process::ExitCode,
     slice::Iter,
@@ -256,7 +257,9 @@ impl Options {
             let request = self.request();
             (request, catalogue.join().unwrap())
         });
-        let mut request = request?;
+        // Large values live until the process ends, which is sooner than
+        // freeing them.
+        let mut request = ManuallyDrop::new(request?);
         let catalogue = catalogue?;
         if !self.mining
             && let Some(board) = self.leaderboard.as_deref()
@@ -268,7 +271,9 @@ impl Options {
         if let Some(count) = self.count {
             return self.execute_batch(catalogue, &request, count);
         }
-        let report = run::execute_request(catalogue, &request, self.entropy())?;
+        let began = Instant::now();
+        let prepared = ManuallyDrop::new(run::Prepared::prepare_value(catalogue, &request)?);
+        let report = ManuallyDrop::new(run::run_once(&prepared, self.entropy(), began)?);
         let completed = report["status"] == "finished"
             && (self.leaderboard.is_none() || report["goal_met"] == true);
         let code = if completed {
@@ -291,7 +296,7 @@ impl Options {
     ) -> Result<ExitCode, String> {
         let began = Instant::now();
         let prepared = match run::Prepared::prepare_value(catalogue, request)? {
-            run::Preparation::Ready(prepared) => prepared,
+            run::Preparation::Ready(prepared) => ManuallyDrop::new(prepared),
             run::Preparation::ParseError(report) => {
                 if self.json {
                     return Ok(crate::write_report(&report, ExitCode::FAILURE));
@@ -340,7 +345,8 @@ impl Options {
         if progress {
             eprint!("\r\x1b[2K");
         }
-        let rows: Vec<Value> = rows.into_inner().unwrap().into_iter().flatten().collect();
+        let rows = rows.into_inner().unwrap().into_iter().flatten();
+        let rows = ManuallyDrop::new(rows.collect::<Vec<_>>());
         let wall = began.elapsed().as_secs_f64();
         let summary = summarise(&rows, leaderboard);
         if let Some(path) = &self.csv {
@@ -353,7 +359,7 @@ impl Options {
             ExitCode::FAILURE
         };
         if self.json {
-            let mut report = json!({
+            let mut report = ManuallyDrop::new(json!({
                 "schema": "tfwr-sim-batch-v1",
                 "mode": "normal",
                 "rng_policies": false,
@@ -368,8 +374,8 @@ impl Options {
                 "failed": summary.failed.len(),
                 "workers": workers,
                 "wall_seconds": wall,
-                "runs": rows,
-            });
+            }));
+            report["runs"] = Value::Array(ManuallyDrop::into_inner(rows));
             prepared.attach_provenance(&mut report)?;
             return Ok(crate::write_report(&report, code));
         }
