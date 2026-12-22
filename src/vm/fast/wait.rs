@@ -27,9 +27,12 @@ const LENGTH: u32 = 400;
 const NESTED: usize = 32;
 /// Requests at the same counter that one iteration may make.
 const REPEATS: Round = 6;
-/// Visits to the same request before the loop around it is rehearsed, and
+/// Iterations of `while` loops without a change before a drone's requests are
+/// followed.
+pub(super) const TURNS: u32 = 2;
+/// Returns to the same request before the loop around it is rehearsed, and
 /// the most that failures raise this to.
-const PATIENCE: u32 = 2;
+const PATIENCE: u32 = 1;
 const MOST_PATIENCE: u32 = 128;
 
 /// Requests whose answers a waiting drone can watch.
@@ -163,6 +166,8 @@ pub(super) struct Wait {
 
 /// Where a drone has been without changing the world.
 pub(super) struct Trail {
+    /// Iterations of `while` loops since the last change.
+    pub turns: u32,
     /// The request it is expected to come back to, and its call depth.
     site: u32,
     depth: u32,
@@ -178,6 +183,7 @@ pub(super) struct Trail {
 impl Trail {
     pub fn new() -> Self {
         Self {
+            turns: 0,
             site: 0,
             depth: 0,
             others: 0,
@@ -191,10 +197,11 @@ impl Trail {
     /// The drone may have changed something.
     #[inline(always)]
     pub fn leave(&mut self) {
+        self.turns = 0;
         self.site = 0;
     }
     /// Notes a request. True when the loop around it should be rehearsed.
-    #[inline(always)]
+    #[inline(never)]
     pub fn visit(&mut self, site: u32, depth: u32, made: i64) -> bool {
         if self.site == site {
             self.others = 0;
@@ -208,7 +215,6 @@ impl Trail {
     }
     /// Expects the drone at another request instead: the shallowest of its
     /// loop. The longer it does not come back, the longer it has.
-    #[inline]
     fn look_for(&mut self, site: u32, depth: u32, made: i64) {
         if self.site == 0 {
             self.most = 1;

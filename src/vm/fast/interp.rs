@@ -10,7 +10,7 @@ use super::super::compile::Operator;
 use super::code::{CONSTANT, Collect, DYNAMIC, Op, SHADOWED, UNKNOWN as NO_FLAG};
 use super::rounds::{GRANTED, drone_of, key, round_at};
 use super::schedule::Reply;
-use super::wait::{WATCHED, ordered};
+use super::wait::{TURNS, WATCHED, ordered};
 use super::*;
 use crate::script::{floor_division, modulo};
 
@@ -618,7 +618,10 @@ impl Engine {
                             }
                             if !WATCHED[index as usize] || charged {
                                 drone.trail.leave();
-                            } else if limit != GRANTED && self.waiting.open {
+                            } else if drone.trail.turns >= TURNS
+                                && limit != GRANTED
+                                && self.waiting.open
+                            {
                                 let site = (std::ptr::from_ref(unit) as u32) ^ at as u32;
                                 if drone.trail.visit(site, drone.depth, made)
                                     && self.try_wait(&mut drone, window, at, made)
@@ -772,7 +775,10 @@ impl Engine {
                         pc = target as usize;
                         continue;
                     }
-                    Op::Repeat => yield_times!(1),
+                    Op::Repeat => {
+                        drone.trail.turns = drone.trail.turns.wrapping_add(1);
+                        yield_times!(1)
+                    }
                     Op::Move { to, from } => set!(to, get!(from)),
                     Op::Check { register } => {
                         if window[register as usize] == Value::Unassigned {
