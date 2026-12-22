@@ -19,6 +19,7 @@
 use super::super::compile::Operator;
 use super::super::memory::Use;
 use super::super::*;
+use super::fuse;
 use crate::ast::{Form, Id, Literal};
 use crate::fxhash::FxHashMap;
 use std::cell::{Cell, OnceCell};
@@ -384,6 +385,75 @@ pub(super) enum Op {
     RootEnd,
     /// Every unit's last instruction, where a drone reports its end.
     Terminate,
+
+    // Joined instructions (see `fuse`).
+    /// `Move` to consecutive registers.
+    Move2 {
+        to: u16,
+        a: u16,
+        b: u16,
+    },
+    Move3 {
+        to: u16,
+        a: u16,
+        b: u16,
+        c: u16,
+    },
+    /// `Move` and `ForRange` with one argument.
+    ForCount {
+        name: u16,
+        from: u16,
+    },
+    /// `LoadGlobal` and `CompareJump`.
+    CompareGlobal {
+        op: Operator,
+        then_charges: u8,
+        else_charges: u8,
+        name: u16,
+        other: u16,
+        then: u32,
+        otherwise: u32,
+    },
+    /// `LoadGlobal` and `TestJump`.
+    TestGlobal {
+        then_charges: u8,
+        else_charges: u8,
+        name: u16,
+        then: u32,
+        otherwise: u32,
+    },
+    /// `LoadGlobal` and `Index`.
+    IndexGlobal {
+        to: u16,
+        name: u16,
+        key: u16,
+    },
+    MoveGlobal2 {
+        to: u16,
+        from: u16,
+        next: u16,
+        other: u16,
+    },
+    StoreGlobal2 {
+        name: u16,
+        from: u16,
+        next: u16,
+        other: u16,
+    },
+    /// `Repeat` and `Jump`.
+    RepeatFrom {
+        target: u32,
+    },
+    /// `Jump` to the `Next` before `body`, whose exit follows this.
+    NextAgain {
+        to: u16,
+        body: u32,
+    },
+    NextPairAgain {
+        first: u16,
+        second: u16,
+        body: u32,
+    },
 }
 
 /// A module-level name, or the member of an attribute.
@@ -999,6 +1069,8 @@ impl<'a, H: Host> Lower<'a, H> {
                 _ => {}
             }
         }
+        fuse::thread(&mut self.ops);
+        fuse::join(&mut self.ops, self.locals);
     }
     fn require(&mut self, form: &Form) {
         let feature = feature_of(form);

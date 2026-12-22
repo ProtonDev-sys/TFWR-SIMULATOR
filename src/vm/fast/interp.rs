@@ -8,6 +8,7 @@
 //! operations also count as yields.
 use super::super::compile::Operator;
 use super::code::{CONSTANT, Collect, DYNAMIC, Op, SHADOWED, UNKNOWN as NO_FLAG};
+use super::fuse::LEFT;
 use super::rounds::{GRANTED, drone_of, key, round_at};
 use super::schedule::Reply;
 use super::wait::{TURNS, WATCHED, ordered};
@@ -324,23 +325,27 @@ impl Engine {
                 loop {
                     let at = pc;
                     pc += 1;
-                    // One charge, then on to the next instruction.
+                    // One charge, then on to the next instruction. `$last` is the
+                    // part of this one that charges.
                     macro_rules! charge {
-                        ($ops:expr) => {{
+                        ($ops:expr) => {
+                            charge!($ops, at)
+                        };
+                        ($ops:expr, $last:expr) => {{
                             let charge: i64 = $ops;
                             let next = ops + charge;
                             if next < target {
                                 ops = next;
                             } else if next > target {
                                 ops = next;
-                                drone.pending.zeros = u32::from(unit.zeros[at]);
+                                drone.pending.zeros = u32::from(unit.zeros[$last]);
                                 stall!();
                             } else {
                                 drone.pending = Pending {
                                     charge: Some(charge),
                                     units: 0,
                                     yields: 0,
-                                    zeros: u32::from(unit.zeros[at]),
+                                    zeros: u32::from(unit.zeros[$last]),
                                 };
                                 leave!(Settle);
                             }
@@ -781,7 +786,90 @@ impl Engine {
                             continue 'frame;
                         }};
                     }
-                    match code[at] {
+                    macro_rules! load_global {
+                        ($name:expr) => {
+                            global(&self.vm.heap, globals, &unit.names[$name as usize])?
+                        };
+                    }
+                    macro_rules! move_global {
+                        ($to:expr, $from:expr) => {{
+                            let (value, flags) = load_global!($from);
+                            let flags = Flags::new(false, flags.get().callee());
+                            let name = &unit.names[$to as usize];
+                            let heap = &mut self.vm.heap;
+                            heap.set_field(globals, name.symbol, &name.hint, value, flags);
+                        }};
+                    }
+                    macro_rules! store_global {
+                        ($name:expr, $from:expr) => {{
+                            let name = &unit.names[$name as usize];
+                            let value = get!($from);
+                            let heap = &mut self.vm.heap;
+                            let flags = Flags::default();
+                            heap.set_field(globals, name.symbol, &name.hint, value, flags);
+                        }};
+                    }
+                    macro_rules! index {
+                        ($to:expr, $object:expr, $key:expr, $last:expr) => {{
+                            let (object, key) = ($object, get!($key));
+                            if let Some((value, steps)) = self.vm.heap.subscript(object, key) {
+                                set!($to, value);
+                                charge!(i64::from(steps), $last);
+                            } else {
+                                let mut steps = 0;
+                                let value = self.vm.heap.index(object, &[key], &mut steps, None)?;
+                                set!($to, value);
+                                charge!(i64::from(steps), $last);
+                            }
+                        }};
+                    }
+                    macro_rules! next {
+                        ($to:expr, $exit:expr) => {{
+                            let Some(iterator) = drone.iterators.last_mut() else {
+                                return abort("iterator");
+                            };
+                            let value = match iterator.next_in_range() {
+                                Some(number) => number.map(Value::Number),
+                                None => self.vm.heap.next(iterator)?,
+                            };
+                            match value {
+                                Some(value) => set!($to, value),
+                                None => {
+                                    drone.iterators.pop();
+                                    pc = $exit as usize;
+                                    continue;
+                                }
+                            }
+                        }};
+                    }
+                    macro_rules! next_pair {
+                        ($first:expr, $second:expr, $exit:expr, $last:expr) => {{
+                            let Some(iterator) = drone.iterators.last_mut() else {
+                                return abort("iterator");
+                            };
+                            let Some(value) = self.vm.heap.next(iterator)? else {
+                                drone.iterators.pop();
+                                pc = $exit as usize;
+                                continue;
+                            };
+                            let (a, b, charge) = self.pair_of(value)?;
+                            set!($first, a);
+                            set!($second, b);
+                            if charge {
+                                charge!(1, $last);
+                            }
+                        }};
+                    }
+                    // A step can end between the parts of joined instructions
+                    // only at the target.
+                    let original;
+                    let op = if EDGE {
+                        original = unit.original(at);
+                        &original
+                    } else {
+                        &code[at]
+                    };
+                    match *op {
                         Op::Abort => return abort("unsupported construct"),
                         Op::Nop => {}
                         Op::Require { features } => {
@@ -808,32 +896,17 @@ impl Engine {
                             }
                         }
                         Op::LoadGlobal { to, name } => {
-                            let (value, _) =
-                                global(&self.vm.heap, globals, &unit.names[name as usize])?;
+                            let (value, _) = load_global!(name);
                             set!(to, value);
                         }
                         Op::LoadGlobalFlag { to, name } => {
-                            let (value, flags) =
-                                global(&self.vm.heap, globals, &unit.names[name as usize])?;
+                            let (value, flags) = load_global!(name);
                             let is_static = flags.get().is_static();
                             set!(to, value);
                             set!(to + 1, Value::Bool(is_static));
                         }
-                        Op::StoreGlobal { name, from } => {
-                            let name = &unit.names[name as usize];
-                            let value = get!(from);
-                            let heap = &mut self.vm.heap;
-                            let flags = Flags::default();
-                            heap.set_field(globals, name.symbol, &name.hint, value, flags);
-                        }
-                        Op::MoveGlobal { to, from } => {
-                            let (value, flags) =
-                                global(&self.vm.heap, globals, &unit.names[from as usize])?;
-                            let flags = Flags::new(false, flags.get().callee());
-                            let name = &unit.names[to as usize];
-                            let heap = &mut self.vm.heap;
-                            heap.set_field(globals, name.symbol, &name.hint, value, flags);
-                        }
+                        Op::StoreGlobal { name, from } => store_global!(name, from),
+                        Op::MoveGlobal { to, from } => move_global!(to, from),
                         Op::LoadScope { to, hops, slot } | Op::LoadScopeFlag { to, hops, slot } => {
                             let scope = self.vm.hop(drone.frame.scope, hops);
                             let local = self.vm.scopes[scope as usize].locals[slot as usize];
@@ -841,7 +914,7 @@ impl Engine {
                                 return abort("error_use_before_assign");
                             }
                             set!(to, local.value);
-                            if let Op::LoadScopeFlag { .. } = code[at] {
+                            if let Op::LoadScopeFlag { .. } = *op {
                                 set!(to + 1, Value::Bool(local.is_static));
                             }
                         }
@@ -1043,18 +1116,7 @@ impl Engine {
                             set!(to, value);
                             charge!(steps);
                         }
-                        Op::Index { to, object, key } => {
-                            let (object, key) = (get!(object), get!(key));
-                            if let Some((value, steps)) = self.vm.heap.subscript(object, key) {
-                                set!(to, value);
-                                charge!(i64::from(steps));
-                            } else {
-                                let mut steps = 0;
-                                let value = self.vm.heap.index(object, &[key], &mut steps, None)?;
-                                set!(to, value);
-                                charge!(i64::from(steps));
-                            }
-                        }
+                        Op::Index { to, object, key } => index!(to, get!(object), key, at),
                         Op::Slice {
                             to,
                             object,
@@ -1371,43 +1433,12 @@ impl Engine {
                             drone.iterators.push(iterator);
                             charge!(1);
                         }
-                        Op::Next { to, exit } => {
-                            let Some(iterator) = drone.iterators.last_mut() else {
-                                return abort("iterator");
-                            };
-                            let value = match iterator.next_in_range() {
-                                Some(number) => number.map(Value::Number),
-                                None => self.vm.heap.next(iterator)?,
-                            };
-                            match value {
-                                Some(value) => set!(to, value),
-                                None => {
-                                    drone.iterators.pop();
-                                    pc = exit as usize;
-                                    continue;
-                                }
-                            }
-                        }
+                        Op::Next { to, exit } => next!(to, exit),
                         Op::NextPair {
                             first,
                             second,
                             exit,
-                        } => {
-                            let Some(iterator) = drone.iterators.last_mut() else {
-                                return abort("iterator");
-                            };
-                            let Some(value) = self.vm.heap.next(iterator)? else {
-                                drone.iterators.pop();
-                                pc = exit as usize;
-                                continue;
-                            };
-                            let (a, b, charge) = self.pair_of(value)?;
-                            set!(first, a);
-                            set!(second, b);
-                            if charge {
-                                charge!(1);
-                            }
-                        }
+                        } => next_pair!(first, second, exit, at),
                         Op::Break { leave, target } => {
                             if leave {
                                 drone.iterators.pop();
@@ -1504,6 +1535,113 @@ impl Engine {
                                     continue 'frame;
                                 }
                             }
+                        }
+                        Op::Move2 { to, a, b } => {
+                            set!(to, get!(a));
+                            set!(to + 1, get!(b));
+                            pc = at + 2;
+                        }
+                        Op::Move3 { to, a, b, c } => {
+                            set!(to, get!(a));
+                            set!(to + 1, get!(b));
+                            set!(to + 2, get!(c));
+                            pc = at + 3;
+                        }
+                        Op::ForCount { name, from } => {
+                            if !self.ready[builtin::RANGE as usize] {
+                                let name = &unit.names[name as usize];
+                                let named = self.named(globals, name, builtin::RANGE as usize)?;
+                                if matches!(named, Named::Other(..)) {
+                                    return abort("rebound range");
+                                }
+                            }
+                            let Some(end) = get!(from).number() else {
+                                return abort("error_wrong_args");
+                            };
+                            let iterator = ValueIterator::range(0.0, end, 1.0)?;
+                            drone.iterators.push(iterator);
+                            branch!(None, 2_u8, at + 2);
+                        }
+                        Op::CompareGlobal {
+                            op,
+                            then_charges,
+                            else_charges,
+                            name,
+                            other,
+                            then,
+                            otherwise,
+                        } => {
+                            let (value, _) = load_global!(name & !LEFT);
+                            let other = get!(other);
+                            let (left, right) = if name & LEFT != 0 {
+                                (value, other)
+                            } else {
+                                (other, value)
+                            };
+                            let (truth, steps) = self.compare(op, left, right)?;
+                            let (units, to) = if truth {
+                                (then_charges, then)
+                            } else {
+                                (else_charges, otherwise)
+                            };
+                            branch!(Some(i64::from(steps)), units, to);
+                        }
+                        Op::TestGlobal {
+                            then_charges,
+                            else_charges,
+                            name,
+                            then,
+                            otherwise,
+                        } => {
+                            let (value, _) = load_global!(name);
+                            let (units, to) = if self.truth(value)? {
+                                (then_charges, then)
+                            } else {
+                                (else_charges, otherwise)
+                            };
+                            branch!(None, units, to);
+                        }
+                        Op::IndexGlobal { to, name, key } => {
+                            let (object, _) = load_global!(name);
+                            pc = at + 2;
+                            index!(to, object, key, at + 1);
+                        }
+                        Op::MoveGlobal2 {
+                            to,
+                            from,
+                            next,
+                            other,
+                        } => {
+                            move_global!(to, from);
+                            move_global!(next, other);
+                            pc = at + 2;
+                        }
+                        Op::StoreGlobal2 {
+                            name,
+                            from,
+                            next,
+                            other,
+                        } => {
+                            store_global!(name, from);
+                            store_global!(next, other);
+                            pc = at + 2;
+                        }
+                        Op::RepeatFrom { target } => {
+                            drone.trail.turns = drone.trail.turns.wrapping_add(1);
+                            pc = target as usize;
+                            yield_times!(1)
+                        }
+                        Op::NextAgain { to, body } => {
+                            next!(to, at + 1);
+                            pc = body as usize;
+                        }
+                        Op::NextPairAgain {
+                            first,
+                            second,
+                            body,
+                        } => {
+                            pc = body as usize;
+                            next_pair!(first, second, at + 1, body as usize - 1);
                         }
                         Op::Terminate => {
                             let round = turn!(ops);

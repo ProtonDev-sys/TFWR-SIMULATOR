@@ -781,7 +781,8 @@ impl Engine {
                     ops += steps;
                 }};
             }
-            match unit.ops[place] {
+            let op = unit.original(place);
+            match op {
                 Op::Nop => {}
                 Op::Yield { count } => yields += u32::from(count),
                 Op::Repeat => yields += 1,
@@ -824,12 +825,12 @@ impl Engine {
                         return Ok(false);
                     }
                     set!(to, local.value, None);
-                    if let Op::LoadScopeFlag { .. } = unit.ops[place] {
+                    if let Op::LoadScopeFlag { .. } = op {
                         set!(to + 1, Value::Bool(local.is_static), None);
                     }
                 }
                 Op::Add { to, left, right } | Op::Sub { to, left, right } => {
-                    let add = matches!(unit.ops[place], Op::Add { .. });
+                    let add = matches!(op, Op::Add { .. });
                     let ((a, first), (b, second)) = (get!(left), get!(right));
                     let (Some(x), Some(y)) = (a.plain_number(), b.plain_number()) else {
                         return Ok(false);

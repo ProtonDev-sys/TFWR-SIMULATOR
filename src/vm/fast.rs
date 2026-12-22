@@ -26,6 +26,7 @@ use std::cell::Cell;
 use wait::{Trail, Wait, Waiting};
 
 pub(super) mod code;
+mod fuse;
 mod interp;
 mod rounds;
 mod schedule;
