@@ -205,6 +205,21 @@ impl Table {
     }
 }
 
+/// Two numbers.
+#[inline(always)]
+fn pair(elements: &[Value]) -> Option<(f64, f64)> {
+    let [x, y] = elements else {
+        return None;
+    };
+    Some((x.plain_number()?, y.plain_number()?))
+}
+/// What `Heap::hash` says of a tuple of two numbers.
+#[inline(always)]
+fn pair_hash(x: f64, y: f64) -> i32 {
+    let hash = 1430287_i32.wrapping_mul(7302013) ^ number_hash(x);
+    hash.wrapping_mul(7302013) ^ number_hash(y)
+}
+
 impl Heap {
     pub fn dict(&mut self) -> Value {
         self.alloc(Object::Dict(Table::new(false, 0)))
@@ -253,26 +268,17 @@ impl Heap {
         if table.buckets.is_empty() {
             return Ok(None);
         }
-        self.slot_of(table, key, self.key_hash(key)?.0)
+        match self.look_up(table, key)? {
+            Some((slot, ..)) => Ok(slot),
+            None => self.slot_of(table, key, self.unusual_hash(key)?),
+        }
     }
-    /// The slot of `key`, whose hash is `hash`, in a table with buckets.
+    /// The slot of `key`, whose hash is `hash`.
     #[inline]
     fn slot_of(&self, table: &Table, key: Value, hash: i32) -> Result<Option<usize>> {
-        let mut slot = table.buckets[bucket_of(hash, table.buckets.len())];
-        while let Some(link) = slot {
-            let index = link.index();
-            let Some(entry) = &table.entries[index] else {
-                unreachable!()
-            };
-            if entry.hash == hash && self.same_key(entry.key, key)? {
-                return Ok(Some(index));
-            }
-            slot = entry.next;
-        }
-        Ok(None)
+        self.find(table, hash, |known| self.same_key(known, key))
     }
     /// Whether a table's key is equal to one with the same hash.
-    #[inline]
     fn same_key(&self, known: Value, key: Value) -> Result<bool> {
         if known == Value::Null {
             return Ok(key == Value::Null);
@@ -282,26 +288,102 @@ impl Heap {
             None => self.py_equals(known, key, &mut -1),
         }
     }
-    /// A key's hash as tables keep it, and its size if that is known.
-    #[inline]
-    fn key_hash(&self, key: Value) -> Result<(i32, Option<i32>)> {
-        if let Some((hash, size)) = self.measured(key) {
-            return Ok((hash & i32::MAX, Some(size)));
+    /// The slot whose key `is_it`, if a table has it. Asks for keys with the
+    /// same hash, the newest first.
+    #[inline(always)]
+    fn find(
+        &self,
+        table: &Table,
+        hash: i32,
+        is_it: impl Fn(Value) -> Result<bool>,
+    ) -> Result<Option<usize>> {
+        if table.buckets.is_empty() {
+            return Ok(None);
         }
-        Ok(if key == Value::Null {
-            (0, None)
-        } else {
-            (self.hash(key)? & i32::MAX, None)
-        })
+        let mut slot = table.buckets[bucket_of(hash, table.buckets.len())];
+        while let Some(link) = slot {
+            let index = link.index();
+            let Some(entry) = &table.entries[index] else {
+                unreachable!()
+            };
+            if entry.hash == hash && is_it(entry.key)? {
+                return Ok(Some(index));
+            }
+            slot = entry.next;
+        }
+        Ok(None)
+    }
+    /// The slot of a usual key, its size and its hash as tables keep it.
+    #[inline]
+    fn look_up(&self, table: &Table, key: Value) -> Result<Option<(Option<usize>, i32, i32)>> {
+        if let Some(number) = key.plain_number() {
+            let hash = number_hash(number) & i32::MAX;
+            let slot = self.find(table, hash, |known| match known.plain_number() {
+                Some(known) => Ok(known == number),
+                None => self.same_key(known, key),
+            })?;
+            return Ok(Some((slot, 1, hash)));
+        }
+        if let Some(Object::Tuple(elements)) = self.get(key) {
+            // Mostly positions.
+            if let Some((x, y)) = pair(elements)
+                && self.resource_hashes.is_none()
+            {
+                let hash = pair_hash(x, y) & i32::MAX;
+                let slot = self.find(table, hash, |known| {
+                    if let Some(Object::Tuple(known)) = self.get(known)
+                        && let Some(known) = pair(known)
+                    {
+                        return Ok(known == (x, y));
+                    }
+                    self.same_key(known, key)
+                })?;
+                return Ok(Some((slot, 2, hash)));
+            }
+            let Some((hash, size)) = self.measured_tuple(elements) else {
+                return Ok(None);
+            };
+            let hash = hash & i32::MAX;
+            let slot = self.find(table, hash, |known| {
+                match self.tuples_equal(known, elements) {
+                    Some(equal) => Ok(equal),
+                    None => self.same_key(known, key),
+                }
+            })?;
+            return Ok(Some((slot, size, hash)));
+        }
+        let Some((hash, size)) = self.measured(key) else {
+            return Ok(None);
+        };
+        let hash = hash & i32::MAX;
+        Ok(Some((self.slot_of(table, key, hash)?, size, hash)))
+    }
+    /// Where a table has a key or would put it: its slot, its size if that is
+    /// known, and its hash as tables keep it.
+    fn place(&self, container: Value, key: Value) -> Result<(Option<usize>, Option<i32>, i32)> {
+        if let Ok(table) = self.table(container)
+            && let Some((slot, size, hash)) = self.look_up(table, key)?
+        {
+            return Ok((slot, Some(size), hash));
+        }
+        let hash = self.unusual_hash(key)?;
+        self.ensure_key(key)?;
+        let slot = self.slot_of(self.table(container)?, key, hash)?;
+        Ok((slot, None, hash))
+    }
+    /// A key's hash as tables keep it.
+    fn unusual_hash(&self, key: Value) -> Result<i32> {
+        if key == Value::Null {
+            return Ok(0);
+        }
+        Ok(self.hash(key)? & i32::MAX)
     }
     /// Whether a dict or set has `key`, and the size of the key.
     #[inline]
     pub(crate) fn holds(&self, container: Value, key: Value) -> Result<(bool, i32)> {
         let table = self.table(container)?;
-        if let Some((hash, size)) = self.measured(key) {
-            let found =
-                !table.buckets.is_empty() && self.slot_of(table, key, hash & i32::MAX)?.is_some();
-            return Ok((found, size));
+        if let Some((slot, size, _)) = self.look_up(table, key)? {
+            return Ok((slot.is_some(), size));
         }
         let found = self.table_slot(container, key)?.is_some();
         Ok((found, self.size(key)?))
@@ -313,12 +395,8 @@ impl Heap {
     pub fn subscript(&self, container: Value, key: Value) -> Option<(Value, i32)> {
         match self.get(container)? {
             Object::Dict(table) => {
-                let (hash, size) = self.measured(key)?;
-                if table.buckets.is_empty() {
-                    return None;
-                }
-                let slot = self.slot_of(table, key, hash & i32::MAX).ok()??;
-                Some((table.entries[slot].as_ref()?.value, size.max(1)))
+                let (slot, size, _) = self.look_up(table, key).ok()??;
+                Some((table.entries[slot?].as_ref()?.value, size.max(1)))
             }
             Object::List(values) | Object::Tuple(values) => {
                 let mut start = key.number()?;
@@ -355,16 +433,7 @@ impl Heap {
         if key == Value::Null {
             return Err(ValueError::new("ArgumentNullException"));
         }
-        let (hash, usual) = self.key_hash(key)?;
-        if usual.is_none() {
-            self.ensure_key(key)?;
-        }
-        let table = self.table(dict)?;
-        let slot = if table.buckets.is_empty() {
-            None
-        } else {
-            self.slot_of(table, key, hash)?
-        };
+        let (slot, _, hash) = self.place(dict, key)?;
         let table = self.table_mut(dict)?;
         if invalidate || slot.is_none() {
             table.version = table.version.wrapping_add(1);
@@ -380,12 +449,8 @@ impl Heap {
     }
     /// Puts a key in a set. Returns whether it is new, and its size if known.
     fn set_put(&mut self, set: Value, key: Value) -> Result<(bool, Option<i32>)> {
-        let (hash, size) = self.key_hash(key)?;
-        if size.is_none() {
-            self.ensure_key(key)?;
-        }
-        let table = self.table(set)?;
-        if !table.buckets.is_empty() && self.slot_of(table, key, hash)?.is_some() {
+        let (slot, size, hash) = self.place(set, key)?;
+        if slot.is_some() {
             return Ok((false, size));
         }
         let table = self.table_mut(set)?;

@@ -1739,36 +1739,47 @@ impl Heap {
         }
     }
     fn measured_any(&self, key: Value) -> Option<(i32, i32)> {
+        if let Some(Object::Tuple(elements)) = self.get(key) {
+            return self.measured_tuple(elements);
+        }
+        self.measured_plain(key)
+    }
+    /// `measured` for what is neither a number nor a tuple.
+    fn measured_plain(&self, key: Value) -> Option<(i32, i32)> {
         if self.resource_hashes.is_some() {
             return None;
         }
         Some(match key.kind() {
-            Is::Number(number) => (number_hash(number), 1),
             Is::Resource { category, index } => (((u32::from(category) << 24) ^ index) as i32, 1),
             Is::Direction(direction) => (i32::from(direction), 1),
             Is::Object(_) => match self.get(key)? {
-                Object::Tuple(elements) => {
-                    let (mut hash, mut size) = (1430287_i32, 0_i32);
-                    for child in elements {
-                        let (own, count) = match child.plain_number() {
-                            Some(number) => (number_hash(number), 1),
-                            // Tuples hash a ground by its identity.
-                            None if matches!(child.kind(), Is::Ground { .. }) => return None,
-                            None => self.measured_any(*child)?,
-                        };
-                        hash = hash.wrapping_mul(7302013) ^ own;
-                        size = size.checked_add(count)?;
-                    }
-                    (hash, size)
-                }
                 Object::Text(units) => (string_hash(units), 1.max(units.len() as i32 / 8)),
                 _ => return None,
             },
             Is::Null | Is::Unassigned => return None,
-            Is::None | Is::Bool(_) | Is::Char(_) | Is::Ground { .. } => {
-                (self.hash_any(key).ok()?, 1)
-            }
+            _ => (self.hash_any(key).ok()?, 1),
         })
+    }
+    /// `measured` for a tuple.
+    fn measured_tuple(&self, elements: &[Value]) -> Option<(i32, i32)> {
+        if self.resource_hashes.is_some() {
+            return None;
+        }
+        let (mut hash, mut size) = (1430287_i32, 0_i32);
+        for child in elements {
+            let (own, count) = match child.plain_number() {
+                Some(number) => (number_hash(number), 1),
+                None => match self.get(*child) {
+                    Some(Object::Tuple(elements)) => self.measured_tuple(elements)?,
+                    // Tuples hash a ground by its identity.
+                    None if matches!(child.kind(), Is::Ground { .. }) => return None,
+                    _ => self.measured_plain(*child)?,
+                },
+            };
+            hash = hash.wrapping_mul(7302013) ^ own;
+            size = size.checked_add(count)?;
+        }
+        Some((hash, size))
     }
     /// Whether two usual keys are equal to `py_equals`, which decides where
     /// this does not.
@@ -1780,13 +1791,14 @@ impl Heap {
         if let Some(equal) = left.plain_equals(right) {
             return Some(equal);
         }
-        self.tuples_equal(left, right)
-    }
-    fn tuples_equal(&self, left: Value, right: Value) -> Option<bool> {
-        let Object::Tuple(left) = self.get(left)? else {
+        let Object::Tuple(right) = self.get(right)? else {
             return None;
         };
-        let Object::Tuple(right) = self.get(right)? else {
+        self.tuples_equal(left, right)
+    }
+    /// The same for what may be a tuple, and the elements of one.
+    fn tuples_equal(&self, left: Value, right: &[Value]) -> Option<bool> {
+        let Object::Tuple(left) = self.get(left)? else {
             return None;
         };
         if left.len() != right.len() {
