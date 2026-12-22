@@ -144,11 +144,6 @@ fn file_digest(path: &Path) -> std::io::Result<String> {
     }
 }
 
-fn read(path: &Path) -> Result<Json, String> {
-    serde_json::from_slice(&std::fs::read(path).map_err(|error| error.to_string())?)
-        .map_err(|error| error.to_string())
-}
-
 fn strings(value: &Json, label: &str) -> Result<Vec<String>, String> {
     value
         .as_array()
@@ -217,8 +212,22 @@ impl EntropyMode {
 
 /// Reads and verifies an extracted asset bundle.
 pub fn load_bundle(assets: &Path, binding: &Path) -> Result<Arc<Catalogue>, String> {
-    let binding = read(binding)?;
-    let binding = SourceBinding {
+    let read = |path| std::fs::read(path).map_err(|error: std::io::Error| error.to_string());
+    let binding = source_binding(&read(binding)?)?;
+    verify(read(assets)?, &binding)
+}
+/// The same for the texts of its files.
+pub fn load_texts(assets: Vec<u8>, binding: &[u8]) -> Result<Arc<Catalogue>, String> {
+    verify(assets, &source_binding(binding)?)
+}
+fn verify(assets: Vec<u8>, binding: &SourceBinding) -> Result<Arc<Catalogue>, String> {
+    Catalogue::from_vec(assets, binding)
+        .map(Arc::new)
+        .map_err(|error| error.to_string())
+}
+fn source_binding(text: &[u8]) -> Result<SourceBinding, String> {
+    let binding: Json = serde_json::from_slice(text).map_err(|error| error.to_string())?;
+    Ok(SourceBinding {
         asset_sha256: binding["asset_sha256"]
             .as_str()
             .ok_or("missing asset hash")?
@@ -229,10 +238,7 @@ pub fn load_bundle(assets: &Path, binding: &Path) -> Result<Arc<Catalogue>, Stri
             .into(),
         game_hashes: serde_json::from_value(binding["game_hashes"].clone())
             .map_err(|error| error.to_string())?,
-    };
-    Ok(Arc::new(
-        Catalogue::load(assets, &binding).map_err(|error| error.to_string())?,
-    ))
+    })
 }
 
 pub fn execute(assets: &Path, binding: &Path, request_path: &Path) -> Result<Json, String> {

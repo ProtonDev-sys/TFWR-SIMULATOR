@@ -6,8 +6,12 @@ use std::{
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
+    sync::Arc,
 };
-use tfwr_sim::assets::{Catalogue, SourceBinding};
+use tfwr_sim::{
+    assets::{Catalogue, SourceBinding},
+    run,
+};
 
 mod layout;
 
@@ -25,13 +29,35 @@ pub(crate) struct Bundle {
 }
 
 impl Bundle {
-    pub fn open(assets_dir: Option<&Path>, game_root: Option<&Path>) -> Result<Self, String> {
+    /// Opens and verifies the bundle.
+    pub fn load(
+        assets_dir: Option<&Path>,
+        game_root: Option<&Path>,
+    ) -> Result<Arc<Catalogue>, String> {
         let directory = assets_dir.map_or_else(default_bundle_dir, Path::to_owned);
         let bundle = Self::in_directory(&directory);
-        if game_root.is_some() || !bundle.data.is_file() || !bundle.binding.is_file() {
-            bundle.refresh(game_root)?;
+        // Reading files takes no longer than asking whether they are there.
+        if game_root.is_none()
+            && let Ok(data) = fs::read(&bundle.data)
+            && let Ok(binding) = fs::read(&bundle.binding)
+        {
+            return run::load_texts(data, &binding);
         }
-        Ok(bundle)
+        let bundle = bundle.opened(game_root)?;
+        run::load_bundle(&bundle.data, &bundle.binding)
+    }
+
+    pub fn open(assets_dir: Option<&Path>, game_root: Option<&Path>) -> Result<Self, String> {
+        let directory = assets_dir.map_or_else(default_bundle_dir, Path::to_owned);
+        Self::in_directory(&directory).opened(game_root)
+    }
+
+    /// Extracts it first if it is not there, or if the game's place is given.
+    fn opened(self, game_root: Option<&Path>) -> Result<Self, String> {
+        if game_root.is_some() || !self.data.is_file() || !self.binding.is_file() {
+            self.refresh(game_root)?;
+        }
+        Ok(self)
     }
 
     pub fn refresh_at(

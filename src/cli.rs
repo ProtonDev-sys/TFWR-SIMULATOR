@@ -14,7 +14,7 @@ use std::{
     },
     time::Instant,
 };
-use tfwr_sim::run;
+use tfwr_sim::{assets::Catalogue, run};
 
 const HELP: &str = "\
 Simulate scripts from The Farmer Was Replaced without the game.
@@ -81,6 +81,10 @@ impl AssetOptions {
 
     pub(crate) fn open(&self) -> Result<Bundle, String> {
         Bundle::open(self.directory.as_deref(), self.game_root.as_deref())
+    }
+
+    fn load(&self) -> Result<Arc<Catalogue>, String> {
+        Bundle::load(self.directory.as_deref(), self.game_root.as_deref())
     }
 }
 
@@ -250,14 +254,11 @@ impl Options {
     }
 
     fn execute(self) -> Result<ExitCode, String> {
-        run::prefetch_engine_hash();
         // The game data loads while the scripts are read and parsed. A
         // request error still comes first.
         let (request, catalogue) = std::thread::scope(|scope| {
-            let catalogue = scope.spawn(|| {
-                let bundle = self.assets.open()?;
-                run::load_bundle(&bundle.data, &bundle.binding)
-            });
+            let catalogue = scope.spawn(|| self.assets.load());
+            run::prefetch_engine_hash();
             let request = self.request();
             (request, catalogue.join().unwrap())
         });
