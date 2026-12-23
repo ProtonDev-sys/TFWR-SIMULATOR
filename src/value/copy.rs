@@ -17,7 +17,7 @@ impl ObjectCopies {
         (epoch == self.epoch).then_some(target)
     }
     #[inline]
-    fn insert(&mut self, id: ObjId, target: ObjId) {
+    pub(super) fn insert(&mut self, id: ObjId, target: ObjId) {
         let index = id.0 as usize;
         if index >= self.copies.len() {
             let len = (index + 1).max(self.copies.len() * 2);
@@ -256,11 +256,14 @@ impl Heap {
         let Some(id) = value.object() else {
             return Ok(value);
         };
+        if let Some(shared) = self.stand_in(id) {
+            return Ok(Value::Object(shared));
+        }
         let mark = match &self.sharing {
             Some(sharing) => sharing.marks[id.0 as usize],
             None => 0,
         };
-        if mark & CONSTANT != 0 || mark & LEAF == 0 && self.copies_as_itself(value) {
+        if mark & LEAF == 0 && self.copies_as_itself(value) {
             return Ok(value);
         }
         if self.sharing.is_some() {
@@ -342,8 +345,21 @@ impl Heap {
                 if count == 0 {
                     return Ok(target);
                 }
-                let mut elements = Items::with_capacity(count);
                 self.words_since_collection += count;
+                let source = self.elements(Value::Object(id)).expect("elements");
+                if !tuple {
+                    // Nothing reads a list during a copy: lists are never keys
+                    // or parts of keys.
+                    let mut elements = Items::from(source);
+                    let copied = self.copy_all(&mut elements, copies, scopes);
+                    if let Err((done, error)) = copied {
+                        self.set_elements(target, elements[..done].into());
+                        return Err(error);
+                    }
+                    self.set_elements(target, elements);
+                    return Ok(target);
+                }
+                let mut elements = Items::with_capacity(count);
                 for position in 0..count {
                     let element = self.elements(Value::Object(id)).expect("elements")[position];
                     if self.copies_as_itself(element) {
@@ -352,18 +368,12 @@ impl Heap {
                     }
                     // A tuple key's hash and equality read its elements, so
                     // a tuple shows the elements copied so far while the
-                    // rest are copied. Nothing reads a list during a copy:
-                    // lists are never keys or parts of keys.
-                    let copied = if tuple {
-                        self.set_elements(target, elements);
-                        let others = std::mem::replace(&mut self.partial, true);
-                        let copied = self.deep_copy_with(element, copies, scopes);
-                        self.partial = others;
-                        elements = self.take_elements(target);
-                        copied
-                    } else {
-                        self.deep_copy_with(element, copies, scopes)
-                    };
+                    // rest are copied.
+                    self.set_elements(target, elements);
+                    let others = std::mem::replace(&mut self.partial, true);
+                    let copied = self.deep_copy_with(element, copies, scopes);
+                    self.partial = others;
+                    elements = self.take_elements(target);
                     match copied {
                         Ok(copied) => elements.push(copied),
                         Err(error) => {
@@ -503,6 +513,73 @@ impl Heap {
             }
         }
     }
+    /// Puts a copy of each value in its place. When one cannot be copied, also
+    /// returns how many there are before it.
+    fn copy_all(
+        &mut self,
+        values: &mut [Value],
+        copies: &mut CloneMap,
+        scopes: &mut impl ScopeCloner,
+    ) -> std::result::Result<(), (usize, ValueError)> {
+        for (position, value) in values.iter_mut().enumerate() {
+            let copy = self.copy_part(*value, copies, scopes);
+            *value = copy.map_err(|error| (position, error))?;
+        }
+        Ok(())
+    }
+    /// `deep_copy_with` for one of many values in a container.
+    #[inline(always)]
+    fn copy_part(
+        &mut self,
+        value: Value,
+        copies: &mut CloneMap,
+        scopes: &mut impl ScopeCloner,
+    ) -> Result<Value> {
+        if let Some(id) = value.object()
+            && let Some(copy) = self.stand_in(id).or_else(|| self.copy_small(id, copies))
+        {
+            return Ok(Value::Object(copy));
+        }
+        if self.copies_as_itself(value) {
+            return Ok(value);
+        }
+        self.deep_copy_with(value, copies, scopes)
+    }
+    /// See `Sharing::stand_in`.
+    #[inline(always)]
+    fn stand_in(&self, id: ObjId) -> Option<ObjId> {
+        self.sharing.as_deref()?.stand_in(id)
+    }
+    /// The real copy of a leaf without memory of its own, if it has to have
+    /// one.
+    #[inline]
+    fn copy_small(&mut self, id: ObjId, copies: &mut CloneMap) -> Option<ObjId> {
+        let index = id.0 as usize;
+        let sharing = self.sharing.as_deref_mut()?;
+        let mark = sharing.marks[index];
+        if mark & LEAF == 0
+            || self.slots[index] != Room::Plain
+            || !sharing.real && !sharing.is_new(id)
+        {
+            return None;
+        }
+        if let Some(copy) = copies.objects.get(id) {
+            return Some(copy);
+        }
+        let object = match &self.objects[index] {
+            Some(HeapObject::Owned(Object::List(Items::Few(few)))) => {
+                Object::List(Items::Few(*few))
+            }
+            Some(HeapObject::Owned(object)) => object.clone(),
+            _ => unreachable!(),
+        };
+        let mark = sharing.mark_like(mark) | mark & (LEAF | BARE);
+        self.allocations_since_collection += 1;
+        let copy = self.give_slot(HeapObject::Owned(object), Room::Plain);
+        self.sharing.as_deref_mut()?.mark_new(copy, mark);
+        copies.objects.insert(id, copy);
+        Some(copy)
+    }
     /// What a copy of a dict or set starts with, if all of its keys are values
     /// that copies return unchanged: its entries, with the values to copy.
     fn copy_keys(&mut self, id: ObjId) -> Option<Table> {
@@ -532,7 +609,7 @@ impl Heap {
     ) -> Result<Table> {
         for entry in table.entries_mut() {
             if entry.value.object().is_some() || entry.value == Value::Null {
-                entry.value = self.deep_copy_with(entry.value, copies, scopes)?;
+                entry.value = self.copy_part(entry.value, copies, scopes)?;
             }
         }
         Ok(table)
@@ -703,19 +780,11 @@ impl Heap {
     }
     /// A new object that counts as allocated where `source` was.
     fn alloc_like(&mut self, source: ObjId, object: HeapObject) -> Value {
-        if let Some(sharing) = &mut self.sharing
-            && sharing.split
-        {
-            let mark = sharing.marks[source.0 as usize];
-            sharing.site = mark >> SITE_SHIFT << SITE_SHIFT;
-            if mark & PRIVATE != 0 && sharing.site != 0 {
-                sharing.site |= COPY;
-            }
-            let value = self.alloc_slot(object);
-            self.sharing.as_mut().unwrap().site = 0;
-            return value;
+        let value = self.alloc_slot(object);
+        if let (Some(sharing), Some(id)) = (&mut self.sharing, value.object()) {
+            sharing.marks[id.0 as usize] = sharing.mark_like(sharing.marks[source.0 as usize]);
         }
-        self.alloc_slot(object)
+        value
     }
     /// `object`, which has the contents of the leaf `source`.
     fn alloc_leaf(&mut self, source: ObjId, object: HeapObject) -> Value {
@@ -788,31 +857,12 @@ impl Heap {
 
     // Sharing.
 
-    /// Begins a group of copies with one map, or ends it. All references to
-    /// an object must be copied alike, so only the next group may share what
+    /// Begins or ends a group of copies with one map. All references to an
+    /// object must be copied alike, so only the next group may share what
     /// this one copied.
-    pub(crate) fn copy_group(&mut self, ends: bool) {
+    pub(crate) fn copy_group(&mut self) {
         if let Some(sharing) = &mut self.sharing {
-            let copied = std::mem::take(&mut sharing.copied);
-            for id in &copied {
-                let index = id.0 as usize;
-                let mark = &mut sharing.marks[index];
-                if !ends {
-                    continue;
-                }
-                if index >= sharing.groups.len() {
-                    sharing.groups.resize(sharing.holders.len(), 0);
-                }
-                let groups = &mut sharing.groups[index];
-                *groups = if *mark & QUIET == 0 {
-                    1
-                } else {
-                    groups.saturating_add(1)
-                };
-                *mark |= QUIET;
-            }
-            sharing.copied = copied;
-            sharing.copied.clear();
+            sharing.group = sharing.group.wrapping_add(1);
         }
     }
     /// The frozen object a deep copy refers to in place of `id`: `id` itself,
@@ -824,37 +874,24 @@ impl Heap {
     /// return unchanged or containers that can be frozen too.
     #[inline]
     fn represent(&mut self, id: ObjId) -> Option<ObjId> {
+        if let Some(shared) = self.stand_in(id) {
+            return Some(shared);
+        }
         let mark = self.sharing.as_deref()?.marks[id.0 as usize];
         if mark & (FROZEN | LEAF) == 0 && self.is_constant(id) {
             return Some(id);
         }
         let sharing = self.sharing.as_deref_mut()?;
-        if sharing.real {
+        if sharing.real || sharing.is_new(id) {
             return None;
         }
         let mark = &mut sharing.marks[id.0 as usize];
         if *mark & RESULT != 0 {
-            // Most are not passed on often enough for a twin to be worth it.
-            if *mark & QUIET == 0 || sharing.groups[id.0 as usize] < FEW_GROUPS {
-                sharing.copied.push(id);
-                return None;
-            }
             return self.represent_part(id);
         }
         if *mark & PRIVATE != 0 {
-            // What was written to while it was made may never be again.
-            if *mark & QUIET == 0 || sharing.groups[id.0 as usize] < ENOUGH_GROUPS {
-                if sharing.split {
-                    sharing.copied.push(id);
-                }
-                return None;
-            }
             *mark &= !(PRIVATE | QUIET);
             return self.freeze(id);
-        }
-        let mark = *mark;
-        if mark & (FROZEN | TWIN | TOUCHED) == FROZEN {
-            return Some(id);
         }
         self.represent_any(id)
     }
@@ -951,10 +988,8 @@ impl Heap {
         if mark & TWIN == 0 {
             return Some(id);
         }
-        match self.sharing.as_deref()?.twins.get(&id) {
-            Some(twin) => Some(*twin),
-            None => self.freeze(id),
-        }
+        let twin = self.sharing.as_deref()?.twin(id);
+        twin.or_else(|| self.freeze(id))
     }
     /// What the drone of `space` gets for a result that the current drone,
     /// which ended, left behind. Nobody writes to it again, so any number of
@@ -999,6 +1034,10 @@ impl Heap {
         if mark & CONSTANT != 0 {
             return Some(id);
         }
+        if mark & (LEAF | FROZEN) == LEAF {
+            sharing.share_leaf(id, mark);
+            return Some(id);
+        }
         match sharing.parts.get(id) {
             Some(NOBODY) => return None, // Reached from itself.
             Some(shared) => return Some(shared),
@@ -1009,14 +1048,36 @@ impl Heap {
         }
         self.sharing.as_mut()?.parts.insert(id, NOBODY);
         let held = mark & FROZEN != 0;
-        let shared = self.counterpart(id, held, &mut |heap, child| heap.share_part(child))?;
+        let shared = if !held && self.share_leaves(id) {
+            id
+        } else {
+            self.counterpart(id, held, &mut |heap, child| heap.share_part(child))?
+        };
         let sharing = self.sharing.as_mut()?;
         sharing.parts.insert(id, shared);
-        // Results are only shared whole, so nobody asks what holds a part.
-        sharing.freeze(shared);
-        let mark = &mut sharing.marks[shared.0 as usize];
-        *mark = (*mark | RESULT) & !PRIVATE;
+        sharing.share(shared);
         Some(shared)
+    }
+    /// `share_part` for what is in a list or tuple, as long as that is leaves
+    /// which nobody has yet. Whether that was all.
+    fn share_leaves(&mut self, id: ObjId) -> bool {
+        let Some(HeapObject::Owned(object)) = &self.objects[id.0 as usize] else {
+            return false;
+        };
+        let (Some(values), Some(sharing)) = (object.elements(), &mut self.sharing) else {
+            return false;
+        };
+        values.iter().all(|value| {
+            let Some(child) = value.object() else {
+                return *value != Value::Null;
+            };
+            let mark = sharing.marks[child.0 as usize];
+            if mark & (CONSTANT | LEAF | FROZEN) == LEAF {
+                sharing.share_leaf(child, mark);
+                return true;
+            }
+            mark & CONSTANT != 0
+        })
     }
     fn is_container(&self, value: Value) -> bool {
         matches!(
@@ -1048,12 +1109,12 @@ impl Heap {
         if !self.untouched(id) {
             return None;
         }
-        if let Some(twin) = self.sharing.as_ref()?.twins.get(&id) {
-            return Some(*twin);
+        if let Some(twin) = self.sharing.as_deref()?.twin(id) {
+            return Some(twin);
         }
         let twin = self.counterpart(id, true, &mut |heap, child| heap.represent(child))?;
         let sharing = self.sharing.as_mut()?;
-        sharing.twins.insert(id, twin);
+        sharing.set_twin(id, twin);
         sharing.freeze(twin);
         self.hold_all(twin);
         Some(twin)
@@ -1202,9 +1263,8 @@ impl Heap {
         let mark = &mut sharing.marks[index];
         *mark &= !PRIVATE;
         if shared != id {
-            *mark |= TWIN;
+            sharing.set_twin(id, shared);
             sharing.freeze(shared);
-            sharing.twins.insert(id, shared);
         }
         sharing.freeze(id);
         if shared != id {

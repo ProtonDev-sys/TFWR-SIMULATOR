@@ -895,9 +895,11 @@ pub struct Sharing {
     /// others are in `more`.
     holders: Vec<[ObjId; 2]>,
     more: crate::fxhash::FxHashMap<ObjId, Vec<ObjId>>,
-    /// Frozen objects whose copies would be laid out differently, and frozen
-    /// objects like those copies.
-    twins: crate::fxhash::FxHashMap<ObjId, ObjId>,
+    /// Per `TWIN` object: the frozen object that its copies refer to, or
+    /// `NOBODY` when that is gone.
+    twins: Vec<ObjId>,
+    /// The objects that have one.
+    twinned: Vec<ObjId>,
     /// Copies are for a drone that may hold some of the objects already, so
     /// it must get others.
     real: bool,
@@ -908,10 +910,12 @@ pub struct Sharing {
     results: crate::fxhash::FxHashMap<(ObjId, u32), ObjId>,
     /// The shared counterparts of the parts of such a result.
     parts: copy::ObjectCopies,
-    /// Written objects that the current group of copies has real copies of.
-    copied: Vec<ObjId>,
-    /// Per `QUIET` object: how many such groups there were.
-    groups: Vec<u8>,
+    /// The number of the current group of copies. It starts again at some
+    /// point, which only makes a count too low.
+    group: u8,
+    /// Per `QUIET` object: how many groups have a real copy of it, and the
+    /// last of them.
+    groups: Vec<(u8, u8)>,
     /// Containers in the containers being looked at, and their places.
     nested: Vec<(u32, ObjId)>,
     /// Whether there may be objects that are `TRACED`.
@@ -927,7 +931,8 @@ const FROZEN: u32 = 1;
 /// Written to after it was made, or known not to be shareable. Copies are
 /// real, the first at least.
 const PRIVATE: u32 = 2;
-/// Copies refer to this frozen object's twin, if there still is one.
+/// Copies refer to this frozen object's twin, if there still is one: the
+/// object cannot be shared itself, or would be laid out differently.
 const TWIN: u32 = 4;
 /// This frozen object, or one it reaches, has versions of its own for some
 /// spaces.
@@ -974,10 +979,15 @@ impl Sharing {
         self.site = site << SITE_SHIFT;
     }
     #[inline]
-    fn born(&mut self, index: usize) {
+    fn born(&mut self, object: ObjId) {
         // Only containers built from literals are shared. Others, such as a
         // builtin's result, are often written right after they are made.
         let mark = if self.site == 0 { PRIVATE } else { self.site };
+        self.mark_new(object, mark);
+    }
+    #[inline]
+    fn mark_new(&mut self, object: ObjId, mark: u32) {
+        let index = object.0 as usize;
         if let Some(known) = self.marks.get_mut(index) {
             *known = mark;
         } else {
@@ -986,6 +996,105 @@ impl Sharing {
             self.holders.resize(len, [NOBODY; 2]);
             self.marks[index] = mark;
         }
+    }
+    /// The mark of a new object that counts as allocated where the one with
+    /// `mark` was.
+    #[inline]
+    fn mark_like(&self, mark: u32) -> u32 {
+        let site = if self.split {
+            mark >> SITE_SHIFT << SITE_SHIFT
+        } else {
+            self.site
+        };
+        if site == 0 {
+            PRIVATE
+        } else if self.split && mark & PRIVATE != 0 {
+            site | COPY
+        } else {
+            site
+        }
+    }
+    /// The twin of a frozen object, if it still has one.
+    #[inline]
+    fn twin(&self, object: ObjId) -> Option<ObjId> {
+        let index = object.0 as usize;
+        if self.marks[index] & TWIN == 0 {
+            return None;
+        }
+        Some(self.twins[index]).filter(|twin| *twin != NOBODY)
+    }
+    fn set_twin(&mut self, object: ObjId, twin: ObjId) {
+        let index = object.0 as usize;
+        if index >= self.twins.len() {
+            self.twins.resize(self.marks.len(), NOBODY);
+        }
+        self.twins[index] = twin;
+        self.twinned.push(object);
+        self.marks[index] |= TWIN;
+    }
+    /// What copies refer to in place of an object, if a look at its marks is
+    /// enough to tell.
+    #[inline]
+    fn stand_in(&self, object: ObjId) -> Option<ObjId> {
+        let mark = self.marks[object.0 as usize];
+        if mark & CONSTANT != 0 {
+            return Some(object);
+        }
+        // Whoever has touched it may see something else in it.
+        if self.real || mark & (FROZEN | TOUCHED) != FROZEN {
+            return None;
+        }
+        match mark & (TWIN | RESULT) {
+            0 => Some(object),
+            RESULT => None,
+            _ => self.twin(object),
+        }
+    }
+    /// Whether an object is one that was written to, or a part of a result,
+    /// and has not been copied often enough since for others to share it.
+    /// Notes that it is copied.
+    #[inline]
+    fn is_new(&mut self, object: ObjId) -> bool {
+        let index = object.0 as usize;
+        let mark = self.marks[index];
+        let enough = match mark & (RESULT | PRIVATE) {
+            0 => return false,
+            // What was written to while it was made may never be again.
+            PRIVATE => ENOUGH_GROUPS,
+            // Most are not passed on often enough for a twin to be worth it.
+            _ => FEW_GROUPS,
+        };
+        if index >= self.groups.len() {
+            self.groups.resize(self.marks.len(), (0, 0));
+        }
+        let groups = &mut self.groups[index];
+        // The answer must not change within a group.
+        let before = match *groups {
+            _ if mark & QUIET == 0 => 0,
+            (count, last) => count - u8::from(last == self.group),
+        };
+        if before >= enough {
+            return false;
+        }
+        if self.split {
+            *groups = (before + 1, self.group);
+            self.marks[index] = mark | QUIET;
+        }
+        true
+    }
+    /// Makes an object a part of a result. Results are only shared whole, so
+    /// nobody asks what holds a part.
+    fn share(&mut self, object: ObjId) {
+        self.freeze(object);
+        let mark = &mut self.marks[object.0 as usize];
+        *mark = (*mark | RESULT) & !PRIVATE;
+    }
+    /// The same for a leaf with this mark that nobody has yet.
+    #[inline]
+    fn share_leaf(&mut self, leaf: ObjId, mark: u32) {
+        self.parts.insert(leaf, leaf);
+        self.marks[leaf.0 as usize] = mark & !(HELD | PRIVATE) | FROZEN | RESULT;
+        self.holders[leaf.0 as usize] = [NOBODY; 2];
     }
     /// Marks an object as `FROZEN`. Nothing holds it if it was not before.
     fn freeze(&mut self, object: ObjId) {
@@ -1157,25 +1266,29 @@ impl Heap {
         {
             self.words_since_collection += object.extent();
         }
-        let id = if let Some(id) = self.free_objects.pop() {
-            // Nothing to drop: what is still there has no memory of its own.
-            // Asking it would mean to wait for a slot that is seldom at hand.
-            let dead = self.objects[id.0 as usize].replace(object);
-            debug_assert!(dead.as_ref().is_none_or(|dead| dead.room() == Room::Plain));
-            std::mem::forget(dead);
-            self.slots[id.0 as usize] = slot;
-            id
-        } else {
+        let id = self.give_slot(object, slot);
+        if let Some(sharing) = &mut self.sharing {
+            sharing.born(id);
+        }
+        Value::Object(id)
+    }
+    /// Gives an object a slot. `slot` says what it is.
+    #[inline]
+    fn give_slot(&mut self, object: HeapObject, slot: Room) -> ObjId {
+        let Some(id) = self.free_objects.pop() else {
             let id = ObjId(self.objects.len() as u32);
             self.objects.push(Some(object));
             self.slots.push(slot);
             self.object_generations.push(0);
-            id
+            return id;
         };
-        if let Some(sharing) = &mut self.sharing {
-            sharing.born(id.0 as usize);
-        }
-        Value::Object(id)
+        // Nothing to drop: what is still there has no memory of its own.
+        // Asking it would mean to wait for a slot that is seldom at hand.
+        let dead = self.objects[id.0 as usize].replace(object);
+        debug_assert!(dead.as_ref().is_none_or(|dead| dead.room() == Room::Plain));
+        std::mem::forget(dead);
+        self.slots[id.0 as usize] = slot;
+        id
     }
     /// The value of a ground.
     pub fn ground(&mut self, index: u32, variant: u32, name: &str) -> Value {

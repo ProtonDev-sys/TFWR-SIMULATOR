@@ -408,7 +408,7 @@ impl Vm {
             .map(|value| heap.deep_copy_with(*value, copies, &mut scopes))
             .collect();
         scopes.finish(heap, copies)?;
-        heap.copy_group(true);
+        heap.copy_group();
         copied
     }
     /// What copies are made with, for a new group of them.
@@ -418,7 +418,7 @@ impl Vm {
     ) -> (ScopeCopies<'a>, &'a mut CloneMap, &'a mut Heap) {
         self.clone_map.clear();
         self.code_copies.clear();
-        self.heap.copy_group(false);
+        self.heap.copy_group();
         let scopes = ScopeCopies {
             uses,
             rest: vec![],
@@ -492,11 +492,11 @@ impl Vm {
                 heap.copy_field(fields, target, position as usize, copies, &mut scopes)?;
             }
             scopes.finish(heap, copies)?;
-            heap.copy_group(true);
+            heap.copy_group();
             return Ok((copied, Some(estate)));
         }
         scopes.finish(heap, copies)?;
-        heap.copy_group(true);
+        heap.copy_group();
         // Nothing but this one scope may have been copied.
         let Some(&scope) = copies.scopes.get(&source) else {
             return Ok((copied, None));

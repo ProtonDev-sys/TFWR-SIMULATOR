@@ -246,9 +246,15 @@ impl Heap {
         }
         if let Some(sharing) = &mut self.sharing {
             sharing.viewer = None;
-            sharing
-                .twins
-                .retain(|id, twin| object_marks[id.0 as usize] && object_marks[twin.0 as usize]);
+            let twins = &mut sharing.twins;
+            sharing.twinned.retain(|id| {
+                let twin = &mut twins[id.0 as usize];
+                let both = object_marks[id.0 as usize] && object_marks[twin.0 as usize];
+                if !both {
+                    *twin = NOBODY;
+                }
+                both
+            });
             let known = |space: &u32| all || living.contains(space);
             sharing
                 .given

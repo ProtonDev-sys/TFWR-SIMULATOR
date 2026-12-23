@@ -1096,6 +1096,59 @@ for i in range(40):
     }
 }
 
+/// Lists and dictionaries of drones' results that every later drone gets a
+/// copy of, and a list that is handed from drone to drone, with changes to
+/// parts of them on all sides.
+#[test]
+#[ignore = "requires local game assets via TFWR_LIVE_ASSETS"]
+fn results_that_are_passed_on_agree() {
+    let script = "
+got = []
+table = {}
+state = [[0], [0]]
+def make(k):
+	seen = [len(got), len(str(got)), len(str(table))]
+	if k % 9 == 4:
+		got[k // 2][1].append(k)
+		got[k // 3][0] = got[k // 2][1]
+		quick_print(got[k // 2:k // 2 + 2])
+	part = [k, k + 1]
+	return [part, [k], {k: part}, (k, [k]), seen, part]
+def step(state, k):
+	state.append([k, k])
+	if k % 7 == 3:
+		state[k % len(state)].append(k)
+		state.append(state[1])
+	if k % 20 == 19:
+		return [state[0], state[-1]] + state[k // 2:]
+	return state
+def look(state, k):
+	state[k % len(state)].append(-k)
+	return [state[0], state[k % len(state)]]
+for k in range(150):
+	new = wait_for(spawn_drone(make, k))
+	got.append(new)
+	if k % 11 == 5:
+		new[0].append(k)
+		quick_print(new, got[k // 2])
+	if k % 30 == 29:
+		got.append(got[k // 2])
+	table[k * 7 % 13] = new[2]
+	old = state
+	state = wait_for(spawn_drone(step, state, k))
+	if k % 13 == 6:
+		old[0].append(k)
+		pair = wait_for(spawn_drone(look, state, k))
+		pair[0].append(k)
+		quick_print(old, state, pair, wait_for(spawn_drone(look, pair, k)))
+quick_print(got)
+quick_print(table, state, get_time())
+";
+    let request = request(&[("main", script)], "hay", 90_000_000_000);
+    let prepared = prepare(&catalogue(), &request);
+    assert_eq!(compare(&prepared, 1), Ok(Some(true)));
+}
+
 /// Scripts that once went wrong in the fast engine alone, and why.
 const MISTAKES: [(&str, &str); 13] = [
     // The farm keeps its size, but the drones go home.
